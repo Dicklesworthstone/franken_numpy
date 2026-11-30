@@ -27720,166 +27720,134 @@ impl UFuncArray {
         Ok(h)
     }
 
-    /// Cumulative minimum along the given axis (or flat if None).
-    /// NaN propagates: once a NaN is seen, all subsequent outputs are NaN.
+    /// Cumulative minimum along a logical axis, or over the flattened input.
     pub fn cummin(&self, axis: Option<isize>) -> Result<Self, UFuncError> {
-        self.cumulative_op(axis, |running, v| {
-            if running.is_nan() || v.is_nan() {
-                f64::NAN
-            } else if running < v {
-                running
-            } else {
-                v
-            }
-        })
+        self.cumulative_extrema(axis, false)
     }
 
-    /// Cumulative maximum along the given axis (or flat if None).
-    /// NaN propagates: once a NaN is seen, all subsequent outputs are NaN.
+    /// Cumulative maximum along a logical axis, or over the flattened input.
     pub fn cummax(&self, axis: Option<isize>) -> Result<Self, UFuncError> {
-        self.cumulative_op(axis, |running, v| {
-            if running.is_nan() || v.is_nan() {
-                f64::NAN
-            } else if running > v {
-                running
-            } else {
-                v
-            }
-        })
+        self.cumulative_extrema(axis, true)
     }
 
-    /// Generic cumulative operation along an axis.
-    fn cumulative_op(
-        &self,
-        axis: Option<isize>,
-        op: impl Fn(f64, f64) -> f64 + Sync,
-    ) -> Result<Self, UFuncError> {
-        match axis {
-            None => {
-                if self.values.is_empty() {
-                    // axis=None on empty returns 1D empty (NumPy behavior)
-                    return Ok(Self {
-                        shape: vec![0],
-                        values: vec![],
-                        dtype: self.dtype,
-                        integer_sidecar: None,
-                    });
-                }
-                let mut values = Vec::with_capacity(self.values.len());
-                let mut acc = self.values[0];
-                values.push(acc);
-                for &v in &self.values[1..] {
-                    acc = op(acc, v);
-                    values.push(acc);
-                }
-                // axis=None returns a flattened 1D output (NumPy behavior)
-                Ok(Self {
-                    shape: vec![values.len()],
-                    values,
-                    dtype: self.dtype,
-                    integer_sidecar: None,
-                })
-            }
-            Some(ax) => {
-                let ax = normalize_axis(ax, self.shape.len())?;
-                let axis_len = self.shape[ax];
-                if axis_len == 0 {
-                    return Ok(self.clone());
-                }
-                if axis_len == 1 {
-                    // Each extrema lane initializes its accumulator from its
-                    // only input, so the output value is bit-for-bit the input
-                    // value. Preserve cumulative_op's existing sidecar-dropping
-                    // result contract while skipping zero-fill and one-element
-                    // Rayon scans.
-                    return Ok(Self {
-                        shape: self.shape.clone(),
-                        values: self.values.clone(),
-                        dtype: self.dtype,
-                        integer_sidecar: None,
-                    });
-                }
-                let outer: usize =
-                    fnp_ndarray::element_count(&self.shape[..ax]).map_err(UFuncError::Shape)?;
-                let inner: usize =
-                    fnp_ndarray::element_count(&self.shape[ax + 1..]).map_err(UFuncError::Shape)?;
-                let total = self.values.len();
-                let mut values = vec![0.0f64; total];
-
-                if inner == 1 {
-                    // Last-axis scan: each lane is a contiguous `axis_len` chunk. Row 0
-                    // copies the input; every later slot folds the running accumulator.
-                    // The per-lane left-to-right order is preserved, so parallelizing
-                    // across independent lanes is bit-for-bit identical for any thread
-                    // count.
-                    let scan_lane = |(out_lane, in_lane): (&mut [f64], &[f64])| {
-                        let mut acc = in_lane[0];
-                        out_lane[0] = acc;
-                        for (out_slot, &v) in out_lane[1..].iter_mut().zip(in_lane[1..].iter()) {
-                            acc = op(acc, v);
-                            *out_slot = acc;
-                        }
-                    };
-                    const CUM_PARALLEL_MIN_ELEMS: usize = 1 << 15;
-                    if outer >= 2
-                        && total >= CUM_PARALLEL_MIN_ELEMS
-                        && rayon::current_num_threads() >= 2
-                    {
-                        values
-                            .par_chunks_mut(axis_len)
-                            .zip(self.values.par_chunks(axis_len))
-                            .for_each(scan_lane);
-                    } else {
-                        values
-                            .chunks_mut(axis_len)
-                            .zip(self.values.chunks(axis_len))
-                            .for_each(scan_lane);
-                    }
+    fn cumulative_extrema(&self, axis: Option<isize>, maximum: bool) -> Result<Self, UFuncError> {
+        let shape = self.complex_logical_shape(if maximum { "cummax" } else { "cummin" })?;
+        let axis = axis
+            .map(|raw| normalize_axis(raw, shape.len()))
+            .transpose()?;
+        let width = if self.dtype.is_complex() { 2 } else { 1 };
+        let count = self.values.len() / width;
+        let axis_len = axis.map_or(count, |ax| shape[ax]);
+        let inner = match axis {
+            Some(ax) if count != 0 => element_count(&shape[ax + 1..]).map_err(UFuncError::Shape)?,
+            _ => 1,
+        };
+        let output_shape = if axis.is_none() { vec![count] } else { shape };
+        let mut result = if self.dtype.is_complex() {
+            self.copy_with_logical_shape(output_shape)
+        } else {
+            let mut result = match self.dtype {
+                // The f64 working cells of narrow inputs can still differ from
+                // their declared source values. Normalize before selecting.
+                DType::F16
+                | DType::F32
+                | DType::Bool
+                | DType::I8
+                | DType::I16
+                | DType::I32
+                | DType::U8
+                | DType::U16
+                | DType::U32 => Self::from_storage(self.shape.clone(), self.to_storage()?)?,
+                _ => self.clone(),
+            };
+            result.shape = output_shape;
+            result
+        };
+        if count == 0 || axis_len <= 1 {
+            return Ok(result);
+        }
+        if result.dtype.is_complex() {
+            let pairs = result.values.as_chunks_mut::<2>().0;
+            Self::scan_extrema_lanes(pairs, axis_len, inner, |current, candidate| {
+                if Self::complex_extrema_prefers(candidate.into(), current.into(), maximum, false) {
+                    candidate
                 } else {
-                    // Non-last-axis scan. The old form scanned each column with stride
-                    // `inner` (cache-thrashing) and ran serially. Instead walk each outer
-                    // block row-by-row: row 0 copies the input row, and every later row is
-                    // the CONTIGUOUS vector fold of the previous OUTPUT row with the current
-                    // input row. Per column the fold still runs over the axis in ascending
-                    // order, so the result is bit-for-bit identical — but each row op is a
-                    // unit-stride pass and independent outer blocks run in parallel. Mirrors
-                    // the `cumulate_axis` reform used by cumsum/cumprod.
-                    let block = axis_len * inner;
-                    let process_block = |(out_block, in_block): (&mut [f64], &[f64])| {
-                        out_block[..inner].copy_from_slice(&in_block[..inner]);
-                        for a in 1..axis_len {
-                            let (done, todo) = out_block.split_at_mut(a * inner);
-                            let prev_row = &done[(a - 1) * inner..a * inner];
-                            let curr_row = &mut todo[..inner];
-                            let in_row = &in_block[a * inner..a * inner + inner];
-                            for c in 0..inner {
-                                curr_row[c] = op(prev_row[c], in_row[c]);
-                            }
-                        }
-                    };
-                    const CUM_AXIS_PARALLEL_MIN_ELEMS: usize = 1 << 15;
-                    if outer >= 2
-                        && total >= CUM_AXIS_PARALLEL_MIN_ELEMS
-                        && rayon::current_num_threads() >= 2
-                    {
-                        values
-                            .par_chunks_mut(block)
-                            .zip(self.values.par_chunks(block))
-                            .for_each(process_block);
-                    } else {
-                        values
-                            .chunks_mut(block)
-                            .zip(self.values.chunks(block))
-                            .for_each(process_block);
-                    }
+                    current
                 }
-                Ok(Self {
-                    shape: self.shape.clone(),
-                    values,
-                    dtype: self.dtype,
-                    integer_sidecar: None,
-                })
+            });
+        } else if let Some(sidecar) = result.integer_sidecar.as_mut() {
+            // Maxima one unit apart above 2**53 can share a working f64 value.
+            // Keep comparison and output selection in the exact storage type.
+            match sidecar {
+                IntegerSidecar::I64(values) => {
+                    Self::scan_extrema_lanes(
+                        values,
+                        axis_len,
+                        inner,
+                        if maximum { i64::max } else { i64::min },
+                    );
+                }
+                IntegerSidecar::U64(values) => {
+                    Self::scan_extrema_lanes(
+                        values,
+                        axis_len,
+                        inner,
+                        if maximum { u64::max } else { u64::min },
+                    );
+                }
             }
+            result.values = sidecar.as_f64_vec();
+        } else {
+            Self::scan_extrema_lanes(&mut result.values, axis_len, inner, |current, candidate| {
+                if current.is_nan()
+                    || (if maximum {
+                        current > candidate
+                    } else {
+                        current < candidate
+                    })
+                {
+                    current
+                } else {
+                    candidate
+                }
+            });
+        }
+        Ok(result)
+    }
+
+    /// Scan copies of complete elements in place. Rows within an axis lane
+    /// observe the previous output in order. Independent outer blocks can run
+    /// in parallel, with contiguous access even when the axis is strided.
+    fn scan_extrema_lanes<T: Copy + Send>(
+        values: &mut [T],
+        axis_len: usize,
+        inner: usize,
+        select: impl Fn(T, T) -> T + Sync,
+    ) {
+        let block_len = axis_len * inner;
+        let scan_block = |block: &mut [T]| {
+            if inner == 1 {
+                let mut current = block[0];
+                for value in &mut block[1..] {
+                    current = select(current, *value);
+                    *value = current;
+                }
+            } else {
+                let mut rows = block.chunks_exact_mut(inner);
+                let mut previous = rows.next().expect("nonempty scan block");
+                for row in rows {
+                    for (value, &prior) in row.iter_mut().zip(previous.iter()) {
+                        *value = select(prior, *value);
+                    }
+                    previous = row;
+                }
+            }
+        };
+        if values.len() >= 1 << 15 && values.len() > block_len && rayon::current_num_threads() >= 2
+        {
+            values.par_chunks_mut(block_len).for_each(scan_block);
+        } else {
+            values.chunks_mut(block_len).for_each(scan_block);
         }
     }
 

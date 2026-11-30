@@ -1,6 +1,6 @@
 //! Cumulative and segmented reductions, including NumPy's first-element rule.
 
-use fnp_dtype::DType;
+use fnp_dtype::{ArrayStorage, DType};
 use fnp_ufunc::{UFuncArray, UFuncError};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
@@ -219,6 +219,8 @@ fn accumulate(
         "cumprod" => array.cumprod(axis),
         "nancumsum" => array.nancumsum(axis),
         "nancumprod" => array.nancumprod(axis),
+        "minimum" => array.cummin(axis),
+        "maximum" => array.cummax(axis),
         _ => unreachable!("test cumulative operation"),
     }
 }
@@ -245,7 +247,14 @@ impl OracleBatch {
                 .map(|parts| [parts[0].to_string(), parts[1].to_string()])
                 .collect::<Vec<_>>(),
         }));
-        for operation in ["cumsum", "cumprod", "nancumsum", "nancumprod"] {
+        for operation in [
+            "cumsum",
+            "cumprod",
+            "nancumsum",
+            "nancumprod",
+            "minimum",
+            "maximum",
+        ] {
             for &axis in axes {
                 self.cases
                     .push(json!({"input": input, "op": operation, "axis": axis}));
@@ -270,7 +279,13 @@ for item in payload['inputs']:
 rows = []
 for case in payload['cases']:
     try:
-        result = getattr(np, case['op'])(inputs[case['input']], axis=case['axis'])
+        a = inputs[case['input']]
+        op = getattr(np, case['op'])
+        axis = case['axis']
+        if case['op'] in ('minimum', 'maximum'):
+            result = op.accumulate(a.ravel()) if axis is None else op.accumulate(a, axis=axis)
+        else:
+            result = op(a, axis=axis)
         parts = np.empty(result.size * 2, dtype=np.float64)
         parts[0::2] = result.real.ravel()
         parts[1::2] = result.imag.ravel()
@@ -337,6 +352,38 @@ print(json.dumps(rows))
             }
         }
     }
+}
+
+#[test]
+fn cumulative_extrema_compare_wide_integer_storage_directly() {
+    let hi = 1_u64 << 63;
+    let array = UFuncArray::from_storage(
+        vec![2, 3],
+        ArrayStorage::U64(vec![hi + 7, hi + 3, hi + 9, hi + 1, hi + 8, hi + 5]),
+    )
+    .unwrap();
+    let lo = array.cummin(Some(0)).unwrap();
+    assert_eq!(
+        lo.to_storage().unwrap(),
+        ArrayStorage::U64(vec![hi + 7, hi + 3, hi + 9, hi + 1, hi + 3, hi + 5,])
+    );
+    let high = array.cummax(None).unwrap();
+    assert_eq!(high.shape(), &[6]);
+    assert_eq!(
+        high.to_storage().unwrap(),
+        ArrayStorage::U64(vec![hi + 7, hi + 7, hi + 9, hi + 9, hi + 9, hi + 9,])
+    );
+    let signed = UFuncArray::from_storage(
+        vec![3],
+        ArrayStorage::I64(vec![i64::MIN + 4, i64::MIN, i64::MIN + 6]),
+    )
+    .unwrap();
+    assert_eq!(
+        signed.cummax(Some(-1)).unwrap().to_storage().unwrap(),
+        ArrayStorage::I64(vec![i64::MIN + 4, i64::MIN + 4, i64::MIN + 6])
+    );
+    let narrow = UFuncArray::new(vec![3], vec![1.75, 1.5, 2.75], DType::I8).unwrap();
+    assert_eq!(narrow.cummax(None).unwrap().values(), &[1.0, 1.0, 2.0]);
 }
 
 #[test]
