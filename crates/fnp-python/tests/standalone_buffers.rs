@@ -334,3 +334,50 @@ for dtype in ['float16', 'float32', 'float64', 'bool']:
         Ok(())
     });
 }
+
+#[test]
+fn standalone_integer_construction_matches_python_packing_and_array_casts() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+def compare(data, dtype=None):
+    try:
+        reference = np.array(data, dtype=dtype)
+    except (ValueError, OverflowError, TypeError) as expected:
+        try:
+            fnp.PyNdArray(data, dtype=dtype)
+        except type(expected):
+            return
+        raise AssertionError(('expected', type(expected), data, dtype))
+    result = fnp.PyNdArray(data, dtype=dtype)
+    assert result.dtype.name == reference.dtype.name, (data, dtype)
+    assert tuple(result.shape) == reference.shape
+    assert result.tobytes() == reference.tobytes(), (data, dtype, result.tolist())
+
+for dt in ('int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64'):
+    info = np.iinfo(dt)
+    lo, hi = int(info.min), int(info.max)
+    compare([[lo, True], [hi, 1.75]], dt)
+    for value in (lo-1, hi+1, float('nan'), float('inf'), -float('inf')):
+        compare([[value]], dt)
+    compare([[], []], dt)
+    compare([[1], [1, 2]], dt)
+    # Typed buffers and nested zero-dimensional arrays use strong cast semantics.
+    compare(np.array([hi+1 if hi < 2**63-1 else -1], dtype='int64'), dt)
+    compare([np.array(256, dtype='int64')], dt)
+
+for data in (2**64-1, [True, 2**63+1], [2**63+1, 2**64-1], [1, 2**63+1],
+             [-2**63, 2**63], [True, False], [[1.25, 2], [3, 4]], [2**53+1]):
+    compare(data)
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}

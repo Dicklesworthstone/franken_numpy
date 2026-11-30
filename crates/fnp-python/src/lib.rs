@@ -1368,62 +1368,83 @@ impl PyNdArray {
             .map_err(map_ufunc_error)
     }
 
-    fn parse_nested_python(
-        obj: &Bound<'_, PyAny>,
-        values: &mut Vec<f64>,
-        i64_values: &mut Vec<i64>,
-        saw_float: &mut bool,
-        saw_int: &mut bool,
+    fn pack_integer(value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<i128> {
+        // Zero-dimensional arrays carry a strong source dtype. NumPy
+        // scalars also use that cast for unsigned targets, but signed
+        // targets use checked scalar packing, like builtin integers.
+        if value.cast_exact::<PyInt>().is_err()
+            && value.cast_exact::<pyo3::types::PyFloat>().is_err()
+            && (matches!(dtype, DType::U8 | DType::U16 | DType::U32 | DType::U64)
+                || !cached_numpy_generic(value.py())
+                    .is_ok_and(|generic| value.is_instance(generic).unwrap_or(false)))
+            && let Some(scalar) = Self::try_from_pep3118_buffer(value.py(), value)?
+            && scalar.ndim() == 0
+        {
+            let cast = scalar
+                .to_storage()
+                .map_err(map_ufunc_error)?
+                .cast_to(dtype)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            return cast
+                .get_i128(0)
+                .map_err(|err| PyValueError::new_err(err.to_string()));
+        }
+        let integer = value.py().get_type::<PyInt>().call1((value,))?;
+        let integer = integer.extract::<i128>()?;
+        let (minimum, maximum) = match dtype {
+            DType::I8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
+            DType::I16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
+            DType::I32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+            DType::I64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+            DType::U8 => (0, i128::from(u8::MAX)),
+            DType::U16 => (0, i128::from(u16::MAX)),
+            DType::U32 => (0, i128::from(u32::MAX)),
+            DType::U64 => (0, i128::from(u64::MAX)),
+            _ => unreachable!("integer dtype was checked"),
+        };
+        if integer < minimum || integer > maximum {
+            return Err(PyOverflowError::new_err(format!(
+                "Python integer {integer} out of bounds for {}",
+                PyDType::canonical_name(dtype)
+            )));
+        }
+        Ok(integer)
+    }
+
+    // Discover the rectangular shape while packing each scalar exactly once.
+    // A text scalar is a leaf even though Python strings are iterable.
+    fn parse_nested_python<'py>(
+        obj: &Bound<'py, PyAny>,
+        depth: usize,
+        pack: &mut impl FnMut(&Bound<'py, PyAny>) -> PyResult<()>,
     ) -> PyResult<Vec<usize>> {
-        if obj.is_instance_of::<PyBool>() {
-            let b = obj.extract::<bool>()?;
-            values.push(if b { 1.0 } else { 0.0 });
-            i64_values.push(i64::from(b));
-            return Ok(Vec::new());
-        }
-        if obj.is_instance_of::<PyInt>() {
-            let v = obj.extract::<i64>()?;
-            values.push(v as f64);
-            i64_values.push(v);
-            *saw_int = true;
-            return Ok(Vec::new());
-        }
-        if let Ok(v) = obj.extract::<f64>() {
-            values.push(v);
-            i64_values.push(v as i64);
-            *saw_float = true;
-            return Ok(Vec::new());
-        }
-        if let Ok(seq) = obj.try_iter() {
-            let items: Vec<Bound<'_, PyAny>> = seq.collect::<PyResult<Vec<_>>>()?;
-            if items.is_empty() {
-                return Ok(vec![0]);
+        if !obj.is_instance_of::<PyInt>()
+            && !obj.is_instance_of::<pyo3::types::PyFloat>()
+            && !obj.is_instance_of::<PyString>()
+            && !obj.is_instance_of::<PyBytes>()
+            && let Ok(items) = obj.try_iter()
+        {
+            if depth == 64 {
+                return Err(PyValueError::new_err("maximum array dimension of 64 exceeded"));
             }
-            let mut sub_shape: Option<Vec<usize>> = None;
-            for item in &items {
-                let child_shape =
-                    Self::parse_nested_python(item, values, i64_values, saw_float, saw_int)?;
-                if let Some(ref expected) = sub_shape {
-                    if &child_shape != expected {
-                        return Err(PyValueError::new_err(
-                            "setting an array element with a sequence (inhomogeneous shape)",
-                        ));
-                    }
-                } else {
-                    sub_shape = Some(child_shape);
+            let mut sub_shape = None;
+            let mut count = 0;
+            for item in items {
+                let shape = Self::parse_nested_python(&item?, depth + 1, pack)?;
+                if sub_shape.as_ref().is_some_and(|expected| expected != &shape) {
+                    return Err(PyValueError::new_err(
+                        "setting an array element with a sequence (inhomogeneous shape)",
+                    ));
                 }
+                sub_shape = Some(shape);
+                count += 1;
             }
-            let mut out_shape = Vec::with_capacity(1 + sub_shape.as_ref().map_or(0, Vec::len));
-            out_shape.push(items.len());
-            if let Some(sub) = sub_shape {
-                out_shape.extend(sub);
-            }
-            return Ok(out_shape);
+            let mut shape = vec![count];
+            shape.extend(sub_shape.unwrap_or_default());
+            return Ok(shape);
         }
-        Err(PyTypeError::new_err(format!(
-            "PyNdArray cannot convert object of type '{}' to numeric element",
-            obj.get_type().name()?
-        )))
+        pack(obj)?;
+        Ok(Vec::new())
     }
 
     fn coerce_any_to_ufunc_array(
@@ -1442,37 +1463,62 @@ impl PyNdArray {
         } else if let Some(from_buf) = Self::try_from_pep3118_buffer(py, data)?
         {
             from_buf
+        } else if let Some(target) = dtype.filter(|dt| dt.is_integer()) {
+            // Python scalars are packed with range checks. Buffer operands above
+            // already have a source dtype and use the array casting rules.
+            let mut integers = Vec::new();
+            let shape = Self::parse_nested_python(data, 0, &mut |value| {
+                integers.push(Self::pack_integer(value, target)?);
+                Ok(())
+            })?;
+            let mut storage = ArrayStorage::zeros(target, integers.len());
+            for (index, integer) in integers.into_iter().enumerate() {
+                storage.set_i128(index, integer).map_err(map_ufunc_error)?;
+            }
+            UFuncArray::from_storage(shape, storage).map_err(map_ufunc_error)?
         } else {
-            let mut f64_vals = Vec::new();
-            let mut i64_vals = Vec::new();
-            let mut saw_float = false;
-            let mut saw_int = false;
-            let inferred_shape = Self::parse_nested_python(
-                data,
-                &mut f64_vals,
-                &mut i64_vals,
-                &mut saw_float,
-                &mut saw_int,
-            )?;
-            let inferred_dtype = if saw_float {
-                DType::F64
-            } else if saw_int {
-                DType::I64
-            } else if f64_vals.is_empty() {
-                DType::F64
-            } else {
-                DType::Bool
+            let mut floats = Vec::new();
+            let mut integers = Vec::new();
+            let mut inferred_dtype = None;
+            let shape = Self::parse_nested_python(data, 0, &mut |value| {
+                let dt = if value.is_instance_of::<PyBool>() {
+                    let flag = u64::from(value.extract::<bool>()?);
+                    integers.push(flag);
+                    floats.push(flag as f64);
+                    DType::Bool
+                } else if value.is_instance_of::<PyInt>() {
+                    if let Ok(integer) = value.extract::<i64>() {
+                        integers.push(integer as u64);
+                        floats.push(integer as f64);
+                        DType::I64
+                    } else if let Ok(integer) = value.extract::<u64>() {
+                        integers.push(integer);
+                        floats.push(integer as f64);
+                        DType::U64
+                    } else if dtype.is_some_and(|dt| dt.is_float() || dt == DType::Bool) {
+                        floats.push(if dtype == Some(DType::Bool) {
+                            f64::from(u8::from(value.is_truthy()?))
+                        } else {
+                            value.extract::<f64>()?
+                        });
+                        DType::F64
+                    } else {
+                        return Err(PyOverflowError::new_err("Python integer exceeds native integer range"));
+                    }
+                } else {
+                    floats.push(value.extract::<f64>()?);
+                    DType::F64
+                };
+                inferred_dtype = Some(inferred_dtype.map_or(dt, |previous| fnp_dtype::promote(previous, dt)));
+                Ok(())
+            })?;
+            let source = match inferred_dtype.unwrap_or(DType::F64) {
+                DType::I64 => ArrayStorage::I64(integers.into_iter().map(|v| v as i64).collect()),
+                DType::U64 => ArrayStorage::U64(integers),
+                DType::Bool => ArrayStorage::Bool(integers.into_iter().map(|v| v != 0).collect()),
+                _ => ArrayStorage::F64(floats),
             };
-            let target_dtype = dtype.unwrap_or(inferred_dtype);
-            let storage = match (inferred_dtype, target_dtype) {
-                (DType::I64, DType::I64) => ArrayStorage::I64(i64_vals),
-                (DType::Bool, DType::Bool) => {
-                    ArrayStorage::Bool(i64_vals.into_iter().map(|v| v != 0).collect())
-                }
-                _ => ArrayStorage::F64(f64_vals),
-            };
-            UFuncArray::from_storage_with_dtype(inferred_shape, storage, target_dtype)
-                .map_err(map_ufunc_error)?
+            UFuncArray::from_storage(shape, source).map_err(map_ufunc_error)?
         };
 
         if let Some(target_dtype) = dtype
@@ -2179,51 +2225,7 @@ impl PyNdArray {
         let mut storage = self.array.to_storage().map_err(map_ufunc_error)?;
         let dtype = self.array.dtype();
         if dtype.is_integer() {
-            // Zero-dimensional arrays carry a strong source dtype. NumPy
-            // scalars also use that cast for unsigned targets, but signed
-            // targets use checked scalar packing, like builtin integers.
-            if value.cast_exact::<PyInt>().is_err()
-                && value.cast_exact::<pyo3::types::PyFloat>().is_err()
-                && (matches!(dtype, DType::U8 | DType::U16 | DType::U32 | DType::U64)
-                    || !cached_numpy_generic(value.py())
-                        .is_ok_and(|generic| value.is_instance(generic).unwrap_or(false)))
-                && let Some(scalar) = Self::try_from_pep3118_buffer(value.py(), value)?
-                && scalar.ndim() == 0
-            {
-                let cast = scalar
-                    .to_storage()
-                    .map_err(map_ufunc_error)?
-                    .cast_to(dtype)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                let integer = cast
-                    .get_i128(0)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                storage
-                    .set_i128(flat, integer)
-                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                let array = UFuncArray::from_storage(self.array.shape().to_vec(), storage)
-                    .map_err(map_ufunc_error)?;
-                return self.replace_same_layout(array);
-            }
-            let integer = value.py().get_type::<PyInt>().call1((value,))?;
-            let integer = integer.extract::<i128>()?;
-            let (minimum, maximum) = match dtype {
-                DType::I8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
-                DType::I16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
-                DType::I32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
-                DType::I64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
-                DType::U8 => (0, i128::from(u8::MAX)),
-                DType::U16 => (0, i128::from(u16::MAX)),
-                DType::U32 => (0, i128::from(u32::MAX)),
-                DType::U64 => (0, i128::from(u64::MAX)),
-                _ => unreachable!("integer dtype was checked"),
-            };
-            if integer < minimum || integer > maximum {
-                return Err(PyOverflowError::new_err(format!(
-                    "Python integer {integer} out of bounds for {}",
-                    PyDType::canonical_name(dtype)
-                )));
-            }
+            let integer = Self::pack_integer(value, dtype)?;
             storage
                 .set_i128(flat, integer)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
