@@ -116,7 +116,10 @@ fn dtype_joins_warn_once_per_complex_operand_for_contiguous_and_strided_casts() 
         UFuncArray::stack_with_dtype(&inputs, axis, DType::U32, "unsafe").unwrap();
         assert_eq!(take_complex_warning_count(), 2);
     }
+    UFuncArray::concatenate_flat_with_dtype(&inputs, DType::U32, "unsafe").unwrap();
+    assert_eq!(take_complex_warning_count(), 2);
     assert!(UFuncArray::stack_with_dtype(&inputs, 0, DType::U32, "safe").is_err());
+    assert!(UFuncArray::concatenate_flat_with_dtype(&inputs, DType::U32, "safe").is_err());
     assert_eq!(take_complex_warning_count(), 0);
 }
 
@@ -159,7 +162,7 @@ fn invoke(
             }
             (Some(axis), None) => UFuncArray::concatenate(&refs, axis),
             (None, None) => UFuncArray::concatenate_flat(&refs),
-            _ => unreachable!("flat explicit-dtype join has no native entrypoint"),
+            (None, Some(dtype)) => UFuncArray::concatenate_flat_with_dtype(&refs, dtype, casting),
         },
         "stack" => match dtype {
             Some(dtype) => UFuncArray::stack_with_dtype(&refs, axis.unwrap(), dtype, casting),
@@ -411,6 +414,99 @@ fn complex_join_dtype_overrides_cast_original_inputs_once() {
 }
 
 #[test]
+fn flat_dtype_joins_match_numpy_for_mixed_ranks_and_exact_integers() {
+    let scalar = complex(&[], &[(1.75, -2.5)], DType::Complex128);
+    let matrix = real(&[2, 2], &[3.125, -4.75, -0.0, 6.0], DType::F32);
+    let tensor = complex(&[1, 2, 1], &[(-3.75, 4.0), (0.0, 5.0)], DType::Complex64);
+    let empty = complex(&[2, 0, 3], &[], DType::Complex128);
+    let signed = UFuncArray::from_storage(
+        vec![1, 2],
+        ArrayStorage::I64(vec![(1i64 << 53) + 1, i64::MAX]),
+    )
+    .unwrap();
+    let unsigned = UFuncArray::from_storage(
+        vec![2],
+        ArrayStorage::U64(vec![(1u64 << 63) + 1, u64::MAX]),
+    )
+    .unwrap();
+    let mut batch = OracleBatch::default();
+    for dtype in [
+        DType::Bool,
+        DType::I8,
+        DType::I32,
+        DType::I64,
+        DType::U8,
+        DType::U32,
+        DType::U64,
+        DType::F16,
+        DType::F32,
+        DType::F64,
+        DType::Complex64,
+        DType::Complex128,
+    ] {
+        for casting in ["no", "equiv", "safe", "same_kind", "unsafe", "unknown"] {
+            for arrays in [
+                vec![scalar.clone(), matrix.clone(), tensor.clone(), empty.clone()],
+                vec![signed.clone(), scalar.clone(), unsigned.clone()],
+                vec![empty.clone()],
+            ] {
+                batch.push("concatenate", &arrays, None, Some(dtype), casting);
+            }
+        }
+    }
+    for array in [&signed, &unsigned, &scalar, &matrix, &empty] {
+        batch.push(
+            "concatenate",
+            std::slice::from_ref(array),
+            None,
+            Some(array.dtype()),
+            "no",
+        );
+    }
+    batch.push("concatenate", &[], None, Some(DType::F64), "unsafe");
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn flat_dtype_joins_validate_layout_and_casting_before_diagnostics() {
+    let array = complex(&[], &[(f64::NAN, 1.0)], DType::Complex128);
+    let malformed = UFuncArray::new(vec![3], vec![1.0, 2.0, 3.0], DType::Complex128).unwrap();
+    let _errors = errstate(None, None, None, None, Some(FloatErrorMode::Raise));
+    let previous = set_complex_warning_mode(ComplexWarningMode::Raise);
+    take_complex_warning_count();
+    take_float_error_events();
+
+    assert!(matches!(
+        UFuncArray::concatenate_flat_with_dtype(&[&array, &malformed], DType::I32, "unsafe"),
+        Err(UFuncError::Msg(_))
+    ));
+    for casting in ["safe", "same_kind", "unknown"] {
+        assert!(matches!(
+            UFuncArray::concatenate_flat_with_dtype(&[&array], DType::I32, casting),
+            Err(UFuncError::Msg(_))
+        ));
+    }
+    assert!(matches!(
+        UFuncArray::concatenate_flat_with_dtype(&[&array], DType::I32, "unsafe"),
+        Err(UFuncError::ComplexWarning)
+    ));
+    assert_eq!(take_complex_warning_count(), 0);
+    assert!(take_float_error_events().is_empty());
+
+    let _ = set_complex_warning_mode(ComplexWarningMode::Warn);
+    assert!(matches!(
+        UFuncArray::concatenate_flat_with_dtype(&[&array], DType::I32, "unsafe"),
+        Err(UFuncError::FloatingPoint {
+            kind: FloatErrorKind::Invalid,
+            ..
+        })
+    ));
+    assert_eq!(take_complex_warning_count(), 1);
+    let _ = set_complex_warning_mode(previous);
+    take_float_error_events();
+}
+
+#[test]
 fn complex_convenience_joins_preserve_pairs_and_promote_dimensions() {
     let mut batch = OracleBatch::default();
     for shape in [&[][..], &[3][..], &[2, 3][..], &[1, 2, 3][..]] {
@@ -603,6 +699,20 @@ fn uint32_join_casts_follow_destination_vector_runs() {
                 } else {
                     real(shape, &data, dtype)
                 };
+                batch.push(
+                    "concatenate",
+                    &[source.clone(), source.clone()],
+                    None,
+                    Some(DType::U32),
+                    "unsafe",
+                );
+                batch.push(
+                    "concatenate",
+                    std::slice::from_ref(&source),
+                    None,
+                    Some(DType::U32),
+                    "unsafe",
+                );
                 for axis in 0..shape.len() {
                     batch.push(
                         "concatenate",
@@ -685,6 +795,8 @@ fn uint32_join_invalid_status_is_aggregated_per_operand() {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         UFuncArray::stack_with_dtype(&[&source, &source], -1, DType::U32, "unsafe").unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        UFuncArray::concatenate_flat_with_dtype(&[&source, &source], DType::U32, "unsafe").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
     calls.store(0, Ordering::SeqCst);
     let bad = complex(&[8, 2], &[(f64::NAN, 0.0); 16], DType::Complex128);

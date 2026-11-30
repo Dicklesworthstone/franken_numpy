@@ -16387,6 +16387,25 @@ impl UFuncArray {
         Self::concatenate(&refs, 0)
     }
 
+    /// Flatten logical elements in C order and concatenate with dtype and
+    /// casting control (`np.concatenate(arrays, axis=None, dtype=, casting=)`).
+    ///
+    /// Inputs may have different ranks, including scalars and empty arrays.
+    /// Each original operand is cast directly to the requested dtype, retaining
+    /// exact integer storage and reporting cast diagnostics once per operand.
+    pub fn concatenate_flat_with_dtype(
+        arrays: &[&Self],
+        dtype: DType,
+        casting: &str,
+    ) -> Result<Self, UFuncError> {
+        for array in arrays {
+            array.complex_logical_shape("concatenate")?;
+        }
+        let flat: Vec<Self> = arrays.iter().map(|array| array.ravel()).collect();
+        let refs: Vec<&Self> = flat.iter().collect();
+        Self::concatenate_with_dtype(&refs, 0, dtype, casting)
+    }
+
     /// Alias for concatenate (np.concat, NumPy 2.0).
     ///
     /// NumPy 2.0 added `np.concat` as a shorter alias for `np.concatenate`.
