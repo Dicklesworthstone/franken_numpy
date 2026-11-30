@@ -119,7 +119,11 @@ import json, sys, warnings
 import numpy as np
 cases = json.load(sys.stdin)
 for case in cases:
-    raw = np.array([float(x) for x in case['input']], dtype=np.float64)
+    integer_source = case['operation'] == 'cond' and np.dtype(case['input_dtype']).kind in 'iu'
+    if integer_source:
+        raw = np.array([int(x) for x in case['input']], dtype=case['input_dtype'])
+    else:
+        raw = np.array([float(x) for x in case['input']], dtype=np.float64)
     if case['input_dtype'].startswith('complex'):
         raw = raw.view(np.complex128)
     with warnings.catch_warnings():
@@ -132,8 +136,10 @@ for case in cases:
             if case['operation'] == 'vector_norm':
                 axis = tuple(case['axes']) if case['axes'] is not None else case['axis']
                 expected = np.linalg.vector_norm(source, axis=axis, keepdims=case['keepdims'], ord=order)
-            else:
+            elif case['operation'] == 'matrix_norm':
                 expected = np.linalg.matrix_norm(source, keepdims=case['keepdims'], ord=order)
+            else:
+                expected = np.asarray(np.linalg.cond(source, p=order))
         except (ValueError, TypeError, np.linalg.LinAlgError) as error:
             assert 'error' in case['actual'], (case, type(error).__name__, str(error))
             continue
@@ -169,6 +175,7 @@ print(f'NumPy {np.__version__}: {len(cases)} native norm cases passed')
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    eprintln!("{}", String::from_utf8_lossy(&output.stdout));
 }
 
 #[test]
@@ -561,4 +568,185 @@ fn half_scalar_norm_retains_float32_dot_accumulation_before_the_final_cast() {
         .parse()
         .unwrap();
     assert_eq!(a.norm(None).unwrap(), expected);
+}
+
+fn condition_case(cases: &mut Vec<Value>, array: &UFuncArray, order: Option<&str>) {
+    let mut shape = array.shape().to_vec();
+    if array.dtype().is_complex() {
+        shape.pop();
+    }
+    let input: Vec<String> = if array.dtype().is_integer() {
+        let storage = array.to_storage().unwrap();
+        (0..storage.len())
+            .map(|index| storage.get_i128(index).unwrap().to_string())
+            .collect()
+    } else {
+        array.values().iter().map(f64::to_string).collect()
+    };
+    cases.push(json!({
+        "operation": "cond", "shape": shape,
+        "input_dtype": dtype_name(array.dtype()), "input": input,
+        "order": order, "actual": result_record(array.cond_with_order(order))
+    }));
+}
+
+#[test]
+fn condition_numbers_preserve_numeric_dtypes_and_independent_matrix_stacks() {
+    let mut cases = Vec::new();
+    for dtype in [
+        DType::Bool, DType::I8, DType::I16, DType::I32, DType::I64,
+        DType::U8, DType::U16, DType::U32, DType::U64,
+        DType::F32, DType::F64, DType::Complex64, DType::Complex128,
+    ] {
+        for shape in [
+            vec![1, 1], vec![3, 3], vec![2, 3, 3], vec![2, 1, 3, 3],
+            vec![4, 2], vec![2, 4], vec![2, 4, 2],
+        ] {
+            let m = shape[shape.len() - 2];
+            let n = shape[shape.len() - 1];
+            let elements: usize = shape.iter().product();
+            let mut data = Vec::new();
+            for index in 0..elements {
+                let lane = index / (m * n);
+                let row = (index / n) % m;
+                let column = index % n;
+                let real = if row == column {
+                    4.0 + (lane + row) as f64
+                } else if dtype == DType::Bool {
+                    0.0
+                } else {
+                    ((row * 3 + column + lane) % 3) as f64
+                };
+                data.push(real);
+                if dtype.is_complex() {
+                    data.push(((row + 2 * column + lane) % 4) as f64 * 0.25 - 0.25);
+                }
+            }
+            let array = input(&shape, dtype, &data);
+            for order in [
+                None, Some("2"), Some("-2"), Some("1"), Some("-1"),
+                Some("inf"), Some("-inf"), Some("fro"), Some("nuc"),
+            ] {
+                condition_case(&mut cases, &array, order);
+            }
+            assert_eq!(array.cond_array().unwrap(), array.cond_with_order(None).unwrap());
+            if shape.len() == 2 {
+                assert_eq!(array.cond().unwrap(), array.cond_array().unwrap().values()[0]);
+            } else {
+                assert!(array.cond().is_err());
+            }
+        }
+    }
+    check_numpy(&cases);
+}
+
+#[test]
+fn condition_numbers_handle_singular_nan_and_infinite_lanes_independently() {
+    let mut cases = Vec::new();
+    for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+        for exceptional in [0.0, f64::NAN, f64::INFINITY] {
+            // The surrounding invertible lanes expose batch-wide error handling.
+            let real = [4.0, 0.0, 0.0, 2.0, exceptional, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 1.0];
+            let data = if dtype.is_complex() {
+                real.into_iter().flat_map(|value| [value, 0.0]).collect()
+            } else {
+                real.to_vec()
+            };
+            let array = input(&[3, 2, 2], dtype, &data);
+            for order in [None, Some("2"), Some("-2"), Some("nuc")] {
+                condition_case(&mut cases, &array, order);
+            }
+            for order in ["1", "-1", "inf", "-inf", "fro"] {
+                if dtype.is_complex() && exceptional.is_infinite() {
+                    // The shared complex LU kernel has a finite-input policy.
+                    assert!(array.cond_with_order(Some(order)).is_err());
+                } else {
+                    condition_case(&mut cases, &array, Some(order));
+                }
+            }
+        }
+        let zeros = input(&[2, 2], dtype, &vec![0.0; if dtype.is_complex() { 8 } else { 4 }]);
+        for order in [None, Some("-2"), Some("1"), Some("fro"), Some("nuc")] {
+            condition_case(&mut cases, &zeros, order);
+        }
+    }
+    check_numpy(&cases);
+    let _guard = fnp_ufunc::errstate(
+        Some(fnp_ufunc::FloatErrorMode::Raise), None, None, None, None,
+    );
+    let policy = fnp_ufunc::geterr();
+    let zero = input(&[2, 2], DType::F64, &[0.0; 4]);
+    assert_eq!(zero.cond().unwrap(), f64::INFINITY);
+    assert_eq!(zero.cond_with_order(Some("fro")).unwrap().values(), &[f64::INFINITY]);
+    assert_eq!(fnp_ufunc::geterr(), policy);
+    let nan = input(&[1, 1], DType::F64, &[f64::NAN]);
+    assert!(nan.cond().is_err());
+    assert_eq!(fnp_ufunc::geterr(), policy);
+}
+
+#[test]
+fn condition_numbers_validate_empty_shapes_orders_and_source_storage() {
+    let mut cases = Vec::new();
+    for dtype in [DType::F16, DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+        for shape in [
+            vec![], vec![2], vec![0, 0], vec![0, 3], vec![3, 0],
+            vec![2, 0, 0], vec![0, 2, 2], vec![2, 0, 3, 3], vec![0, 2, 3],
+        ] {
+            let count = shape.iter().product::<usize>() * if dtype.is_complex() { 2 } else { 1 };
+            let array = input(&shape, dtype, &vec![1.0; count]);
+            for order in [None, Some("-2"), Some("fro"), Some("1"), Some("nuc"), Some("3")] {
+                condition_case(&mut cases, &array, order);
+            }
+        }
+    }
+    check_numpy(&cases);
+    let malformed = UFuncArray::new(vec![2, 3], vec![1.0; 6], DType::Complex128).unwrap();
+    assert!(malformed.cond_array().is_err());
+    let temporal = UFuncArray::new(vec![2, 2], vec![1.0; 4], DType::DateTime64).unwrap();
+    assert!(temporal.cond_array().is_err());
+    for dtype in [DType::F64, DType::Complex64] {
+        let unoccupied = input(&[0, usize::MAX, usize::MAX], dtype, &[]);
+        for order in [None, Some("-2"), Some("fro"), Some("nuc")] {
+            let result = unoccupied.cond_with_order(order).unwrap();
+            assert_eq!(result.shape(), &[0]);
+            assert!(result.values().is_empty());
+        }
+    }
+    for dtype in [DType::I64, DType::U64] {
+        let raw = UFuncArray::new(vec![1, 1], vec![1.25], dtype).unwrap();
+        assert!(raw.cond_array().is_err());
+        assert!(raw.cond_with_order(Some("fro")).is_err());
+    }
+}
+
+#[test]
+fn condition_numbers_round_source_values_and_keep_exact_integer_provenance() {
+    let mut cases = Vec::new();
+    let raw = input(&[2, 2], DType::F32,
+        &[16_777_217.0, 16_777_216.0, 16_777_216.0, 16_777_217.0]);
+    let rounded = input(&[2, 2], DType::F32, &[16_777_216.0; 4]);
+    for order in [None, Some("-2"), Some("1"), Some("fro")] {
+        assert_eq!(raw.cond_with_order(order).unwrap(), rounded.cond_with_order(order).unwrap());
+    }
+    for storage in [
+        ArrayStorage::I64(vec![9_007_199_254_740_993, 1, 3, 9_007_199_254_740_995]),
+        ArrayStorage::U64(vec![u64::MAX, 0, 0, 9_007_199_254_740_997]),
+    ] {
+        let array = UFuncArray::from_storage(vec![2, 2], storage).unwrap();
+        for order in [None, Some("-2"), Some("1"), Some("-1"), Some("fro")] {
+            condition_case(&mut cases, &array, order);
+        }
+    }
+    for dtype in [DType::F32, DType::Complex64] {
+        let data = if dtype.is_complex() {
+            vec![3.00000013, 0.00000013, 0.33333335, -0.125, 0.100000005, 0.25, 1.00000007, 0.0]
+        } else {
+            vec![3.00000013, 0.33333335, 0.100000005, 1.00000007]
+        };
+        let array = input(&[2, 2], dtype, &data);
+        for order in [None, Some("-2"), Some("1"), Some("-1"), Some("inf"), Some("fro"), Some("nuc")] {
+            condition_case(&mut cases, &array, order);
+        }
+    }
+    check_numpy(&cases);
 }

@@ -22876,19 +22876,188 @@ impl UFuncArray {
         ))
     }
 
-    /// Condition number (np.linalg.cond).
+    /// Scalar 2-norm condition number of a real or complex matrix.
+    /// Use [`Self::cond_array`] for stacks and [`Self::cond_with_order`] for
+    /// an explicit matrix norm.
     pub fn cond(&self) -> Result<f64, UFuncError> {
-        if self.shape.len() != 2 {
-            return Err(UFuncError::Msg("cond: input must be a 2-D array".into()));
+        if self.complex_logical_shape("cond")?.len() != 2 {
+            return Err(UFuncError::Msg(
+                "cond: a scalar result requires a logical 2-D array".into(),
+            ));
         }
-        let m = self.shape[0];
-        let n = self.shape[1];
-        let result = if m == n {
-            fnp_linalg::cond_nxn(&self.values, n)
+        Ok(self.cond_array()?.values[0])
+    }
+
+    /// 2-norm condition numbers over the final two logical dimensions.
+    ///
+    /// Leading dimensions identify independent matrices. Rectangular and
+    /// complex matrices are supported; each result is real and has the source
+    /// component precision (integers and Booleans produce float64).
+    pub fn cond_array(&self) -> Result<Self, UFuncError> {
+        self.cond_with_order(None)
+    }
+
+    /// Matrix condition numbers with NumPy's norm-order semantics.
+    ///
+    /// `None`, `"2"`, and `"-2"` use the largest/smallest singular-value ratio
+    /// or its reciprocal, and accept rectangular matrices. `"1"`, `"-1"`,
+    /// `"inf"`, `"-inf"`, `"fro"`/`"f"`, and `"nuc"` require square matrices
+    /// and multiply the norms of the input and its double-precision inverse.
+    /// Singular lanes produce infinity, except that the nuclear norm reports
+    /// the failed SVD of the undefined inverse. Empty batches are valid; an
+    /// empty matrix core is not. Nonspectral complex inversion retains the
+    /// native LU kernel's finite-input policy.
+    pub fn cond_with_order(&self, order: Option<&str>) -> Result<Self, UFuncError> {
+        let operation = "cond";
+        let shape = self.complex_logical_shape(operation)?;
+        if shape.len() < 2 {
+            return Err(UFuncError::Msg(
+                "cond: input must have at least two logical dimensions".into(),
+            ));
+        }
+        let (m, n) = (shape[shape.len() - 2], shape[shape.len() - 1]);
+        if m == 0 || n == 0 {
+            return Err(UFuncError::Msg("cond is not defined on empty arrays".into()));
+        }
+        let order = order.unwrap_or("2");
+        let spectral = matches!(order, "2" | "-2");
+        if !spectral && m != n {
+            return Err(UFuncError::Msg(
+                "cond: nonspectral orders require square matrices".into(),
+            ));
+        }
+        let dtype = Self::linalg_output_dtype(&[self], operation)?;
+        if !matches!(
+            order,
+            "2" | "-2" | "1" | "-1" | "inf" | "+inf" | "-inf" | "fro" | "f" | "nuc"
+        ) {
+            return Err(UFuncError::Msg(format!("cond: invalid order '{order}'")));
+        }
+        let real_dtype = if matches!(dtype, DType::F32 | DType::Complex64) {
+            DType::F32
         } else {
-            fnp_linalg::cond_mxn(&self.values, m, n)
+            DType::F64
         };
-        result.map_err(|e| UFuncError::Msg(format!("{e}")))
+        let batch_shape = shape[..shape.len() - 2].to_vec();
+        let batch_count = if batch_shape.contains(&0) {
+            0
+        } else {
+            element_count(&batch_shape).map_err(UFuncError::Shape)?
+        };
+        let mut values = try_zeroed_f64(batch_count, operation)?;
+        // Avoid multiplying huge, unoccupied core dimensions. Shape, dtype,
+        // and order still undergo the same checks for empty stacks.
+        if batch_count == 0 {
+            return Self::from_linalg_values(batch_shape, values, real_dtype);
+        }
+        let components = if dtype.is_complex() { 2 } else { 1 };
+        let matrix_len = m
+            .checked_mul(n)
+            .and_then(|count| count.checked_mul(components))
+            .ok_or(UFuncError::Shape(ShapeError::Overflow))?;
+        let working_dtype = if dtype.is_complex() {
+            DType::Complex128
+        } else {
+            DType::F64
+        };
+        // Materialize typed input before widening, preserving narrow source
+        // rounding and exact integer sidecars instead of raw f64 cells.
+        let source = self.cast_numeric_storage(working_dtype, false)?;
+        let expected = batch_count
+            .checked_mul(matrix_len)
+            .ok_or(UFuncError::Shape(ShapeError::Overflow))?;
+        if source.values.len() != expected {
+            return Err(UFuncError::InvalidInputLength {
+                expected,
+                actual: source.values.len(),
+            });
+        }
+        // NumPy suppresses floating-point errors within cond, including
+        // divide-by-zero for singular matrices. Restore the caller's policy
+        // on every successful or failing return.
+        let _errors = errstate(Some(FloatErrorMode::Ignore), None, None, None, None);
+        for (batch, matrix) in source.values.chunks_exact(matrix_len).enumerate() {
+            let has_nan = matrix.iter().any(|value| value.is_nan());
+            let has_infinity = matrix.iter().any(|value| value.is_infinite());
+            let value = if spectral {
+                if has_nan {
+                    return Err(UFuncError::Msg(
+                        fnp_linalg::LinAlgError::SvdNonConvergence.to_string(),
+                    ));
+                }
+                if has_infinity {
+                    values[batch] = f64::INFINITY;
+                    continue;
+                }
+                let spectrum = if dtype.is_complex() {
+                    fnp_linalg::complex_svd_mxn(matrix, m, n)
+                } else {
+                    fnp_linalg::svd_mxn(matrix, m, n)
+                }
+                .map_err(|error| UFuncError::Msg(error.to_string()))?;
+                let (largest, smallest) = (spectrum[0], spectrum[spectrum.len() - 1]);
+                let (numerator, denominator) = if order == "-2" {
+                    (smallest, largest)
+                } else {
+                    (largest, smallest)
+                };
+                if real_dtype == DType::F32 {
+                    // SVD returns source-precision singular values before
+                    // NumPy divides them, not one final cast of an f64 ratio.
+                    f64::from(numerator as f32 / denominator as f32)
+                } else {
+                    numerator / denominator
+                }
+            } else if order == "nuc" && has_nan {
+                return Err(UFuncError::Msg(
+                    fnp_linalg::LinAlgError::SvdNonConvergence.to_string(),
+                ));
+            } else if has_nan {
+                f64::NAN
+            } else if order == "nuc" && has_infinity {
+                f64::INFINITY
+            } else {
+                let inverse = if dtype.is_complex() {
+                    fnp_linalg::complex_inv_nxn(matrix, n)
+                } else {
+                    fnp_linalg::inv_nxn(matrix, n)
+                };
+                match inverse {
+                    Ok(inverse) => {
+                        let typed_matrix = Self::from_linalg_values(
+                            vec![n, n],
+                            try_collect_f64(matrix.iter().copied(), operation)?,
+                            dtype,
+                        )?;
+                        let input_norm = typed_matrix.matrix_norm(Some(order), false)?;
+                        // NumPy's cond requests a double-precision inverse
+                        // even for float32/complex64 inputs. Rounding it to the
+                        // source dtype first changes the resulting condition.
+                        let inverse =
+                            Self::from_linalg_values(vec![n, n], inverse, working_dtype)?;
+                        let inverse_norm = inverse.matrix_norm(Some(order), false)?;
+                        input_norm.values[0] * inverse_norm.values[0]
+                    }
+                    Err(fnp_linalg::LinAlgError::SolverSingularity) if order != "nuc" => {
+                        f64::INFINITY
+                    }
+                    Err(fnp_linalg::LinAlgError::SolverSingularity) => {
+                        return Err(UFuncError::Msg(
+                            fnp_linalg::LinAlgError::SvdNonConvergence.to_string(),
+                        ));
+                    }
+                    Err(error) => return Err(UFuncError::Msg(error.to_string())),
+                }
+            };
+            // Undefined ratios/products denote an infinite condition number
+            // unless NaN was already part of this particular source matrix.
+            values[batch] = if value.is_nan() && !has_nan {
+                f64::INFINITY
+            } else {
+                value
+            };
+        }
+        Self::from_linalg_values(batch_shape, values, real_dtype)
     }
 
     /// LU factorization (scipy.linalg.lu_factor equivalent).
