@@ -1704,6 +1704,13 @@ impl PyNdArray {
         Ok(std::borrow::Cow::Owned(casted))
     }
 
+    fn reduction_dtype(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Option<DType>> {
+        dtype
+            .filter(|value| !value.is_none())
+            .map(|value| PyDType::resolve_spec(Some(value)))
+            .transpose()
+    }
+
     fn reshape_for_keepdims(&self, out: UFuncArray, axis: Option<isize>) -> PyResult<UFuncArray> {
         let kept_shape: Vec<isize> = match axis {
             None => vec![1isize; self.array.ndim()],
@@ -2504,25 +2511,16 @@ impl PyNdArray {
         dtype: Option<&Bound<'py, PyAny>>,
         keepdims: bool,
     ) -> PyResult<Py<PyAny>> {
-        let src = self.array_with_optional_dtype(dtype)?;
         let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
-        let mut out = if let Some(axes) = multi_axes {
-            src.reduce_mean_axes(&axes, keepdims)
-                .map_err(map_ufunc_error)?
-        } else {
-            src.reduce_mean(single_axis, keepdims)
-                .map_err(map_ufunc_error)?
-        };
-        if let Some(dt_obj) = dtype
-            && !dt_obj.is_none()
-        {
-            let target = PyDType::resolve_spec(Some(dt_obj))?;
-            if out.dtype() != target {
-                let storage = out.to_storage().map_err(map_ufunc_error)?;
-                out = UFuncArray::from_storage_with_dtype(out.shape().to_vec(), storage, target)
-                    .map_err(map_ufunc_error)?;
+        let out = match (multi_axes, Self::reduction_dtype(dtype)?) {
+            (Some(axes), Some(dtype)) => {
+                self.array.reduce_mean_axes_with_dtype(&axes, keepdims, dtype)
             }
+            (None, Some(dtype)) => self.array.reduce_mean_with_dtype(single_axis, keepdims, dtype),
+            (Some(axes), None) => self.array.reduce_mean_axes(&axes, keepdims),
+            (None, None) => self.array.reduce_mean(single_axis, keepdims),
         }
+        .map_err(map_ufunc_error)?;
         Self::wrap_reduction_output(py, out, keepdims)
     }
 
@@ -2535,25 +2533,18 @@ impl PyNdArray {
         ddof: usize,
         keepdims: bool,
     ) -> PyResult<Py<PyAny>> {
-        let src = self.array_with_optional_dtype(dtype)?;
         let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
-        let mut out = if let Some(axes) = multi_axes {
-            src.reduce_var_axes(&axes, keepdims, ddof)
-                .map_err(map_ufunc_error)?
-        } else {
-            src.reduce_var(single_axis, keepdims, ddof)
-                .map_err(map_ufunc_error)?
-        };
-        if let Some(dt_obj) = dtype
-            && !dt_obj.is_none()
-        {
-            let target = PyDType::resolve_spec(Some(dt_obj))?;
-            if out.dtype() != target {
-                let storage = out.to_storage().map_err(map_ufunc_error)?;
-                out = UFuncArray::from_storage_with_dtype(out.shape().to_vec(), storage, target)
-                    .map_err(map_ufunc_error)?;
+        let out = match (multi_axes, Self::reduction_dtype(dtype)?) {
+            (Some(axes), Some(dtype)) => {
+                self.array.reduce_var_axes_with_dtype(&axes, keepdims, ddof, dtype)
             }
+            (None, Some(dtype)) => {
+                self.array.reduce_var_with_dtype(single_axis, keepdims, ddof, dtype)
+            }
+            (Some(axes), None) => self.array.reduce_var_axes(&axes, keepdims, ddof),
+            (None, None) => self.array.reduce_var(single_axis, keepdims, ddof),
         }
+        .map_err(map_ufunc_error)?;
         Self::wrap_reduction_output(py, out, keepdims)
     }
 
@@ -2566,25 +2557,18 @@ impl PyNdArray {
         ddof: usize,
         keepdims: bool,
     ) -> PyResult<Py<PyAny>> {
-        let src = self.array_with_optional_dtype(dtype)?;
         let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
-        let mut out = if let Some(axes) = multi_axes {
-            src.reduce_std_axes(&axes, keepdims, ddof)
-                .map_err(map_ufunc_error)?
-        } else {
-            src.reduce_std(single_axis, keepdims, ddof)
-                .map_err(map_ufunc_error)?
-        };
-        if let Some(dt_obj) = dtype
-            && !dt_obj.is_none()
-        {
-            let target = PyDType::resolve_spec(Some(dt_obj))?;
-            if out.dtype() != target {
-                let storage = out.to_storage().map_err(map_ufunc_error)?;
-                out = UFuncArray::from_storage_with_dtype(out.shape().to_vec(), storage, target)
-                    .map_err(map_ufunc_error)?;
+        let out = match (multi_axes, Self::reduction_dtype(dtype)?) {
+            (Some(axes), Some(dtype)) => {
+                self.array.reduce_std_axes_with_dtype(&axes, keepdims, ddof, dtype)
             }
+            (None, Some(dtype)) => {
+                self.array.reduce_std_with_dtype(single_axis, keepdims, ddof, dtype)
+            }
+            (Some(axes), None) => self.array.reduce_std_axes(&axes, keepdims, ddof),
+            (None, None) => self.array.reduce_std(single_axis, keepdims, ddof),
         }
+        .map_err(map_ufunc_error)?;
         Self::wrap_reduction_output(py, out, keepdims)
     }
 

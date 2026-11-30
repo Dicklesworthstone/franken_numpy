@@ -12,6 +12,47 @@ use common::{CompareMode, RequirementLevel, Totals, run_case, with_fnp_and_numpy
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+#[test]
+fn standalone_statistics_use_the_requested_accumulator_on_the_original_input() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+cases = [
+    # Narrow integer addition wraps before the mean divides.
+    ("mean", [120, 120, 119, 119], "int8", 0),
+    # The default float16 mean widens; an explicit float16 accumulator does not.
+    ("mean", [40000, 40000, 40000, 40000], "float16", 0),
+    # Subtract the float32 mean from the original float64 values.
+    ("var", [2**25+1, 2**25-1, 2**25+1, 2**25-1], "float32", 0),
+    ("std", [2**25+1, 2**25-1, 2**25+1, 2**25-1], "float32", 1),
+]
+with np.errstate(all="ignore"):
+    for name, values, dtype, ddof in cases:
+        reference = np.array(values, dtype="float64").reshape(2, 2)
+        native = fnp.PyNdArray(reference)
+        op = getattr(np, name)
+        for axis in [None, 0, -1, (0, 1), (), (-1,)]:
+            kwargs = dict(axis=axis, dtype=dtype, keepdims=True)
+            if name != "mean":
+                kwargs["ddof"] = ddof
+            expected = op(reference, **kwargs)
+            for result in (getattr(native, name)(**kwargs), op(native, **kwargs)):
+                assert isinstance(result, fnp.PyNdArray)
+                actual = np.asarray(result)
+                np.testing.assert_array_equal(actual, expected, strict=True)
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
 fn no_kwargs<'py>(_py: Python<'py>) -> PyResult<Option<pyo3::Bound<'py, PyDict>>> {
     Ok(None)
 }
