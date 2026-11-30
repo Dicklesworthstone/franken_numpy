@@ -944,6 +944,8 @@ impl PyDType {
             DType::F16 => c"e",
             DType::F32 => c"f",
             DType::F64 => c"d",
+            DType::Complex64 => c"Zf",
+            DType::Complex128 => c"Zd",
             _ => return None,
         })
     }
@@ -964,6 +966,8 @@ impl PyDType {
             "e" => Some(DType::F16),
             "f" => Some(DType::F32),
             "d" => Some(DType::F64),
+            "F" | "Zf" => Some(DType::Complex64),
+            "D" | "Zd" => Some(DType::Complex128),
             _ => DType::parse(trimmed).or_else(|| DType::parse(raw.trim())),
         }
     }
@@ -1045,7 +1049,11 @@ impl PyDType {
 
     #[getter]
     fn alignment(&self) -> usize {
-        self.inner.item_size()
+        match self.inner {
+            DType::Complex64 => std::mem::align_of::<f32>(),
+            DType::Complex128 => std::mem::align_of::<f64>(),
+            _ => self.inner.item_size(),
+        }
     }
 
     #[getter]
@@ -1109,6 +1117,8 @@ pub struct PyNdArray {
     buf_strides: Vec<isize>,
 }
 
+pyo3::create_exception!(fnp_python, ComplexWarning, pyo3::exceptions::PyRuntimeWarning);
+
 impl PyNdArray {
     fn storage_to_ne_bytes(storage: ArrayStorage) -> PyResult<Vec<u8>> {
         Ok(match storage {
@@ -1124,6 +1134,16 @@ impl PyNdArray {
             ArrayStorage::F16(v) => v.into_iter().flat_map(f16::to_ne_bytes).collect(),
             ArrayStorage::F32(v) => v.into_iter().flat_map(f32::to_ne_bytes).collect(),
             ArrayStorage::F64(v) => v.into_iter().flat_map(f64::to_ne_bytes).collect(),
+            ArrayStorage::Complex64(v) => v
+                .into_iter()
+                .flat_map(|(real, imag)| [real, imag])
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+            ArrayStorage::Complex128(v) => v
+                .into_iter()
+                .flat_map(|(real, imag)| [real, imag])
+                .flat_map(f64::to_ne_bytes)
+                .collect(),
             other => {
                 return Err(PyTypeError::new_err(format!(
                     "PyNdArray does not support storage dtype {:?}",
@@ -1227,6 +1247,26 @@ impl PyNdArray {
                     .map(f64::from_ne_bytes)
                     .collect(),
             ),
+            DType::Complex64 => ArrayStorage::Complex64(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|parts| (f32::from_ne_bytes(parts[0]), f32::from_ne_bytes(parts[1])))
+                    .collect(),
+            ),
+            DType::Complex128 => ArrayStorage::Complex128(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|parts| (f64::from_ne_bytes(parts[0]), f64::from_ne_bytes(parts[1])))
+                    .collect(),
+            ),
             other => {
                 return Err(PyTypeError::new_err(format!(
                     "PyNdArray does not support dtype {}",
@@ -1239,7 +1279,7 @@ impl PyNdArray {
     pub fn from_ufunc_array(array: UFuncArray) -> PyResult<Self> {
         let storage = array.to_storage().map_err(map_ufunc_error)?;
         let raw_bytes = Self::storage_to_ne_bytes(storage)?;
-        let shape = array.shape();
+        let shape = Self::logical_array_shape(&array);
         let itemsize = array.dtype().item_size();
         let buf_strides =
             contiguous_strides(shape, itemsize, MemoryOrder::C).map_err(|err| {
@@ -1258,6 +1298,22 @@ impl PyNdArray {
             buf_shape,
             buf_strides,
         })
+    }
+
+    // The numeric core represents a complex element with two working cells.
+    // The typed-storage bridge validates that final component axis before an
+    // array reaches this wrapper; Python shapes and indices never expose it.
+    fn logical_array_shape(array: &UFuncArray) -> &[usize] {
+        let shape = array.shape();
+        if array.dtype().is_complex() {
+            &shape[..shape.len() - 1]
+        } else {
+            shape
+        }
+    }
+
+    fn logical_shape(&self) -> &[usize] {
+        Self::logical_array_shape(&self.array)
     }
 
     fn replace_same_layout(&mut self, array: UFuncArray) -> PyResult<()> {
@@ -1358,6 +1414,8 @@ impl PyNdArray {
             (b"e", 2) => DType::F16,
             (b"f", 4) => DType::F32,
             (b"d", 8) => DType::F64,
+            (b"Zf", 8) => DType::Complex64,
+            (b"Zd", 16) => DType::Complex128,
             _ => return Ok(None),
         };
         let shape = view.getattr(intern!(py, "shape"))?.extract::<Vec<usize>>()?;
@@ -1394,6 +1452,46 @@ impl PyNdArray {
         Ok(())
     }
 
+    fn report_complex_cast(py: Python<'_>, source: DType, target: DType) -> PyResult<()> {
+        if !source.is_complex() || target.is_complex() || target == DType::Bool {
+            return Ok(());
+        }
+        let modules = py.import("sys")?.getattr("modules")?;
+        let category = if let Some(numpy) = modules.cast::<PyDict>()?.get_item("numpy")?
+            && !numpy.is_none()
+        {
+            numpy.getattr("exceptions")?.getattr("ComplexWarning")?
+        } else {
+            py.get_type::<ComplexWarning>().into_any()
+        };
+        cached_warnings(py)?.call_method1(
+            "warn",
+            (
+                "Casting complex values to real discards the imaginary part",
+                category,
+                2,
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn pack_complex(value: &Bound<'_, PyAny>) -> PyResult<(f64, f64)> {
+        if value.is_none() {
+            return Ok((f64::NAN, f64::NAN));
+        }
+        let py = value.py();
+        let scalar = if value.is_instance_of::<PyBytes>() {
+            let text = value.call_method1("decode", ("ascii",))?;
+            py.get_type::<PyComplex>().call1((text,))?
+        } else {
+            py.get_type::<PyComplex>().call1((value,))?
+        };
+        Ok((
+            scalar.getattr("real")?.extract()?,
+            scalar.getattr("imag")?.extract()?,
+        ))
+    }
+
     fn pack_integer(value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<i128> {
         // Zero-dimensional arrays carry a strong source dtype. NumPy
         // scalars also use that cast for unsigned targets, but signed
@@ -1404,9 +1502,10 @@ impl PyNdArray {
                 || !cached_numpy_generic(value.py())
                     .is_ok_and(|generic| value.is_instance(generic).unwrap_or(false)))
             && let Some(scalar) = Self::try_from_pep3118_buffer(value.py(), value)?
-            && scalar.ndim() == 0
+            && Self::logical_array_shape(&scalar).is_empty()
         {
             let source = scalar.to_storage().map_err(map_ufunc_error)?;
+            Self::report_complex_cast(value.py(), source.dtype(), dtype)?;
             Self::report_invalid_integer_cast(value.py(), &source, dtype)?;
             let cast = source.cast_to(dtype)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
@@ -1488,6 +1587,21 @@ impl PyNdArray {
         } else if let Some(from_buf) = Self::try_from_pep3118_buffer(py, data)?
         {
             from_buf
+        } else if dtype.is_some_and(DType::is_complex) {
+            let mut values = Vec::new();
+            let shape = Self::parse_nested_python(data, 0, &mut |value| {
+                values.push(Self::pack_complex(value)?);
+                Ok(())
+            })?;
+            UFuncArray::from_storage(shape, ArrayStorage::Complex128(values))
+                .map_err(map_ufunc_error)?
+        } else if dtype == Some(DType::Bool) {
+            let mut values = Vec::new();
+            let shape = Self::parse_nested_python(data, 0, &mut |value| {
+                values.push(value.is_truthy()?);
+                Ok(())
+            })?;
+            UFuncArray::from_storage(shape, ArrayStorage::Bool(values)).map_err(map_ufunc_error)?
         } else if let Some(target) = dtype.filter(|dt| dt.is_integer()) {
             // Python scalars are packed with range checks. Buffer operands above
             // already have a source dtype and use the array casting rules.
@@ -1503,23 +1617,42 @@ impl PyNdArray {
             UFuncArray::from_storage(shape, storage).map_err(map_ufunc_error)?
         } else {
             let mut floats = Vec::new();
+            let mut imaginary = Vec::new();
             let mut integers = Vec::new();
             let mut inferred_dtype = None;
             let shape = Self::parse_nested_python(data, 0, &mut |value| {
-                let dt = if value.is_instance_of::<PyBool>() {
-                    let flag = u64::from(value.extract::<bool>()?);
+                let scalar_dtype = if dtype.is_none() && !value.is_instance_of::<PyComplex>() {
+                    Self::try_from_pep3118_buffer(py, value)?
+                        .filter(|array| Self::logical_array_shape(array).is_empty())
+                        .map(|array| array.dtype())
+                } else {
+                    None
+                };
+                let mut imag = 0.0;
+                let dt = if dtype.is_none()
+                    && (value.is_instance_of::<PyComplex>()
+                        || scalar_dtype.is_some_and(DType::is_complex))
+                {
+                    let (real, imaginary) = Self::pack_complex(value)?;
+                    floats.push(real);
+                    imag = imaginary;
+                    scalar_dtype.unwrap_or(DType::Complex128)
+                } else if value.is_instance_of::<PyBool>() || scalar_dtype == Some(DType::Bool) {
+                    let flag = u64::from(value.is_truthy()?);
                     integers.push(flag);
                     floats.push(flag as f64);
                     DType::Bool
-                } else if value.is_instance_of::<PyInt>() {
+                } else if value.is_instance_of::<PyInt>()
+                    || scalar_dtype.is_some_and(DType::is_integer)
+                {
                     if let Ok(integer) = value.extract::<i64>() {
                         integers.push(integer as u64);
                         floats.push(integer as f64);
-                        DType::I64
+                        scalar_dtype.unwrap_or(DType::I64)
                     } else if let Ok(integer) = value.extract::<u64>() {
                         integers.push(integer);
                         floats.push(integer as f64);
-                        DType::U64
+                        scalar_dtype.unwrap_or(DType::U64)
                     } else if dtype.is_some_and(|dt| dt.is_float() || dt == DType::Bool) {
                         floats.push(if dtype == Some(DType::Bool) {
                             f64::from(u8::from(value.is_truthy()?))
@@ -1532,27 +1665,43 @@ impl PyNdArray {
                     }
                 } else {
                     floats.push(value.extract::<f64>()?);
-                    DType::F64
+                    scalar_dtype.unwrap_or(DType::F64)
                 };
+                imaginary.push(imag);
                 inferred_dtype = Some(inferred_dtype.map_or(dt, |previous| fnp_dtype::promote(previous, dt)));
                 Ok(())
             })?;
-            let source = match inferred_dtype.unwrap_or(DType::F64) {
-                DType::I64 => ArrayStorage::I64(integers.into_iter().map(|v| v as i64).collect()),
-                DType::U64 => ArrayStorage::U64(integers),
+            let inferred_dtype = inferred_dtype.unwrap_or(DType::F64);
+            let source = match inferred_dtype {
+                DType::I8 | DType::I16 | DType::I32 | DType::I64 => {
+                    ArrayStorage::I64(integers.into_iter().map(|v| v as i64).collect())
+                }
+                DType::U8 | DType::U16 | DType::U32 | DType::U64 => ArrayStorage::U64(integers),
                 DType::Bool => ArrayStorage::Bool(integers.into_iter().map(|v| v != 0).collect()),
+                DType::Complex64 => ArrayStorage::Complex64(
+                    floats
+                        .into_iter()
+                        .zip(imaginary)
+                        .map(|(real, imag)| (real as f32, imag as f32))
+                        .collect(),
+                ),
+                DType::Complex128 => {
+                    ArrayStorage::Complex128(floats.into_iter().zip(imaginary).collect())
+                }
                 _ => ArrayStorage::F64(floats),
             };
-            UFuncArray::from_storage(shape, source).map_err(map_ufunc_error)?
+            UFuncArray::from_storage_with_dtype(shape, source, inferred_dtype)
+                .map_err(map_ufunc_error)?
         };
 
         if let Some(target_dtype) = dtype
             && base.dtype() != target_dtype
         {
             let storage = base.to_storage().map_err(map_ufunc_error)?;
+            Self::report_complex_cast(py, storage.dtype(), target_dtype)?;
             Self::report_invalid_integer_cast(py, &storage, target_dtype)?;
             base = UFuncArray::from_storage_with_dtype(
-                base.shape().to_vec(),
+                Self::logical_array_shape(&base).to_vec(),
                 storage,
                 target_dtype,
             )
@@ -1560,7 +1709,7 @@ impl PyNdArray {
         }
 
         if let Some(target_shape) = explicit_shape
-            && base.shape() != target_shape.as_slice()
+            && Self::logical_array_shape(&base) != target_shape.as_slice()
         {
             let signed_shape: Vec<isize> = target_shape.iter().map(|&d| d as isize).collect();
             base = base.reshape(&signed_shape).map_err(map_ufunc_error)?;
@@ -1613,6 +1762,16 @@ impl PyNdArray {
                 };
                 Ok(v.into_pyobject(py)?.into_any())
             }
+            DType::Complex64 | DType::Complex128 => {
+                let real = self.array.values()[2 * flat_index];
+                let imag = self.array.values()[2 * flat_index + 1];
+                let (real, imag) = if self.array.dtype() == DType::Complex64 {
+                    (f64::from(real as f32), f64::from(imag as f32))
+                } else {
+                    (real, imag)
+                };
+                Ok(PyComplex::from_doubles(py, real, imag).into_any())
+            }
             _ => {
                 let v = self.array.values()[flat_index];
                 Ok(v.into_pyobject(py)?.into_any())
@@ -1626,7 +1785,7 @@ impl PyNdArray {
         dim: usize,
         offset: &mut usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let shape = self.array.shape();
+        let shape = self.logical_shape();
         if shape.is_empty() {
             return self.element_to_pyobject(py, 0);
         }
@@ -1653,7 +1812,7 @@ impl PyNdArray {
         keepdims: bool,
     ) -> PyResult<Py<PyAny>> {
         let wrapped = Self::from_ufunc_array(result)?;
-        if !keepdims && wrapped.array.shape().is_empty() {
+        if !keepdims && wrapped.logical_shape().is_empty() {
             Ok(wrapped.element_to_pyobject(py, 0)?.unbind())
         } else {
             Ok(Py::new(py, wrapped)?.into_any())
@@ -1695,8 +1854,10 @@ impl PyNdArray {
             return Ok(std::borrow::Cow::Borrowed(&self.array));
         }
         let storage = self.array.to_storage().map_err(map_ufunc_error)?;
+        Self::report_complex_cast(dt_obj.py(), storage.dtype(), target)?;
+        Self::report_invalid_integer_cast(dt_obj.py(), &storage, target)?;
         let casted = UFuncArray::from_storage_with_dtype(
-            self.array.shape().to_vec(),
+            self.logical_shape().to_vec(),
             storage,
             target,
         )
@@ -1723,7 +1884,7 @@ impl PyNdArray {
             if buffer.dtype() == DType::Bool {
                 return Ok(Some(buffer));
             }
-            if buffer.ndim() != 0
+            if !Self::logical_array_shape(&buffer).is_empty()
                 || !cached_numpy_generic(py)
                     .is_ok_and(|generic| value.is_instance(generic).unwrap_or(false))
             {
@@ -1736,6 +1897,14 @@ impl PyNdArray {
     }
 
     fn reduction_initial(value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<UFuncArray> {
+        if dtype.is_complex() {
+            return Self::coerce_any_to_ufunc_array(
+                value.py(),
+                value,
+                Some(dtype),
+                Some(Vec::new()),
+            );
+        }
         if dtype.is_integer() {
             let mut storage = ArrayStorage::zeros(dtype, 1);
             storage
@@ -1778,7 +1947,7 @@ impl PyNdArray {
             // corresponding tuple is invalid, even when it has one member.
             let axes = tuple.or_else(|| {
                 single.and_then(|axis| {
-                    (self.array.ndim() != 0 || !matches!(axis, 0 | -1)).then(|| vec![axis])
+                    (!self.logical_shape().is_empty() || !matches!(axis, 0 | -1)).then(|| vec![axis])
                 })
             });
             let accumulator =
@@ -1805,11 +1974,11 @@ impl PyNdArray {
 
     fn reshape_for_keepdims(&self, out: UFuncArray, axis: Option<isize>) -> PyResult<UFuncArray> {
         let kept_shape: Vec<isize> = match axis {
-            None => vec![1isize; self.array.ndim()],
+            None => vec![1isize; self.logical_shape().len()],
             Some(ax) => {
-                let ndim = self.array.ndim() as isize;
+                let ndim = self.logical_shape().len() as isize;
                 let norm = if ax < 0 { ax + ndim } else { ax } as usize;
-                let mut sh: Vec<isize> = self.array.shape().iter().map(|&d| d as isize).collect();
+                let mut sh: Vec<isize> = self.logical_shape().iter().map(|&d| d as isize).collect();
                 if norm < sh.len() {
                     sh[norm] = 1;
                 }
@@ -1820,7 +1989,7 @@ impl PyNdArray {
     }
 
     fn resolve_flat_index(&self, indices: &[isize]) -> PyResult<usize> {
-        let shape = self.array.shape();
+        let shape = self.logical_shape();
         if indices.len() != shape.len() {
             return Err(PyIndexError::new_err(format!(
                 "too many indices for array: array is {}-dimensional, but {} were indexed",
@@ -1829,8 +1998,7 @@ impl PyNdArray {
             )));
         }
         let mut flat = 0usize;
-        let strides = self.array.strides();
-        for ((&idx, &dim), &stride) in indices.iter().zip(shape.iter()).zip(strides.iter()) {
+        for (&idx, &dim) in indices.iter().zip(shape.iter()) {
             let dim_i = dim as isize;
             let norm = if idx < 0 { idx + dim_i } else { idx };
             if norm < 0 || norm >= dim_i {
@@ -1838,7 +2006,7 @@ impl PyNdArray {
                     "index {idx} is out of bounds for axis with size {dim}"
                 )));
             }
-            flat += (norm as usize) * stride;
+            flat = flat * dim + norm as usize;
         }
         Ok(flat)
     }
@@ -1963,7 +2131,13 @@ impl PyNdArray {
     fn zeros(shape: &Bound<'_, PyAny>, dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let dims = Self::extract_shape_arg(shape)?;
         let dt = PyDType::resolve_spec(dtype)?;
-        let arr = UFuncArray::zeros(dims, dt).map_err(map_ufunc_error)?;
+        let arr = if dt.is_complex() {
+            UFuncArray::from_storage_with_dtype(Vec::new(), ArrayStorage::F64(vec![0.0]), dt)
+                .and_then(|scalar| scalar.broadcast_to(&dims))
+        } else {
+            UFuncArray::zeros(dims, dt)
+        }
+        .map_err(map_ufunc_error)?;
         Self::from_ufunc_array(arr)
     }
 
@@ -1972,7 +2146,13 @@ impl PyNdArray {
     fn ones(shape: &Bound<'_, PyAny>, dtype: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         let dims = Self::extract_shape_arg(shape)?;
         let dt = PyDType::resolve_spec(dtype)?;
-        let arr = UFuncArray::ones(dims, dt).map_err(map_ufunc_error)?;
+        let arr = if dt.is_complex() {
+            UFuncArray::from_storage_with_dtype(Vec::new(), ArrayStorage::F64(vec![1.0]), dt)
+                .and_then(|scalar| scalar.broadcast_to(&dims))
+        } else {
+            UFuncArray::ones(dims, dt)
+        }
+        .map_err(map_ufunc_error)?;
         Self::from_ufunc_array(arr)
     }
 
@@ -1980,12 +2160,39 @@ impl PyNdArray {
     #[pyo3(signature = (shape, fill_value, dtype=None))]
     fn full(
         shape: &Bound<'_, PyAny>,
-        fill_value: f64,
+        fill_value: &Bound<'_, PyAny>,
         dtype: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let dims = Self::extract_shape_arg(shape)?;
-        let dt = PyDType::resolve_spec(dtype)?;
-        let arr = UFuncArray::full(dims, fill_value, dt).map_err(map_ufunc_error)?;
+        let dt = dtype
+            .filter(|value| !value.is_none())
+            .map(|value| PyDType::resolve_spec(Some(value)))
+            .transpose()?;
+        // NumPy full uses array casting for strong scalars and other operands,
+        // but Python integers retain target-dtype range checks. Packing those
+        // directly also permits arbitrarily large integers with a float or
+        // complex target, without forcing an intermediate native integer dtype.
+        let py = shape.py();
+        let packing_dtype = if fill_value.is_instance_of::<PyInt>() {
+            dt
+        } else {
+            None
+        };
+        let mut fill = Self::coerce_any_to_ufunc_array(py, fill_value, packing_dtype, None)?;
+        if let Some(target) = dt
+            && fill.dtype() != target
+        {
+            let storage = fill.to_storage().map_err(map_ufunc_error)?;
+            Self::report_complex_cast(py, storage.dtype(), target)?;
+            Self::report_invalid_integer_cast(py, &storage, target)?;
+            fill = UFuncArray::from_storage_with_dtype(
+                Self::logical_array_shape(&fill).to_vec(),
+                storage,
+                target,
+            )
+            .map_err(map_ufunc_error)?;
+        }
+        let arr = fill.broadcast_to(&dims).map_err(map_ufunc_error)?;
         Self::from_ufunc_array(arr)
     }
 
@@ -2059,7 +2266,7 @@ impl PyNdArray {
 
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.array.shape())
+        PyTuple::new(py, self.logical_shape())
     }
 
     #[getter]
@@ -2069,12 +2276,12 @@ impl PyNdArray {
 
     #[getter]
     fn ndim(&self) -> usize {
-        self.array.ndim()
+        self.buf_shape.len()
     }
 
     #[getter]
     fn size(&self) -> usize {
-        self.array.size()
+        self.raw_bytes.len() / self.array.itemsize()
     }
 
     #[getter]
@@ -2084,7 +2291,7 @@ impl PyNdArray {
 
     #[getter]
     fn nbytes(&self) -> usize {
-        self.array.nbytes()
+        self.raw_bytes.len()
     }
 
     #[getter]
@@ -2103,7 +2310,7 @@ impl PyNdArray {
     fn __array_interface__<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         dict.set_item("version", 3)?;
-        dict.set_item("shape", PyTuple::new(py, self.array.shape())?)?;
+        dict.set_item("shape", PyTuple::new(py, self.logical_shape())?)?;
         dict.set_item("typestr", PyDType::typestr_code(self.array.dtype()))?;
         dict.set_item("data", (self.raw_bytes.as_mut_ptr() as usize, true))?;
         dict.set_item("strides", PyTuple::new(py, &self.buf_strides)?)?;
@@ -2140,7 +2347,7 @@ impl PyNdArray {
                 borrowed.raw_bytes.as_mut_ptr().cast::<core::ffi::c_void>(),
                 borrowed.raw_bytes.len() as isize,
                 borrowed.array.itemsize() as isize,
-                borrowed.array.ndim() as core::ffi::c_int,
+                borrowed.buf_shape.len() as core::ffi::c_int,
                 fmt.as_ptr().cast_mut(),
                 borrowed.buf_shape.as_ptr().cast_mut(),
                 borrowed.buf_strides.as_ptr().cast_mut(),
@@ -2190,16 +2397,16 @@ impl PyNdArray {
     fn item<'py>(&self, py: Python<'py>, index: Option<usize>) -> PyResult<Bound<'py, PyAny>> {
         let flat = match index {
             Some(idx) => {
-                if idx >= self.array.size() {
+                if idx >= self.size() {
                     return Err(PyIndexError::new_err(format!(
                         "index {idx} is out of bounds for size {}",
-                        self.array.size()
+                        self.size()
                     )));
                 }
                 idx
             }
             None => {
-                if self.array.size() != 1 {
+                if self.size() != 1 {
                     return Err(PyValueError::new_err(
                         "can only convert an array of size 1 to a Python scalar",
                     ));
@@ -2227,9 +2434,10 @@ impl PyNdArray {
             )));
         }
         let storage = self.array.to_storage().map_err(map_ufunc_error)?;
+        Self::report_complex_cast(dtype.py(), storage.dtype(), target)?;
         Self::report_invalid_integer_cast(dtype.py(), &storage, target)?;
         let casted = UFuncArray::from_storage_with_dtype(
-            self.array.shape().to_vec(),
+            self.logical_shape().to_vec(),
             storage,
             target,
         )
@@ -2241,8 +2449,8 @@ impl PyNdArray {
     fn reshape(&self, shape: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let spec = Self::extract_reshape_arg(shape)?;
         let resolved =
-            fix_unknown_dimension(&spec, self.array.size()).map_err(|err| {
-                PyValueError::new_err(format!("cannot reshape array of size {}: {err}", self.array.size()))
+            fix_unknown_dimension(&spec, self.size()).map_err(|err| {
+                PyValueError::new_err(format!("cannot reshape array of size {}: {err}", self.size()))
             })?;
         let signed: Vec<isize> = resolved.iter().map(|&d| d as isize).collect();
         let out = self.array.reshape(&signed).map_err(map_ufunc_error)?;
@@ -2278,8 +2486,7 @@ impl PyNdArray {
     }
 
     fn __len__(&self) -> PyResult<usize> {
-        self.array
-            .shape()
+        self.logical_shape()
             .first()
             .copied()
             .ok_or_else(|| PyTypeError::new_err("len() of unsized object"))
@@ -2291,7 +2498,7 @@ impl PyNdArray {
         key: &Bound<'py, PyAny>,
     ) -> PyResult<Py<PyAny>> {
         if let Ok(idx) = key.extract::<isize>() {
-            let shape = self.array.shape();
+            let shape = self.logical_shape();
             if shape.is_empty() {
                 return Err(PyIndexError::new_err("too many indices for 0-dimensional array"));
             }
@@ -2318,16 +2525,18 @@ impl PyNdArray {
             return Ok(self.element_to_pyobject(py, flat)?.unbind());
         }
         if let Ok(slice) = key.cast::<PySlice>() {
-            let shape = self.array.shape();
+            let shape = self.logical_shape();
             if shape.is_empty() {
                 return Err(PyIndexError::new_err("cannot slice 0-dimensional array"));
             }
             let indices = slice.indices(shape[0] as isize)?;
-            let view = self
-                .array
-                .slice_axis_view(0, Some(indices.start as i64), Some(indices.stop as i64), indices.step)
-                .map_err(map_ufunc_error)?;
-            let out = UFuncArray::from_shared_view(&view).map_err(map_ufunc_error)?;
+            // PySlice::indices has already normalized negative endpoints.
+            // Passing its -1 reverse sentinel through slice normalization a
+            // second time changes an open-ended reverse into an empty slice.
+            let selected: Vec<i64> = (0..indices.slicelength)
+                .map(|offset| (indices.start + offset * indices.step) as i64)
+                .collect();
+            let out = self.array.take(&selected, Some(0)).map_err(map_ufunc_error)?;
             return Ok(Py::new(py, Self::from_ufunc_array(out)?)?.into_any());
         }
         if let Ok(mask_arr) = key.extract::<Self>()
@@ -2365,6 +2574,11 @@ impl PyNdArray {
             storage
                 .set_i128(flat, integer)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        } else if dtype.is_complex() {
+            let (real, imag) = Self::pack_complex(value)?;
+            storage
+                .set_complex128(flat, real, imag)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
         } else {
             let scalar = if dtype == DType::Bool {
                 if value.is_truthy()? { 1.0 } else { 0.0 }
@@ -2381,21 +2595,33 @@ impl PyNdArray {
                 .set_f64(flat, scalar)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
-        let array = UFuncArray::from_storage(self.array.shape().to_vec(), storage)
+        let array = UFuncArray::from_storage(self.logical_shape().to_vec(), storage)
             .map_err(map_ufunc_error)?;
         self.replace_same_layout(array)
     }
 
     fn __neg__(&self) -> PyResult<Self> {
-        Self::from_ufunc_array(self.array.elementwise_unary(UnaryOp::Negative))
+        Self::from_ufunc_array(
+            self.array
+                .try_elementwise_unary(UnaryOp::Negative)
+                .map_err(map_ufunc_error)?,
+        )
     }
 
     fn __pos__(&self) -> PyResult<Self> {
-        Self::from_ufunc_array(self.array.elementwise_unary(UnaryOp::Positive))
+        Self::from_ufunc_array(
+            self.array
+                .try_elementwise_unary(UnaryOp::Positive)
+                .map_err(map_ufunc_error)?,
+        )
     }
 
     fn __abs__(&self) -> PyResult<Self> {
-        Self::from_ufunc_array(self.array.elementwise_unary(UnaryOp::Abs))
+        Self::from_ufunc_array(
+            self.array
+                .try_elementwise_unary(UnaryOp::Abs)
+                .map_err(map_ufunc_error)?,
+        )
     }
 
     fn __invert__(&self) -> PyResult<Self> {
@@ -2719,8 +2945,12 @@ impl PyNdArray {
             let target = PyDType::resolve_spec(Some(dt_obj))?;
             if out.dtype() != target {
                 let storage = out.to_storage().map_err(map_ufunc_error)?;
-                out = UFuncArray::from_storage_with_dtype(out.shape().to_vec(), storage, target)
-                    .map_err(map_ufunc_error)?;
+                out = UFuncArray::from_storage_with_dtype(
+                    Self::logical_array_shape(&out).to_vec(),
+                    storage,
+                    target,
+                )
+                .map_err(map_ufunc_error)?;
             }
         }
         Self::from_ufunc_array(out)
@@ -2736,8 +2966,12 @@ impl PyNdArray {
             let target = PyDType::resolve_spec(Some(dt_obj))?;
             if out.dtype() != target {
                 let storage = out.to_storage().map_err(map_ufunc_error)?;
-                out = UFuncArray::from_storage_with_dtype(out.shape().to_vec(), storage, target)
-                    .map_err(map_ufunc_error)?;
+                out = UFuncArray::from_storage_with_dtype(
+                    Self::logical_array_shape(&out).to_vec(),
+                    storage,
+                    target,
+                )
+                .map_err(map_ufunc_error)?;
             }
         }
         Self::from_ufunc_array(out)
@@ -3102,7 +3336,9 @@ impl PyNdArray {
                 return Ok(Py::new(py, out)?.into_any());
             }
             if let Some(op) = Self::map_unary_ufunc_name(ufunc_name) {
-                let out = Self::from_ufunc_array(x.elementwise_unary(op))?;
+                let out = Self::from_ufunc_array(
+                    x.try_elementwise_unary(op).map_err(map_ufunc_error)?,
+                )?;
                 return Ok(Py::new(py, out)?.into_any());
             }
             return Ok(py.NotImplemented());
@@ -3429,7 +3665,7 @@ impl PyNdArray {
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let raw = PyBytes::new(py, &self.raw_bytes);
         let dtype_str = PyDType::canonical_name(self.array.dtype()).to_string();
-        let shape_tup = PyTuple::new(py, self.array.shape())?;
+        let shape_tup = PyTuple::new(py, self.logical_shape())?;
         (py.get_type::<Self>(), (raw, dtype_str, shape_tup)).into_pyobject(py)
     }
 

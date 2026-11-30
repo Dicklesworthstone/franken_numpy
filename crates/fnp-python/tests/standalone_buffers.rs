@@ -421,3 +421,255 @@ for dt in ('float16', 'float32', 'float64'):
         Ok(())
     });
 }
+
+#[test]
+fn standalone_complex_storage_and_logical_exports_match_numpy() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+class InterfaceOnly:
+    def __init__(self, owner):
+        self.owner = owner
+    @property
+    def __array_interface__(self):
+        return self.owner.__array_interface__
+
+for dtype, format in [('complex64', 'Zf'), ('complex128', 'Zd')]:
+    seed = np.array([complex(-0.0, 0.0), 1.25-3.5j, 2+4j, -5-6j,
+                     complex(0.0, -0.0), complex(float('inf'), -2.0)], dtype=dtype).reshape(2, 3)
+    inputs = [seed, seed.T, seed[:, ::-1], seed[::-1, ::2], np.asfortranarray(seed),
+              seed[0, 0], np.array(2-3j, dtype=dtype), np.empty((2, 0, 3), dtype=dtype)]
+    for source in inputs:
+        expected = np.array(source, copy=True, order='C')
+        for result in [fnp.PyNdArray(source),
+                       fnp.PyNdArray.from_bytes(expected.tobytes(), dtype=dtype, shape=expected.shape),
+                       fnp.PyNdArray(expected.tobytes(), dtype=dtype, shape=expected.shape)]:
+            assert result.shape == expected.shape, (dtype, expected.shape, result.shape)
+            assert result.ndim == expected.ndim and result.size == expected.size
+            assert result.itemsize == expected.itemsize and result.nbytes == expected.nbytes
+            assert result.dtype.name == dtype
+            assert result.dtype.alignment == expected.dtype.alignment
+            assert result.tobytes() == expected.tobytes()
+            reconstruct, arguments = result.__reduce__()
+            restored = reconstruct(*arguments)
+            assert restored.shape == expected.shape and restored.tobytes() == expected.tobytes()
+            exported = memoryview(result)
+            assert exported.format == format and exported.shape == expected.shape
+            assert exported.readonly
+            assert exported.tobytes() == expected.tobytes()
+            view = np.asarray(result)
+            interface = np.asarray(InterfaceOnly(result))
+            assert view.shape == expected.shape and view.dtype == expected.dtype
+            assert view.tobytes() == expected.tobytes()
+            assert interface.tobytes() == expected.tobytes()
+            assert view.__array_interface__['data'][0] == result.__array_interface__['data'][0]
+            assert not view.flags.writeable
+            listed = np.array(result.tolist(), dtype=dtype).reshape(expected.shape)
+            assert listed.tobytes() == expected.tobytes(), (dtype, 'tolist', expected.shape)
+            if expected.size == 1:
+                scalar = result.item()
+                assert isinstance(scalar, complex)
+                assert np.asarray(scalar, dtype=dtype).tobytes() == expected.tobytes()
+            exported.release()
+
+for alias, dtype in [('F', 'complex64'), ('Zf', 'complex64'), ('D', 'complex128'), ('Zd', 'complex128')]:
+    assert fnp.PyDType(alias).name == dtype
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
+fn standalone_complex_construction_casts_and_live_mutation_match_numpy() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import warnings
+
+for dtype in ['complex64', 'complex128']:
+    for data in [1+2j, [[1+2j, 3], [4.5, complex(-0.0, -0.0)]],
+                 [[], []], [None, '2-3j', b'4+5j'],
+                 np.array([2**64-1, 2**63+1], dtype='uint64')]:
+        result = fnp.PyNdArray(data, dtype=dtype)
+        expected = np.array(data, dtype=dtype)
+        assert result.shape == expected.shape
+        assert result.tobytes() == expected.tobytes(), (dtype, data)
+    for data in [1+2j, [1+2j, 3.5], [[1+2j], [3-4j]],
+                 [np.complex64(1+2j), np.float32(3)],
+                 [np.complex64(1+2j), np.int8(3)],
+                 [np.complex64(1+2j), np.bool_(True)],
+                 [np.complex64(1+2j), 3],
+                 [np.float32(1.5), np.float32(2.5)],
+                 [np.uint64(2**64-1), np.uint64(2**63+1)]]:
+        result, expected = fnp.PyNdArray(data), np.array(data)
+        assert result.dtype.name == expected.dtype.name
+        assert result.shape == expected.shape and result.tobytes() == expected.tobytes()
+    for shape in [(), (2, 3), (2, 0, 3)]:
+        for name in ['zeros', 'ones']:
+            result = getattr(fnp.PyNdArray, name)(shape, dtype=dtype)
+            expected = getattr(np, name)(shape, dtype=dtype)
+            assert result.shape == expected.shape and result.tobytes() == expected.tobytes()
+        result = fnp.PyNdArray.full(shape, 2-3j, dtype=dtype)
+        expected = np.full(shape, 2-3j, dtype=dtype)
+        assert result.shape == expected.shape and result.tobytes() == expected.tobytes()
+    for name in ['zeros', 'ones']:
+        try:
+            getattr(fnp.PyNdArray, name)((2**62,), dtype=dtype)
+        except (ValueError, MemoryError, OverflowError):
+            pass
+        else:
+            raise AssertionError(('unrepresentable complex allocation accepted', dtype, name))
+
+    expected = np.array([[1+2j, 3-4j], [5+6j, 7-8j]], dtype=dtype)
+    result = fnp.PyNdArray(expected)
+    buffer = memoryview(result)
+    numpy_view = np.asarray(result)
+    address = result.__array_interface__['data'][0]
+    for value in [3+4j, complex(-0.0, -0.0), 17, np.complex64(2-7j), '3+8j', None]:
+        result[-1, 0] = value
+        expected[-1, 0] = value
+        assert result.__array_interface__['data'][0] == address
+        assert buffer.tobytes() == expected.tobytes()
+        assert numpy_view.tobytes() == expected.tobytes()
+        assert result.tobytes() == expected.tobytes()
+    before = result.tobytes()
+    for invalid in [object(), 'bad-complex']:
+        try:
+            result[0, 0] = invalid
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(('accepted invalid complex', invalid))
+        assert result.tobytes() == before and buffer.tobytes() == before
+
+    for target in ['complex64', 'complex128', 'float32', 'float64', 'bool', 'int64']:
+        with warnings.catch_warnings(record=True) as expected_warnings, np.errstate(invalid='ignore'):
+            warnings.simplefilter('always')
+            cast = expected.astype(target)
+        with warnings.catch_warnings(record=True) as actual_warnings, np.errstate(invalid='ignore'):
+            warnings.simplefilter('always')
+            got = result.astype(target)
+        assert got.shape == cast.shape and got.dtype.name == cast.dtype.name
+        assert got.tobytes() == cast.tobytes()
+        assert [(w.category, str(w.message)) for w in actual_warnings] == [(w.category, str(w.message)) for w in expected_warnings]
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', np.exceptions.ComplexWarning)
+        try:
+            result.astype('float64')
+        except np.exceptions.ComplexWarning:
+            pass
+        else:
+            raise AssertionError('ComplexWarning filter was not honored')
+    assert result.tobytes() == before
+    buffer.release()
+
+for fill, target in [(1+2j, 'float64'), (1+2j, 'int64'), (1+2j, 'bool'),
+                     (257.5, 'int8'), (np.int64(257), 'int8'),
+                     (np.array(257), 'int8'), ([257], 'int8'),
+                     (2**100, 'float64'), (2**100, 'complex128')]:
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter('always')
+        expected = np.full((2,), fill, dtype=target)
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter('always')
+        result = fnp.PyNdArray.full((2,), fill, dtype=target)
+    assert result.shape == expected.shape and result.dtype.name == expected.dtype.name
+    assert result.tobytes() == expected.tobytes()
+    assert [(w.category, str(w.message)) for w in actual_warnings] == [(w.category, str(w.message)) for w in expected_warnings]
+
+for fill, target in [(257, 'int8'), (257, 'uint8'), (-1, 'uint8')]:
+    for full in [np.full, fnp.PyNdArray.full]:
+        try:
+            full((2,), fill, dtype=target)
+        except OverflowError:
+            pass
+        else:
+            raise AssertionError(('Python integer range check missing', fill, target))
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
+fn standalone_complex_transforms_arithmetic_and_reductions_use_logical_axes() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+def compare(result, expected, exact=False):
+    actual = np.asarray(result)
+    expected = np.asarray(expected)
+    assert actual.shape == expected.shape, (actual.shape, expected.shape)
+    if hasattr(result, 'dtype'):
+        assert result.dtype.name == expected.dtype.name, (result.dtype.name, expected.dtype.name)
+    if exact:
+        assert actual.tobytes() == expected.tobytes()
+    else:
+        np.testing.assert_allclose(actual, expected, rtol=8*np.finfo(expected.real.dtype).eps, atol=0, equal_nan=True)
+
+for dtype in ['complex64', 'complex128']:
+    source = np.array([[1+2j, 3-4j, 5+0j], [-2+1j, 0.5-0.25j, 2+3j]], dtype=dtype)
+    a = fnp.PyNdArray(source)
+    assert len(a) == len(source)
+    compare(a[1], source[1], exact=True)
+    assert a[-1, -2] == complex(source[-1, -2])
+    for key in [slice(None), slice(None, None, -1), slice(0, 2, 2), slice(1, 0, -1), slice(0, 0)]:
+        compare(a[key], source[key], exact=True)
+    compare(a.reshape(3, 2), source.reshape(3, 2), exact=True)
+    compare(a.T, source.T, exact=True)
+    compare(a.flatten(), source.flatten(), exact=True)
+    compare(a.expand_dims(0).squeeze(0), source[None].squeeze(0), exact=True)
+    compare(a.conj(), source.conj(), exact=True)
+    compare(-a, -source, exact=True)
+    compare(abs(a), abs(source))
+    b = fnp.PyNdArray(np.ones((1, 3), dtype=dtype)*(2-1j))
+    expected_b = np.asarray(b)
+    compare(a+b, source+expected_b)
+    compare(a*b, source*expected_b)
+    compare(a@a.T, source@source.T)
+    compare(np.sqrt(a), np.sqrt(source))
+    for axis in [None, 0, 1, -1, (0, 1), ()]:
+        for name in ['sum', 'prod', 'mean', 'var', 'std', 'min', 'max']:
+            compare(getattr(a, name)(axis=axis), getattr(source, name)(axis=axis))
+            compare(getattr(a, name)(axis=axis, keepdims=True), getattr(source, name)(axis=axis, keepdims=True))
+    compare(a.sum(axis=1, initial=1+2j), source.sum(axis=1, initial=1+2j))
+    compare(a.cumsum(axis=1), source.cumsum(axis=1))
+    compare(a.cumprod(axis=0), source.cumprod(axis=0))
+    scalar = fnp.PyNdArray(2-3j, dtype=dtype)
+    assert scalar.ndim == 0 and scalar.shape == () and scalar.size == 1
+    assert scalar[()] == 2-3j and scalar.sum() == 2-3j
+    scalar[()] = -4+5j
+    assert scalar.item() == -4+5j
+    try:
+        len(scalar)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('complex scalar unexpectedly has a length')
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
