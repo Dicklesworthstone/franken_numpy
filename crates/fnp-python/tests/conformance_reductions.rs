@@ -53,8 +53,89 @@ with np.errstate(all="ignore"):
     });
 }
 
+#[test]
+fn standalone_arithmetic_reductions_combine_dtype_masks_and_exact_seeds() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+for op, ufunc in [(np.sum, np.add), (np.prod, np.multiply)]:
+    values = np.array([120, 120, -12, -127, 31, 45, 22, -2], dtype="int16").reshape(2, 2, 2)
+    native = fnp.PyNdArray(values)
+    for mask in [True, False, None, [[[True, False]], [[False, True]]]]:
+        for axis in [None, 0, (), (-1, 0)]:
+            kwargs = dict(axis=axis, where=mask, initial=3, dtype=np.int8, keepdims=True)
+            expected = op(values, **kwargs)
+            for actual in [getattr(native, op.__name__)(**kwargs), op(native, **kwargs),
+                           ufunc.reduce(native, **kwargs)]:
+                np.testing.assert_array_equal(np.asarray(actual), expected, strict=True)
+    np.testing.assert_array_equal(np.asarray(ufunc.reduce(native)), ufunc.reduce(values), strict=True)
+
+    seed = 2**64 - 3
+    positive = np.ones((2, 1), dtype=np.uint64)
+    native = fnp.PyNdArray(positive)
+    for kwargs in [dict(initial=seed), dict(axis=(), initial=seed)]:
+        result = op(native, **kwargs)
+        np.testing.assert_array_equal(result if np.isscalar(result) else np.asarray(result),
+                                      op(positive, **kwargs))
+    with np.testing.assert_raises(OverflowError):
+        op(native, initial=256, dtype=np.uint8)
+    with np.testing.assert_raises(TypeError):
+        op(native, where=np.array([1], dtype="int32"))
+
+for op, values, seed in [
+    (np.sum, [[-1e16, -1e16], [1., 1.]], 1e16),
+    (np.prod, [[1e-100, 1e-100], [1e100, 1e100]], 1e-250),
+]:
+    values = np.array(values)
+    kwargs = dict(axis=(0,), initial=seed)
+    np.testing.assert_array_equal(np.asarray(op(fnp.PyNdArray(values), **kwargs)),
+                                  op(values, **kwargs), strict=True)
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
 fn no_kwargs<'py>(_py: Python<'py>) -> PyResult<Option<pyo3::Bound<'py, PyDict>>> {
     Ok(None)
+}
+
+#[test]
+fn standalone_numpy_dispatch_binds_the_positional_reduction_signature() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+values = np.arange(12, dtype="int16").reshape(2, 2, 3)
+native = fnp.PyNdArray(values)
+for op, args in [
+    (np.sum, ((0, -1), np.int8, None, True, 7, [[[True, False, True]]])),
+    (np.prod, ((), np.int16, None, False, 3)),
+    (np.mean, (1, np.float32, None, True)),
+    (np.var, ((1, 2), np.float64, None, 1, True)),
+    (np.std, (0, np.float64, None, 1, True)),
+]:
+    expected = op(values, *args)
+    np.testing.assert_array_equal(np.asarray(op(native, *args)), expected, strict=True)
+    with np.testing.assert_raises(TypeError):
+        op(native, args[0], axis=args[0])
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
 }
 
 fn np_int_1d<'py>(

@@ -1711,6 +1711,98 @@ impl PyNdArray {
             .transpose()
     }
 
+    fn reduction_mask(py: Python<'_>, selection: &WhereArg) -> PyResult<Option<UFuncArray>> {
+        let value = match selection {
+            WhereArg::Absent => return Ok(None),
+            WhereArg::ExplicitNone => return Ok(Some(UFuncArray::scalar(0.0, DType::Bool))),
+            WhereArg::Value(value) => value.bind(py),
+        };
+        // NumPy accepts truth values in Python sequences but requires a Boolean
+        // dtype on array masks. NumPy scalar objects still use scalar truth.
+        if let Some(buffer) = Self::try_from_pep3118_buffer(py, value)? {
+            if buffer.dtype() == DType::Bool {
+                return Ok(Some(buffer));
+            }
+            if buffer.ndim() != 0
+                || !cached_numpy_generic(py)
+                    .is_ok_and(|generic| value.is_instance(generic).unwrap_or(false))
+            {
+                return Err(PyTypeError::new_err("where array must have boolean dtype"));
+            }
+            let truth = if value.is_truthy()? { 1.0 } else { 0.0 };
+            return Ok(Some(UFuncArray::scalar(truth, DType::Bool)));
+        }
+        Self::coerce_any_to_ufunc_array(py, value, Some(DType::Bool), None).map(Some)
+    }
+
+    fn reduction_initial(value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<UFuncArray> {
+        if dtype.is_integer() {
+            let mut storage = ArrayStorage::zeros(dtype, 1);
+            storage
+                .set_i128(0, Self::pack_integer(value, dtype)?)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            return UFuncArray::from_storage(Vec::new(), storage).map_err(map_ufunc_error);
+        }
+        let scalar = if dtype == DType::Bool {
+            if value.is_truthy()? { 1.0 } else { 0.0 }
+        } else {
+            value.extract::<f64>()?
+        };
+        Ok(UFuncArray::scalar(scalar, dtype))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn arithmetic_reduction(
+        &self,
+        py: Python<'_>,
+        axis: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        initial: Option<&Bound<'_, PyAny>>,
+        selection: WhereArg,
+        product: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let (single, tuple) = Self::extract_reduction_axis_arg(axis)?;
+        let dtype = Self::reduction_dtype(dtype)?;
+        let mask = Self::reduction_mask(py, &selection)?;
+        let initial = initial.filter(|value| !value.is_none());
+        let out = if dtype.is_none() && mask.is_none() && initial.is_none() {
+            match (tuple, product) {
+                (Some(axes), true) => self.array.reduce_prod_axes(&axes, keepdims),
+                (Some(axes), false) => self.array.reduce_sum_axes(&axes, keepdims),
+                (None, true) => self.array.reduce_prod(single, keepdims),
+                (None, false) => self.array.reduce_sum(single, keepdims),
+            }
+        } else {
+            // Integer axis 0/-1 is valid for a scalar sum or product. The
+            // corresponding tuple is invalid, even when it has one member.
+            let axes = tuple.or_else(|| {
+                single.and_then(|axis| {
+                    (self.array.ndim() != 0 || !matches!(axis, 0 | -1)).then(|| vec![axis])
+                })
+            });
+            let accumulator =
+                dtype.unwrap_or_else(|| fnp_dtype::promote_for_sum_reduction(self.array.dtype()));
+            let seed = initial
+                .map(|value| Self::reduction_initial(value, accumulator))
+                .transpose()?;
+            let options = fnp_ufunc::ReductionOptions {
+                axes: axes.as_deref(),
+                keepdims,
+                dtype,
+                where_mask: mask.as_ref(),
+                initial: seed.as_ref(),
+            };
+            if product {
+                self.array.reduce_prod_with_options(options)
+            } else {
+                self.array.reduce_sum_with_options(options)
+            }
+        }
+        .map_err(map_ufunc_error)?;
+        Self::wrap_reduction_output(py, out, keepdims)
+    }
+
     fn reshape_for_keepdims(&self, out: UFuncArray, axis: Option<isize>) -> PyResult<UFuncArray> {
         let kept_shape: Vec<isize> = match axis {
             None => vec![1isize; self.array.ndim()],
@@ -2418,89 +2510,30 @@ impl PyNdArray {
         self.apply_binary(py, other, BinaryOp::GreaterEqual)
     }
 
-    #[pyo3(signature = (axis=None, dtype=None, keepdims=false, initial=None, r#where=None))]
+    #[pyo3(signature = (axis=None, dtype=None, keepdims=false, initial=None, r#where=WhereArg::Absent))]
     fn sum<'py>(
         &self,
         py: Python<'py>,
         axis: Option<&Bound<'py, PyAny>>,
         dtype: Option<&Bound<'py, PyAny>>,
         keepdims: bool,
-        initial: Option<f64>,
-        r#where: Option<&Bound<'py, PyAny>>,
+        initial: Option<&Bound<'py, PyAny>>,
+        r#where: WhereArg,
     ) -> PyResult<Py<PyAny>> {
-        let src = self.array_with_optional_dtype(dtype)?;
-        let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
-        let out = if let Some(where_obj) = r#where
-            && !where_obj.is_none()
-        {
-            if multi_axes.is_some() {
-                return Err(PyValueError::new_err(
-                    "PyNdArray.sum(where=...) currently supports axis=None or a single integer axis",
-                ));
-            }
-            let mask = Self::coerce_any_to_ufunc_array(py, where_obj, Some(DType::Bool), None)?;
-            let mut reduced = src
-                .reduce_sum_where(&mask, single_axis, keepdims)
-                .map_err(map_ufunc_error)?;
-            if let Some(init) = initial {
-                let init_arr =
-                    UFuncArray::scalar(init, reduced.dtype());
-                reduced = reduced
-                    .elementwise_binary(&init_arr, BinaryOp::Add)
-                    .map_err(map_ufunc_error)?;
-            }
-            reduced
-        } else if let Some(axes) = multi_axes {
-            let mut reduced = src
-                .reduce_sum_axes(&axes, keepdims)
-                .map_err(map_ufunc_error)?;
-            if let Some(init) = initial {
-                let init_arr = UFuncArray::scalar(init, reduced.dtype());
-                reduced = reduced
-                    .elementwise_binary(&init_arr, BinaryOp::Add)
-                    .map_err(map_ufunc_error)?;
-            }
-            reduced
-        } else if let Some(init) = initial {
-            src.reduce_sum_initial(single_axis, keepdims, init)
-                .map_err(map_ufunc_error)?
-        } else {
-            src.reduce_sum(single_axis, keepdims)
-                .map_err(map_ufunc_error)?
-        };
-        Self::wrap_reduction_output(py, out, keepdims)
+        self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, false)
     }
 
-    #[pyo3(signature = (axis=None, dtype=None, keepdims=false, initial=None))]
+    #[pyo3(signature = (axis=None, dtype=None, keepdims=false, initial=None, *, r#where=WhereArg::Absent))]
     fn prod<'py>(
         &self,
         py: Python<'py>,
         axis: Option<&Bound<'py, PyAny>>,
         dtype: Option<&Bound<'py, PyAny>>,
         keepdims: bool,
-        initial: Option<f64>,
+        initial: Option<&Bound<'py, PyAny>>,
+        r#where: WhereArg,
     ) -> PyResult<Py<PyAny>> {
-        let src = self.array_with_optional_dtype(dtype)?;
-        let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
-        let out = if let Some(axes) = multi_axes {
-            let mut reduced = src
-                .reduce_prod_axes(&axes, keepdims)
-                .map_err(map_ufunc_error)?;
-            if let Some(init) = initial {
-                let init_arr = UFuncArray::scalar(init, reduced.dtype());
-                reduced = reduced
-                    .elementwise_binary(&init_arr, BinaryOp::Mul)
-                    .map_err(map_ufunc_error)?;
-            }
-            reduced
-        } else if let Some(init) = initial {
-            src.reduce_prod_initial(single_axis, keepdims, init)
-                .map_err(map_ufunc_error)?
-        } else {
-            src.reduce_prod(single_axis, keepdims)
-                .map_err(map_ufunc_error)?
-        };
-        Self::wrap_reduction_output(py, out, keepdims)
+        self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, true)
     }
 
     #[pyo3(signature = (axis=None, dtype=None, keepdims=false))]
@@ -2998,11 +3031,13 @@ impl PyNdArray {
             let arr = Self::from_ufunc_array(Self::coerce_any_to_ufunc_array(
                 py, &arg0, None, None,
             )?)?;
-            let axis_obj = kwargs.and_then(|kw| kw.get_item("axis").ok().flatten());
+            // ufunc.reduce defaults to axis 0, while np.sum/np.prod default to all axes.
+            let axis_obj = match kwargs.and_then(|kw| kw.get_item("axis").ok().flatten()) {
+                Some(axis) => Some(axis),
+                None => Some(0isize.into_pyobject(py)?.into_any()),
+            };
             let dtype_obj = kwargs.and_then(|kw| kw.get_item("dtype").ok().flatten());
-            let initial = kwargs
-                .and_then(|kw| kw.get_item("initial").ok().flatten())
-                .and_then(|v| v.extract::<f64>().ok());
+            let initial = kwargs.and_then(|kw| kw.get_item("initial").ok().flatten());
             let where_obj = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
             let keepdims = kwargs
                 .and_then(|kw| kw.get_item("keepdims").ok().flatten())
@@ -3010,15 +3045,18 @@ impl PyNdArray {
                 .unwrap_or(false);
             let single_axis = axis_obj.as_ref().and_then(|v| v.extract::<isize>().ok());
             return match ufunc_name {
-                "add" => arr.sum(
+                "add" | "multiply" => arr.arithmetic_reduction(
                     py,
                     axis_obj.as_ref(),
                     dtype_obj.as_ref(),
                     keepdims,
-                    initial,
-                    where_obj.as_ref(),
+                    initial.as_ref(),
+                    where_obj
+                        .map(|value| value.extract())
+                        .transpose()?
+                        .unwrap_or(WhereArg::Absent),
+                    ufunc_name == "multiply",
                 ),
-                "multiply" => arr.prod(py, axis_obj.as_ref(), dtype_obj.as_ref(), keepdims, initial),
                 "minimum" | "fmin" => arr.min(py, axis_obj.as_ref(), keepdims),
                 "maximum" | "fmax" => arr.max(py, axis_obj.as_ref(), keepdims),
                 "logical_and" => arr.all(py, single_axis, keepdims),
@@ -3104,6 +3142,41 @@ impl PyNdArray {
     ) -> PyResult<Py<PyAny>> {
         let name_obj = func.getattr(intern!(py, "__name__"))?;
         let fn_name = name_obj.extract::<&str>()?;
+        if matches!(fn_name, "sum" | "prod" | "mean" | "var" | "std") {
+            // NumPy functions accept out before keepdims/ddof. Bind their
+            // positions first, then let the standalone method parse the values.
+            let positional: &[&str] = match fn_name {
+                "sum" | "prod" => &["a", "axis", "dtype", "out", "keepdims", "initial", "where"],
+                "mean" => &["a", "axis", "dtype", "out", "keepdims"],
+                _ => &["a", "axis", "dtype", "out", "ddof", "keepdims"],
+            };
+            if args.len() > positional.len() {
+                return Err(PyTypeError::new_err(format!("too many arguments for {fn_name}")));
+            }
+            let bound = clone_py_kwargs(py, kwargs)?;
+            for (name, value) in positional.iter().copied().zip(args.iter()) {
+                if bound.contains(name)? {
+                    return Err(PyTypeError::new_err(format!(
+                        "{fn_name} got multiple values for {name}"
+                    )));
+                }
+                bound.set_item(name, value)?;
+            }
+            let input = bound
+                .get_item("a")?
+                .ok_or_else(|| PyTypeError::new_err(format!("{fn_name} is missing its input")))?;
+            if !input.is_instance_of::<Self>() {
+                return Ok(py.NotImplemented());
+            }
+            bound.del_item("a")?;
+            if let Some(out) = bound.get_item("out")? {
+                if !out.is_none() {
+                    return Ok(py.NotImplemented());
+                }
+                bound.del_item("out")?;
+            }
+            return Ok(input.call_method(fn_name, (), Some(&bound))?.unbind());
+        }
         let axis_obj = kwargs
             .and_then(|kw| kw.get_item("axis").ok().flatten())
             .or_else(|| {
@@ -3115,10 +3188,6 @@ impl PyNdArray {
             });
         let axis = axis_obj.as_ref().and_then(|v| v.extract::<isize>().ok());
         let dtype_obj = kwargs.and_then(|kw| kw.get_item("dtype").ok().flatten());
-        let initial = kwargs
-            .and_then(|kw| kw.get_item("initial").ok().flatten())
-            .and_then(|v| v.extract::<f64>().ok());
-        let where_obj = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
         let keepdims = kwargs
             .and_then(|kw| kw.get_item("keepdims").ok().flatten())
             .and_then(|v| v.extract::<bool>().ok())
@@ -3129,18 +3198,6 @@ impl PyNdArray {
             .unwrap_or(0);
 
         match fn_name {
-            "sum" => self.sum(
-                py,
-                axis_obj.as_ref(),
-                dtype_obj.as_ref(),
-                keepdims,
-                initial,
-                where_obj.as_ref(),
-            ),
-            "prod" => self.prod(py, axis_obj.as_ref(), dtype_obj.as_ref(), keepdims, initial),
-            "mean" => self.mean(py, axis_obj.as_ref(), dtype_obj.as_ref(), keepdims),
-            "var" => self.var(py, axis_obj.as_ref(), dtype_obj.as_ref(), ddof, keepdims),
-            "std" => self.std(py, axis_obj.as_ref(), dtype_obj.as_ref(), ddof, keepdims),
             "min" | "amin" => self.min(py, axis_obj.as_ref(), keepdims),
             "max" | "amax" => self.max(py, axis_obj.as_ref(), keepdims),
             "ptp" => self.ptp(py, axis, keepdims),
