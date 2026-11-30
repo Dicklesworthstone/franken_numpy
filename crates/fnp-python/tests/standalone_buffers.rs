@@ -381,3 +381,43 @@ for data in (2**64-1, [True, 2**63+1], [2**63+1, 2**64-1], [1, 2**63+1],
         Ok(())
     });
 }
+
+#[test]
+fn standalone_cast_rules_and_invalid_events_match_numpy() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import warnings
+def capture(operation, mode):
+    calls = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        with np.errstate(invalid=mode, call=lambda *event: calls.append(event)):
+            try:
+                result = ('ok', operation().tobytes())
+            except (ValueError, TypeError, FloatingPointError) as error:
+                result = (type(error).__name__,)
+        return result, [(w.category, str(w.message)) for w in caught], calls
+
+for dt in ('float16', 'float32', 'float64'):
+    for values in ([1.75, -2.25], [float('nan'), float('inf'), -float('inf')], []):
+        src = np.array(values, dtype=dt)
+        local = fnp.PyNdArray(src)
+        for target in ('int8', 'uint32', 'int64', 'uint64'):
+            for mode in ('ignore', 'warn', 'raise', 'call'):
+                assert capture(lambda: local.astype(target), mode) == capture(lambda: src.astype(target), mode)
+                assert capture(lambda: fnp.PyNdArray(src, dtype=target), mode) == capture(lambda: np.array(src, dtype=target), mode)
+        for policy in ('safe', 'same_kind', 'no', 'equiv', 'unsafe'):
+            assert capture(lambda: local.astype('int32', casting=policy), 'raise') == capture(lambda: src.astype('int32', casting=policy), 'raise')
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}

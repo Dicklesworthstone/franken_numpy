@@ -1368,6 +1368,32 @@ impl PyNdArray {
             .map_err(map_ufunc_error)
     }
 
+    // Strong-dtype buffers use array casting rules. A single witness lets the
+    // active NumPy errstate handle warnings, callbacks, logging, and exceptions
+    // on an invalid cast; standalone use only needs Python's warnings module.
+    fn report_invalid_integer_cast(
+        py: Python<'_>,
+        source: &ArrayStorage,
+        target: DType,
+    ) -> PyResult<()> {
+        if !source.has_invalid_float_to_integer_cast(target) {
+            return Ok(());
+        }
+        let modules = py.import("sys")?.getattr("modules")?;
+        if let Some(numpy) = modules.cast::<PyDict>()?.get_item("numpy")?
+            && !numpy.is_none()
+        {
+            let witness = numpy.call_method1("array", ([f64::NAN],))?;
+            witness.call_method1("astype", ("int32",))?;
+        } else {
+            cached_warnings(py)?.call_method1(
+                "warn",
+                ("invalid value encountered in cast", py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), 2),
+            )?;
+        }
+        Ok(())
+    }
+
     fn pack_integer(value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<i128> {
         // Zero-dimensional arrays carry a strong source dtype. NumPy
         // scalars also use that cast for unsigned targets, but signed
@@ -1380,10 +1406,9 @@ impl PyNdArray {
             && let Some(scalar) = Self::try_from_pep3118_buffer(value.py(), value)?
             && scalar.ndim() == 0
         {
-            let cast = scalar
-                .to_storage()
-                .map_err(map_ufunc_error)?
-                .cast_to(dtype)
+            let source = scalar.to_storage().map_err(map_ufunc_error)?;
+            Self::report_invalid_integer_cast(value.py(), &source, dtype)?;
+            let cast = source.cast_to(dtype)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
             return cast
                 .get_i128(0)
@@ -1525,6 +1550,7 @@ impl PyNdArray {
             && base.dtype() != target_dtype
         {
             let storage = base.to_storage().map_err(map_ufunc_error)?;
+            Self::report_invalid_integer_cast(py, &storage, target_dtype)?;
             base = UFuncArray::from_storage_with_dtype(
                 base.shape().to_vec(),
                 storage,
@@ -2089,9 +2115,20 @@ impl PyNdArray {
         self.clone()
     }
 
-    fn astype(&self, dtype: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (dtype, *, casting="unsafe"))]
+    fn astype(&self, dtype: &Bound<'_, PyAny>, casting: &str) -> PyResult<Self> {
         let target = PyDType::resolve_spec(Some(dtype))?;
+        if !matches!(casting, "no" | "equiv" | "safe" | "same_kind" | "unsafe") {
+            return Err(PyValueError::new_err(format!("invalid casting rule '{casting}'")));
+        }
+        if !fnp_dtype::can_cast(self.array.dtype(), target, casting) {
+            return Err(PyTypeError::new_err(format!(
+                "Cannot cast array data from dtype('{}') to dtype('{}') according to the rule '{casting}'",
+                PyDType::canonical_name(self.array.dtype()), PyDType::canonical_name(target),
+            )));
+        }
         let storage = self.array.to_storage().map_err(map_ufunc_error)?;
+        Self::report_invalid_integer_cast(dtype.py(), &storage, target)?;
         let casted = UFuncArray::from_storage_with_dtype(
             self.array.shape().to_vec(),
             storage,
