@@ -22917,7 +22917,9 @@ impl UFuncArray {
         }
         let (m, n) = (shape[shape.len() - 2], shape[shape.len() - 1]);
         if m == 0 || n == 0 {
-            return Err(UFuncError::Msg("cond is not defined on empty arrays".into()));
+            return Err(UFuncError::Msg(
+                "cond is not defined on empty arrays".into(),
+            ));
         }
         let order = order.unwrap_or("2");
         let spectral = matches!(order, "2" | "-2");
@@ -23033,8 +23035,7 @@ impl UFuncArray {
                         // NumPy's cond requests a double-precision inverse
                         // even for float32/complex64 inputs. Rounding it to the
                         // source dtype first changes the resulting condition.
-                        let inverse =
-                            Self::from_linalg_values(vec![n, n], inverse, working_dtype)?;
+                        let inverse = Self::from_linalg_values(vec![n, n], inverse, working_dtype)?;
                         let inverse_norm = inverse.matrix_norm(Some(order), false)?;
                         input_norm.values[0] * inverse_norm.values[0]
                     }
@@ -26769,12 +26770,290 @@ impl UFuncArray {
     /// Compute the q-th percentile of the data along the given axis.
     /// q is in [0, 100]. Uses linear interpolation (np default).
     pub fn percentile(&self, q: f64, axis: Option<isize>) -> Result<Self, UFuncError> {
-        if !(0.0..=100.0).contains(&q) {
-            return Err(UFuncError::Msg(format!(
-                "percentile: q={q} must be in [0, 100]"
-            )));
+        self.percentile_fraction(self.scalar_quantile_fraction(q, true)?, axis)
+    }
+
+    /// NumPy 2.4 computes scalar probabilities and virtual indexes in float64,
+    /// then uses weak scalar promotion for the final interpolation arithmetic.
+    fn scalar_quantile_fraction(&self, q: f64, percentage: bool) -> Result<f64, UFuncError> {
+        self.validate_quantile_dtype()?;
+        let fraction = if percentage { q / 100.0 } else { q };
+        if !(0.0..=1.0).contains(&fraction) {
+            return Err(UFuncError::Msg(if percentage {
+                "Percentiles must be in the range [0, 100]".into()
+            } else {
+                "Quantiles must be in the range [0, 1]".into()
+            }));
         }
-        self.percentile_fraction(q / 100.0, axis)
+        Ok(fraction)
+    }
+
+    fn validate_quantile_dtype(&self) -> Result<(), UFuncError> {
+        if self.dtype.is_complex() {
+            return Err(UFuncError::TypeResolutionInvalid {
+                detail: "a must be an array of real numbers".into(),
+            });
+        }
+        if !(self.dtype.is_numeric() || self.dtype == DType::Bool) {
+            return Err(UFuncError::TypeResolutionInvalid {
+                detail: format!("quantile: unsupported input dtype {:?}", self.dtype),
+            });
+        }
+        Ok(())
+    }
+
+    fn quantile_needs_typed_path(&self) -> bool {
+        self.dtype != DType::F64
+            || self.values.is_empty()
+            || self.values.iter().any(|value| {
+                // Interpolation still performs its subtraction and products
+                // at exact ranks. Skipping them changes infinities, signed
+                // zeros, and differences that overflow from finite operands.
+                value.abs() > f64::MAX / 2.0 || (*value == 0.0 && value.is_sign_negative())
+            })
+    }
+
+    fn quantile_float_binary(left: f64, right: f64, dtype: DType, op: BinaryOp) -> f64 {
+        let (left, right) = (
+            round_narrow_float_or_nan(left, dtype),
+            round_narrow_float_or_nan(right, dtype),
+        );
+        let value = if matches!(dtype, DType::F16 | DType::F32) {
+            let (left, right) = (left as f32, right as f32);
+            f64::from(match op {
+                BinaryOp::Add => left + right,
+                BinaryOp::Sub => left - right,
+                BinaryOp::Mul => left * right,
+                BinaryOp::Div => left / right,
+                _ => unreachable!("quantile interpolation uses basic arithmetic"),
+            })
+        } else {
+            match op {
+                BinaryOp::Add => left + right,
+                BinaryOp::Sub => left - right,
+                BinaryOp::Mul => left * right,
+                BinaryOp::Div => left / right,
+                _ => unreachable!("quantile interpolation uses basic arithmetic"),
+            }
+        };
+        round_narrow_float_or_nan(value, dtype)
+    }
+
+    fn quantile_typed_plan(
+        count: usize,
+        fraction: f64,
+        dtype: DType,
+        method: QuantileInterp,
+    ) -> Result<(usize, usize, f64), UFuncError> {
+        let arithmetic = |left, right, op| Self::quantile_float_binary(left, right, dtype, op);
+        let index = arithmetic((count - 1) as f64, fraction, BinaryOp::Mul);
+        if matches!(
+            method,
+            QuantileInterp::Lower | QuantileInterp::Higher | QuantileInterp::Nearest
+        ) {
+            let selected = match method {
+                QuantileInterp::Lower => index.floor(),
+                QuantileInterp::Higher => index.ceil(),
+                _ => index.round_ties_even(),
+            };
+            if !selected.is_finite() || selected < 0.0 || selected >= count as f64 {
+                return Err(UFuncError::Msg("quantile index is out of bounds".into()));
+            }
+            let selected = selected as usize;
+            return Ok((selected, selected, 0.0));
+        }
+        let virtual_index = if let Some((alpha, beta)) = method.hf_params() {
+            let index = arithmetic(
+                arithmetic(count as f64, fraction, BinaryOp::Mul),
+                arithmetic(
+                    alpha,
+                    arithmetic(fraction, 1.0 - alpha - beta, BinaryOp::Mul),
+                    BinaryOp::Add,
+                ),
+                BinaryOp::Add,
+            );
+            arithmetic(index, 1.0, BinaryOp::Sub)
+        } else if method == QuantileInterp::Midpoint {
+            arithmetic(
+                0.5,
+                arithmetic(index.floor(), index.ceil(), BinaryOp::Add),
+                BinaryOp::Mul,
+            )
+        } else {
+            index
+        };
+        // NumPy represents the upper clamp as index -1. That matters for
+        // gamma, especially when selected values or the virtual index are infinite.
+        let (low, high, previous) = if virtual_index.is_nan()
+            || virtual_index >= round_narrow_float_or_nan((count - 1) as f64, dtype)
+        {
+            (count - 1, count - 1, -1.0)
+        } else if virtual_index < 0.0 {
+            (0, 0, 0.0)
+        } else {
+            let low = virtual_index.floor() as usize;
+            (low, (low + 1).min(count - 1), low as f64)
+        };
+        let gamma = if method == QuantileInterp::Midpoint {
+            if virtual_index == virtual_index.floor() {
+                0.0
+            } else {
+                0.5
+            }
+        } else {
+            round_narrow_float_or_nan(virtual_index - previous, dtype)
+        };
+        Ok((low, high, gamma))
+    }
+
+    /// Typed scalar quantiles. Selection retains exact integer operands;
+    /// subtraction happens in the source dtype before interpolation promotes it.
+    fn quantile_typed_fraction(
+        &self,
+        fraction: f64,
+        axis: Option<isize>,
+        method: QuantileInterp,
+        ignore_nan: bool,
+    ) -> Result<Self, UFuncError> {
+        self.validate_quantile_dtype()?;
+        let axes: Vec<isize> = axis.map_or_else(
+            || (0..self.shape.len()).map(|axis| axis as isize).collect(),
+            |axis| vec![axis],
+        );
+        let plan = AxesReductionPlan::new(&self.shape, &axes, false)?;
+        let discrete = matches!(
+            method,
+            QuantileInterp::Lower | QuantileInterp::Higher | QuantileInterp::Nearest
+        );
+        let out_dtype = if discrete {
+            self.dtype
+        } else {
+            promote_for_mean_reduction(self.dtype)
+        };
+        if self.values.is_empty() {
+            if !ignore_nan {
+                if plan.output_count != 0 {
+                    return Err(UFuncError::EmptyReduction { op: "quantile" });
+                }
+                if self.dtype == DType::Bool && !discrete {
+                    return Err(UFuncError::TypeResolutionInvalid {
+                        detail: "numpy boolean subtract is not supported in quantile interpolation"
+                            .into(),
+                    });
+                }
+            }
+            return Self::from_values_with_dtype(
+                plan.output_shape,
+                vec![empty_reduction_nan(); plan.output_count],
+                if ignore_nan {
+                    promote_for_mean_reduction(self.dtype)
+                } else {
+                    out_dtype
+                },
+            );
+        }
+        if self.dtype == DType::Bool && !discrete {
+            return Err(UFuncError::TypeResolutionInvalid {
+                detail: "numpy boolean subtract is not supported in quantile interpolation".into(),
+            });
+        }
+        let source = self.cast_numeric_storage(self.dtype, false)?;
+        let integers = if source.dtype.is_integer() || source.dtype == DType::Bool {
+            let storage = source.to_storage()?;
+            Some(
+                (0..storage.len())
+                    .map(|index| storage.get_i128(index))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| UFuncError::Msg(format!("quantile: {error}")))?,
+            )
+        } else {
+            None
+        };
+        let q_dtype = DType::F64;
+        let mut lanes = vec![Vec::new(); plan.output_count];
+        for (index, &value) in source.values.iter().enumerate() {
+            if !ignore_nan || !value.is_nan() {
+                lanes[plan.output_index(index)].push(index);
+            }
+        }
+        let mut values = Vec::with_capacity(plan.output_count);
+        let mut selected_integers = integers
+            .as_ref()
+            .filter(|_| discrete)
+            .map(|_| Vec::with_capacity(plan.output_count));
+        for lane in &mut lanes {
+            if lane.is_empty() || lane.iter().any(|&index| source.values[index].is_nan()) {
+                values.push(f64::NAN);
+                continue;
+            }
+            lane.sort_unstable_by(|&left, &right| match &integers {
+                Some(integers) => integers[left].cmp(&integers[right]),
+                None => source.values[left].total_cmp(&source.values[right]),
+            });
+            let (low, high, gamma) =
+                Self::quantile_typed_plan(lane.len(), fraction, q_dtype, method)?;
+            let (low, high) = (lane[low], lane[high]);
+            if discrete {
+                values.push(source.values[low]);
+                if let Some(selected) = &mut selected_integers {
+                    selected.push(
+                        integers
+                            .as_ref()
+                            .expect("integer selection has integer input")[low],
+                    );
+                }
+                continue;
+            }
+            let (left, right, difference) = if let Some(integers) = &integers {
+                let (left, right) = (integers[low], integers[high]);
+                let difference = right - left;
+                let difference = match source.dtype {
+                    DType::I8 => (difference as i8) as f64,
+                    DType::I16 => (difference as i16) as f64,
+                    DType::I32 => (difference as i32) as f64,
+                    DType::I64 => (difference as i64) as f64,
+                    DType::U8 => (difference as u8) as f64,
+                    DType::U16 => (difference as u16) as f64,
+                    DType::U32 => (difference as u32) as f64,
+                    DType::U64 => (difference as u64) as f64,
+                    _ => unreachable!("Boolean interpolation was rejected"),
+                };
+                (left as f64, right as f64, difference)
+            } else {
+                let (left, right) = (source.values[low], source.values[high]);
+                (
+                    left,
+                    right,
+                    Self::quantile_float_binary(right, left, source.dtype, BinaryOp::Sub),
+                )
+            };
+            let (base, weight, op) = if gamma >= 0.5 {
+                (
+                    right,
+                    Self::quantile_float_binary(1.0, gamma, q_dtype, BinaryOp::Sub),
+                    BinaryOp::Sub,
+                )
+            } else {
+                (left, gamma, BinaryOp::Add)
+            };
+            values.push(Self::quantile_float_binary(
+                base,
+                Self::quantile_float_binary(difference, weight, out_dtype, BinaryOp::Mul),
+                out_dtype,
+                op,
+            ));
+        }
+        if let Some(integers) = selected_integers {
+            let mut storage = ArrayStorage::zeros(out_dtype, integers.len());
+            for (index, value) in integers.into_iter().enumerate() {
+                storage
+                    .set_i128(index, value)
+                    .map_err(|error| UFuncError::Msg(format!("quantile: {error}")))?;
+            }
+            Self::from_storage(plan.output_shape, storage)
+        } else {
+            Self::from_values_with_dtype(plan.output_shape, values, out_dtype)
+        }
     }
 
     /// Shared percentile core on the [0, 1] fraction scale. `quantile` enters here
@@ -26782,6 +27061,9 @@ impl UFuncArray {
     /// (0.1*100/100 != 0.1 in f64), shifting the virtual index by an ULP and the
     /// interpolated output with it (bead deadlock-audit-19jv4).
     fn percentile_fraction(&self, fraction: f64, axis: Option<isize>) -> Result<Self, UFuncError> {
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_fraction(fraction, axis, QuantileInterp::Linear, false);
+        }
         match axis {
             None => Ok(Self::scalar(
                 percentile_fraction_of_slice(&self.values, fraction),
@@ -27711,12 +27993,7 @@ impl UFuncArray {
         axis: Option<isize>,
         method: QuantileInterp,
     ) -> Result<Self, UFuncError> {
-        if !(0.0..=100.0).contains(&q) {
-            return Err(UFuncError::Msg(format!(
-                "percentile: q={q} must be in [0, 100]"
-            )));
-        }
-        self.percentile_method_fraction(q / 100.0, axis, method)
+        self.percentile_method_fraction(self.scalar_quantile_fraction(q, true)?, axis, method)
     }
 
     /// Fraction-scale core for percentile_method (same round-trip fix as
@@ -27727,6 +28004,9 @@ impl UFuncArray {
         axis: Option<isize>,
         method: QuantileInterp,
     ) -> Result<Self, UFuncError> {
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_fraction(fraction, axis, method, false);
+        }
         match axis {
             None => {
                 if self.values.is_empty() {
@@ -27814,12 +28094,7 @@ impl UFuncArray {
         axis: Option<isize>,
         method: QuantileInterp,
     ) -> Result<Self, UFuncError> {
-        if !(0.0..=1.0).contains(&q) {
-            return Err(UFuncError::Msg(format!(
-                "quantile: q={q} must be in [0, 1]"
-            )));
-        }
-        self.percentile_method_fraction(q, axis, method)
+        self.percentile_method_fraction(self.scalar_quantile_fraction(q, false)?, axis, method)
     }
 
     /// Central moment of order `order` over the flattened array
@@ -29794,12 +30069,7 @@ impl UFuncArray {
     ///
     /// Mimics `np.quantile(a, q)`. Like `percentile` but q is in [0, 1] instead of [0, 100].
     pub fn quantile(&self, q: f64, axis: Option<isize>) -> Result<Self, UFuncError> {
-        if !(0.0..=1.0).contains(&q) {
-            return Err(UFuncError::Msg(format!(
-                "quantile: q={q} must be in [0, 1]"
-            )));
-        }
-        self.percentile_fraction(q, axis)
+        self.percentile_fraction(self.scalar_quantile_fraction(q, false)?, axis)
     }
 
     /// Compute multiple quantiles over the flattened array.
@@ -36701,11 +36971,7 @@ impl UFuncArray {
     /// respecting each source's storage precision. A NaN in either component
     /// never matches, while signed zeros compare equal. Real-only operands
     /// retain the existing exact-integer and floating membership paths.
-    pub fn isin_checked(
-        &self,
-        test_elements: &Self,
-        invert: bool,
-    ) -> Result<Self, UFuncError> {
+    pub fn isin_checked(&self, test_elements: &Self, invert: bool) -> Result<Self, UFuncError> {
         let mut result = if self.dtype.is_complex() || test_elements.dtype.is_complex() {
             let shape = self.complex_logical_shape("isin")?;
             test_elements.complex_logical_shape("isin")?;
@@ -36735,7 +37001,9 @@ impl UFuncArray {
                     let present = !value.0.is_nan()
                         && !value.1.is_nan()
                         && set
-                            .binary_search_by(|&candidate| Self::complex_order_cmp(candidate, value))
+                            .binary_search_by(|&candidate| {
+                                Self::complex_order_cmp(candidate, value)
+                            })
                             .is_ok();
                     if present { 1.0 } else { 0.0 }
                 })
@@ -38983,12 +39251,17 @@ impl UFuncArray {
     /// q is in [0, 100]. For axis reductions, NaN elements are removed from
     /// each lane independently; empty/all-NaN lanes yield NaN.
     pub fn nanpercentile(&self, q: f64, axis: Option<isize>) -> Result<Self, UFuncError> {
-        if !(0.0..=100.0).contains(&q) {
-            return Err(UFuncError::Msg(format!(
-                "nanpercentile: q={q} must be in [0, 100]"
-            )));
+        self.nanpercentile_fraction(self.scalar_quantile_fraction(q, true)?, axis)
+    }
+
+    fn nanpercentile_fraction(
+        &self,
+        fraction: f64,
+        axis: Option<isize>,
+    ) -> Result<Self, UFuncError> {
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_fraction(fraction, axis, QuantileInterp::Linear, true);
         }
-        let fraction = q / 100.0;
         match axis {
             None => {
                 // Remove NaN values (flattens to 1-D), then compute percentile.
@@ -39071,7 +39344,7 @@ impl UFuncArray {
     /// `np.nanquantile` — quantile ignoring NaN values.
     /// q is in [0, 1].
     pub fn nanquantile(&self, q: f64, axis: Option<isize>) -> Result<Self, UFuncError> {
-        self.nanpercentile(q * 100.0, axis)
+        self.nanpercentile_fraction(self.scalar_quantile_fraction(q, false)?, axis)
     }
 
     /// Remove NaN values (flattened to 1-D).
@@ -59325,8 +59598,7 @@ print(json.dumps(payload))
                 .expect("callback sink")
                 .push(("first", event.kind, event.op));
             let _ = seterrcall(Some(Arc::clone(&replacement)));
-            let source =
-                UFuncArray::new(vec![1], vec![f64::NAN], DType::F64).expect("cast source");
+            let source = UFuncArray::new(vec![1], vec![f64::NAN], DType::F64).expect("cast source");
             source
                 .astype_with_casting(DType::I32, "unsafe")
                 .expect("nested cast should call the replacement");
@@ -59364,8 +59636,7 @@ print(json.dumps(payload))
         let previous_callback = seterrcall(Some(Arc::new(move |event| {
             callback_sink.lock().expect("callback sink").push(event);
             let _ = seterrcall(None);
-            let source =
-                UFuncArray::new(vec![1], vec![f64::NAN], DType::F64).expect("cast source");
+            let source = UFuncArray::new(vec![1], vec![f64::NAN], DType::F64).expect("cast source");
             source
                 .astype_with_casting(DType::I32, "unsafe")
                 .expect("nested cast should use the unhandled-event queue");
@@ -59387,7 +59658,11 @@ print(json.dumps(payload))
         assert_eq!(callbacks[0].kind, FloatErrorKind::Divide);
         assert_eq!(callbacks[0].op, "divide");
         let events = take_float_error_events();
-        assert!(events.iter().all(|event| event.mode == FloatErrorMode::Call));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.mode == FloatErrorMode::Call)
+        );
         assert_eq!(
             events
                 .iter()
@@ -65180,11 +65455,9 @@ print(json.dumps(np.asarray(result).reshape(-1).view(np.uint64).tolist()))
         assert_eq!(sums.dtype(), DType::F16);
         assert_eq!(sums.values(), &[2048.0, 2048.0, 0.0]);
 
-        let a = UFuncArray::from_storage(
-            vec![2],
-            ArrayStorage::U64(vec![(1u64 << 53) + 1, u64::MAX]),
-        )
-        .unwrap();
+        let a =
+            UFuncArray::from_storage(vec![2], ArrayStorage::U64(vec![(1u64 << 53) + 1, u64::MAX]))
+                .unwrap();
         assert_eq!(
             a.cumsum_with_dtype(None, DType::U64)
                 .unwrap()
@@ -65204,10 +65477,7 @@ print(json.dumps(np.asarray(result).reshape(-1).view(np.uint64).tolist()))
         .unwrap();
         let sums = a.nancumsum_with_dtype(None, DType::I16).unwrap();
         assert_eq!(sums.shape(), &[3]);
-        assert_eq!(
-            sums.to_storage().unwrap(),
-            ArrayStorage::I16(vec![0, 0, 1])
-        );
+        assert_eq!(sums.to_storage().unwrap(), ArrayStorage::I16(vec![0, 0, 1]));
         let products = a.nancumprod_with_dtype(Some(-1), DType::Complex64).unwrap();
         assert_eq!(products.dtype(), DType::Complex64);
         assert_eq!(products.values(), &[0.0, 2.0, 0.0, 2.0, 4.0, 2.0]);
@@ -97847,8 +98117,10 @@ print(json.dumps(rows))
     #[test]
     fn test_percentile_empty() {
         let empty = UFuncArray::from_values_with_dtype(vec![0], vec![], DType::F64).unwrap();
-        let res = empty.percentile(50.0, None).unwrap();
-        assert!(res.values[0].is_nan());
+        assert!(matches!(
+            empty.percentile(50.0, None),
+            Err(UFuncError::EmptyReduction { op: "quantile" })
+        ));
     }
 
     #[test]
