@@ -26169,6 +26169,90 @@ impl UFuncArray {
 
     // ── Median, percentile, cummin, cummax, pad ───────────────────
 
+    /// Median over a tuple of logical axes. All selected values in each output
+    /// lane participate in one selection, regardless of the axis tuple order.
+    pub fn median_axes(&self, axes: &[isize], keepdims: bool) -> Result<Self, UFuncError> {
+        self.median_over_axes(axes, keepdims, false)
+    }
+
+    /// NaN-aware median over a tuple of logical axes, optionally retaining the
+    /// reduced dimensions with length one.
+    pub fn nanmedian_axes(&self, axes: &[isize], keepdims: bool) -> Result<Self, UFuncError> {
+        self.median_over_axes(axes, keepdims, true)
+    }
+
+    fn median_over_axes(
+        &self,
+        axes: &[isize],
+        keepdims: bool,
+        ignore_nan: bool,
+    ) -> Result<Self, UFuncError> {
+        let shape = self.complex_logical_shape("median")?;
+        let plan = AxesReductionPlan::new(&shape, axes, keepdims)?;
+        if self.values.is_empty() {
+            if ignore_nan {
+                // NumPy takes nanmean's empty-array path before grouping axes.
+                return self.nanmean_axes(axes, keepdims);
+            }
+            if axes.len() != 1 && plan.output_count == 0 {
+                // With an empty retained dimension, the inferred width in
+                // reshape((*retained, -1)) is ambiguous (even for axis=()).
+                return Err(UFuncError::Msg(
+                    "median: cannot infer the reduced dimension of an empty array".into(),
+                ));
+            }
+            let mut output_shape = plan.output_shape;
+            if self.dtype.is_complex() {
+                output_shape.push(2);
+            }
+            let count = plan
+                .output_count
+                .checked_mul(if self.dtype.is_complex() { 2 } else { 1 })
+                .ok_or(UFuncError::Shape(ShapeError::Overflow))?;
+            let mut values = try_zeroed_f64(count, "median")?;
+            values.fill(empty_reduction_nan());
+            return Ok(Self {
+                shape: output_shape,
+                values,
+                dtype: promote_for_mean_reduction(self.dtype),
+                integer_sidecar: None,
+            });
+        }
+        let select = |a: &Self, axis| {
+            if ignore_nan {
+                a.nanmedian(axis)
+            } else {
+                a.median(axis)
+            }
+        };
+        let mut result = if let [axis] = axes {
+            select(self, Some(*axis))?
+        } else if axes.len() == shape.len() {
+            select(self, None)?
+        } else {
+            let selected = normalize_reduction_axes(axes, shape.len())?;
+            let mut permutation: Vec<usize> = (0..shape.len())
+                .filter(|axis| !selected.contains(axis))
+                .collect();
+            let mut lane_shape: Vec<usize> = permutation.iter().map(|&axis| shape[axis]).collect();
+            lane_shape.push(plan.reduction_count);
+            if self.dtype.is_complex() {
+                lane_shape.push(2);
+            }
+            // Keep retained axes and selected axes in their original relative
+            // order. A caller's (-1, 0) describes the same lanes as (0, -1).
+            permutation.extend(selected.into_iter().rev());
+            let mut lanes = self.transpose(Some(&permutation))?;
+            lanes.shape = lane_shape;
+            select(&lanes, Some(-1))?
+        };
+        result.shape = plan.output_shape;
+        if result.dtype.is_complex() {
+            result.shape.push(2);
+        }
+        Ok(result)
+    }
+
     /// Compute the median along the given axis (or all elements if None).
     pub fn median(&self, axis: Option<isize>) -> Result<Self, UFuncError> {
         if self.dtype.is_complex() {

@@ -424,6 +424,52 @@ print(json.dumps(rows))
 }
 
 #[test]
+fn tuple_medians_match_numpy_for_logical_axes_and_empty_lanes() {
+    let mut batch = OracleBatch::default();
+    for shape in [vec![], vec![0, 3, 2], vec![3, 0, 2], vec![2, 3, 4]] {
+        let count: usize = shape.iter().product();
+        let real: Vec<_> = (0..count).map(|i| ((i * 5) % 13) as f64 - 4.5).collect();
+        let parts: Vec<_> = real
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, if i % 5 == 2 { f64::NAN } else { i as f64 }))
+            .collect();
+        for array in [
+            UFuncArray::new(shape.clone(), real.clone(), DType::F32).unwrap(),
+            complex_array(&shape, &parts, DType::Complex64),
+            complex_array(&shape, &parts, DType::Complex128),
+        ] {
+            let input = batch.add_input(&array);
+            for axes in [
+                &[][..],
+                &[0],
+                &[1],
+                &[0, -1],
+                &[2, 0],
+                &[0, 1, 2],
+                &[1, 1],
+                &[3],
+            ] {
+                for keepdims in [true, false] {
+                    for operation in ["median", "nanmedian"] {
+                        batch.cases.push(json!({
+                            "input": input, "op": operation, "axis": axes,
+                            "dtype": null, "keepdims": keepdims, "ddof": 0,
+                        }));
+                        batch.actual.push(if operation == "median" {
+                            array.median_axes(axes, keepdims)
+                        } else {
+                            array.nanmedian_axes(axes, keepdims)
+                        });
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
 fn complex_median_preserves_lexicographic_pairs_and_source_precision() {
     let mut batch = OracleBatch::default();
     for dtype in [DType::Complex64, DType::Complex128] {
