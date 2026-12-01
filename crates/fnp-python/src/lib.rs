@@ -1119,6 +1119,13 @@ pub struct PyNdArray {
 
 pyo3::create_exception!(fnp_python, ComplexWarning, pyo3::exceptions::PyRuntimeWarning);
 
+enum ArithmeticReduction {
+    Sum,
+    Product,
+    NanSum,
+    NanProduct,
+}
+
 impl PyNdArray {
     fn storage_to_ne_bytes(storage: ArrayStorage) -> PyResult<Vec<u8>> {
         Ok(match storage {
@@ -1896,6 +1903,39 @@ impl PyNdArray {
         Self::coerce_any_to_ufunc_array(py, value, Some(DType::Bool), None).map(Some)
     }
 
+    /// An explicit None removes the reduction identity. NumPy seeds each lane
+    /// from its first element, which changes signed zeros and the sum tree.
+    /// Its buffer view also preserves exact integer inputs without conversion.
+    fn seedless_nan_reduction(
+        py: Python<'_>,
+        input: &Bound<'_, Self>,
+        name: &str,
+        axis: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        selection: WhereArg,
+    ) -> PyResult<Py<PyAny>> {
+        let numpy = cached_numpy(py)?;
+        let array = numpy.getattr(intern!(py, "asarray"))?.call1((input,))?;
+        let kwargs = PyDict::new(py);
+        if let Some(axis) = axis {
+            kwargs.set_item(intern!(py, "axis"), axis)?;
+        }
+        if let Some(dtype) = dtype {
+            if dtype.is_instance_of::<PyDType>() {
+                kwargs.set_item(intern!(py, "dtype"), dtype.getattr(intern!(py, "name"))?)?;
+            } else {
+                kwargs.set_item(intern!(py, "dtype"), dtype)?;
+            }
+        }
+        kwargs.set_item(intern!(py, "keepdims"), keepdims)?;
+        kwargs.set_item(intern!(py, "initial"), py.None())?;
+        selection.apply(py, &kwargs)?;
+        let reduced = numpy.getattr(name)?.call((array,), Some(&kwargs))?;
+        let result = Self::coerce_any_to_ufunc_array(py, &reduced, None, None)?;
+        Self::wrap_reduction_output(py, result, keepdims)
+    }
+
     fn reduction_initial(value: &Bound<'_, PyAny>, dtype: DType) -> PyResult<UFuncArray> {
         if dtype.is_complex() {
             return Self::coerce_any_to_ufunc_array(
@@ -1929,18 +1969,22 @@ impl PyNdArray {
         keepdims: bool,
         initial: Option<&Bound<'_, PyAny>>,
         selection: WhereArg,
-        product: bool,
+        operation: ArithmeticReduction,
     ) -> PyResult<Py<PyAny>> {
         let (single, tuple) = Self::extract_reduction_axis_arg(axis)?;
         let dtype = Self::reduction_dtype(dtype)?;
         let mask = Self::reduction_mask(py, &selection)?;
         let initial = initial.filter(|value| !value.is_none());
         let out = if dtype.is_none() && mask.is_none() && initial.is_none() {
-            match (tuple, product) {
-                (Some(axes), true) => self.array.reduce_prod_axes(&axes, keepdims),
-                (Some(axes), false) => self.array.reduce_sum_axes(&axes, keepdims),
-                (None, true) => self.array.reduce_prod(single, keepdims),
-                (None, false) => self.array.reduce_sum(single, keepdims),
+            match (tuple, operation) {
+                (Some(axes), ArithmeticReduction::Sum) => self.array.reduce_sum_axes(&axes, keepdims),
+                (Some(axes), ArithmeticReduction::Product) => self.array.reduce_prod_axes(&axes, keepdims),
+                (Some(axes), ArithmeticReduction::NanSum) => self.array.nansum_axes(&axes, keepdims),
+                (Some(axes), ArithmeticReduction::NanProduct) => self.array.nanprod_axes(&axes, keepdims),
+                (None, ArithmeticReduction::Sum) => self.array.reduce_sum(single, keepdims),
+                (None, ArithmeticReduction::Product) => self.array.reduce_prod(single, keepdims),
+                (None, ArithmeticReduction::NanSum) => self.array.nansum(single, keepdims),
+                (None, ArithmeticReduction::NanProduct) => self.array.nanprod(single, keepdims),
             }
         } else {
             // Integer axis 0/-1 is valid for a scalar sum or product. The
@@ -1962,10 +2006,11 @@ impl PyNdArray {
                 where_mask: mask.as_ref(),
                 initial: seed.as_ref(),
             };
-            if product {
-                self.array.reduce_prod_with_options(options)
-            } else {
-                self.array.reduce_sum_with_options(options)
+            match operation {
+                ArithmeticReduction::Sum => self.array.reduce_sum_with_options(options),
+                ArithmeticReduction::Product => self.array.reduce_prod_with_options(options),
+                ArithmeticReduction::NanSum => self.array.nansum_with_options(options),
+                ArithmeticReduction::NanProduct => self.array.nanprod_with_options(options),
             }
         }
         .map_err(map_ufunc_error)?;
@@ -2746,7 +2791,7 @@ impl PyNdArray {
         initial: Option<&Bound<'py, PyAny>>,
         r#where: WhereArg,
     ) -> PyResult<Py<PyAny>> {
-        self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, false)
+        self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, ArithmeticReduction::Sum)
     }
 
     #[pyo3(signature = (axis=None, dtype=None, keepdims=false, initial=None, *, r#where=WhereArg::Absent))]
@@ -2759,7 +2804,7 @@ impl PyNdArray {
         initial: Option<&Bound<'py, PyAny>>,
         r#where: WhereArg,
     ) -> PyResult<Py<PyAny>> {
-        self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, true)
+        self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, ArithmeticReduction::Product)
     }
 
     #[pyo3(signature = (axis=None, dtype=None, keepdims=false))]
@@ -3108,19 +3153,50 @@ impl PyNdArray {
         Self::from_ufunc_array(out)
     }
 
-    #[pyo3(signature = (axis=None, keepdims=false))]
-    fn nansum(&self, py: Python<'_>, axis: Option<isize>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        let out = self.array.nansum(axis, keepdims).map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, keepdims)
+    #[pyo3(signature = (axis=None, keepdims=false, *, dtype=None, initial=InitialArg::Absent, r#where=WhereArg::Absent))]
+    fn nansum(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        axis: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        dtype: Option<&Bound<'_, PyAny>>,
+        initial: InitialArg,
+        r#where: WhereArg,
+    ) -> PyResult<Py<PyAny>> {
+        let seed = match &initial {
+            InitialArg::Given(value) if value.is_none(py) => {
+                return Self::seedless_nan_reduction(py, slf, "nansum", axis, dtype, keepdims, r#where);
+            }
+            InitialArg::Given(value) => Some(value.bind(py)),
+            InitialArg::Absent => None,
+        };
+        slf.try_borrow()?.arithmetic_reduction(
+            py, axis, dtype, keepdims, seed,
+            r#where, ArithmeticReduction::NanSum,
+        )
     }
 
-    #[pyo3(signature = (axis=None, keepdims=false))]
-    fn nanprod(&self, py: Python<'_>, axis: Option<isize>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        let out = self
-            .array
-            .nanprod(axis, keepdims)
-            .map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, keepdims)
+    #[pyo3(signature = (axis=None, keepdims=false, *, dtype=None, initial=InitialArg::Absent, r#where=WhereArg::Absent))]
+    fn nanprod(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        axis: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        dtype: Option<&Bound<'_, PyAny>>,
+        initial: InitialArg,
+        r#where: WhereArg,
+    ) -> PyResult<Py<PyAny>> {
+        let seed = match &initial {
+            InitialArg::Given(value) if value.is_none(py) => {
+                return Self::seedless_nan_reduction(py, slf, "nanprod", axis, dtype, keepdims, r#where);
+            }
+            InitialArg::Given(value) => Some(value.bind(py)),
+            InitialArg::Absent => None,
+        };
+        slf.try_borrow()?.arithmetic_reduction(
+            py, axis, dtype, keepdims, seed,
+            r#where, ArithmeticReduction::NanProduct,
+        )
     }
 
     #[pyo3(signature = (axis=None, keepdims=false))]
@@ -3289,7 +3365,11 @@ impl PyNdArray {
                         .map(|value| value.extract())
                         .transpose()?
                         .unwrap_or(WhereArg::Absent),
-                    ufunc_name == "multiply",
+                    if ufunc_name == "multiply" {
+                        ArithmeticReduction::Product
+                    } else {
+                        ArithmeticReduction::Sum
+                    },
                 ),
                 "minimum" | "fmin" => arr.min(py, axis_obj.as_ref(), keepdims),
                 "maximum" | "fmax" => arr.max(py, axis_obj.as_ref(), keepdims),
@@ -3378,11 +3458,11 @@ impl PyNdArray {
     ) -> PyResult<Py<PyAny>> {
         let name_obj = func.getattr(intern!(py, "__name__"))?;
         let fn_name = name_obj.extract::<&str>()?;
-        if matches!(fn_name, "sum" | "prod" | "mean" | "var" | "std") {
+        if matches!(fn_name, "sum" | "prod" | "mean" | "var" | "std" | "nansum" | "nanprod") {
             // NumPy functions accept out before keepdims/ddof. Bind their
             // positions first, then let the standalone method parse the values.
             let positional: &[&str] = match fn_name {
-                "sum" | "prod" => &["a", "axis", "dtype", "out", "keepdims", "initial", "where"],
+                "sum" | "prod" | "nansum" | "nanprod" => &["a", "axis", "dtype", "out", "keepdims", "initial", "where"],
                 "mean" => &["a", "axis", "dtype", "out", "keepdims"],
                 _ => &["a", "axis", "dtype", "out", "ddof", "keepdims"],
             };
@@ -3439,8 +3519,6 @@ impl PyNdArray {
             "ptp" => self.ptp(py, axis, keepdims),
             "argmin" => self.argmin(py, axis),
             "argmax" => self.argmax(py, axis),
-            "nansum" => self.nansum(py, axis, keepdims),
-            "nanprod" => self.nanprod(py, axis, keepdims),
             "nanmean" => self.nanmean(py, axis, keepdims),
             "nanvar" => self.nanvar(py, axis, ddof, keepdims),
             "nanstd" => self.nanstd(py, axis, ddof, keepdims),

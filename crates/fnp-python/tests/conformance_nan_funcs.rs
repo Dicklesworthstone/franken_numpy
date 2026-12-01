@@ -230,6 +230,52 @@ print(\"same_process_numpy_fnp_empty_median_bits=passed\")"
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn standalone_nan_arithmetic_honors_axis_dtype_seed_and_mask() -> Result<(), String> {
+    numpy_oracle(&fnp_script(
+        r#"
+source = np.arange(1, 13, dtype='float32').reshape(2, 3, 2)
+source[0, 1, 0] = np.nan
+mask = np.array([[[True, False], [False, True], [True, True]]])
+native = fnp.PyNdArray(source)
+for name in ('nansum', 'nanprod'):
+    op = getattr(np, name)
+    for axes in ((0, -1), (), None):
+        kwargs = dict(axis=axes, dtype='float64', keepdims=True, initial=3, where=mask)
+        expected = op(source, **kwargs)
+        for got in (getattr(native, name)(**kwargs),
+                    op(native, axes, 'float64', None, True, 3, mask)):
+            got = np.asarray(got)
+            assert got.dtype == expected.dtype and got.shape == expected.shape
+            np.testing.assert_array_equal(got, expected)
+    # Preserve the legacy direct method's positional keepdims.
+    np.testing.assert_array_equal(np.asarray(getattr(native, name)(1, True)),
+                                  op(source, axis=1, keepdims=True))
+    large = np.array([[2**53 + 1, 1]], dtype='uint64')
+    got = op(fnp.PyNdArray(large), 1, 'uint64', None, True, 1)
+    np.testing.assert_array_equal(np.asarray(got), op(large, 1, 'uint64', None, True, 1))
+    zeros = np.array([[-0.0, -0.0]])
+    seedless = getattr(fnp.PyNdArray(zeros), name)(1, True, initial=None)
+    assert seedless.tobytes() == op(zeros, 1, keepdims=True, initial=None).tobytes()
+    for data, opts in ((zeros, {'where': False}), (np.empty((1, 0)), {})):
+        try:
+            op(fnp.PyNdArray(data), axis=1, initial=None, **opts)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('seedless reduction accepted without a first element')
+    try:
+        op(native, axis=(0, 0))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('duplicate axis accepted')
+"#
+        .into(),
+    ))?;
+    Ok(())
+}
+
+#[test]
 fn nansum_basic() -> Result<(), String> {
     let script = fnp_script(
         r#"
