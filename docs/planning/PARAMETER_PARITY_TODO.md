@@ -233,12 +233,14 @@
 - [D] Nonspectral complex condition numbers retain the existing complex LU kernel's finite-input policy. Python fallback replacement and vendor-LAPACK-identical numerical bits remain separate work. No throughput claim is made.
 
 
-## Source-typed quantiles and percentiles (2026-11-30)
+## Source-typed quantiles and percentiles (2026-12-01)
 
 - [~] Scalar `quantile`, `percentile`, their interpolation-method variants, `nanquantile`, and `nanpercentile` honor source precision and exact integer storage. Discontinuous selection retains source dtype and wide integer values; interpolation subtracts at the source integer width before promotion. Unsupported complex inputs and Boolean interpolation are rejected, and empty/nonfinite/signed-zero cases have explicit handling. `nanquantile` no longer round-trips probabilities through percentages. Existing optimized ordinary finite float64 paths remain available.
-- [x] All six groups in `quantile_precision.rs` passed on 2026-12-01. The 25,941 NumPy 2.4.6 comparisons cover scalar probabilities, tuple axes, all thirteen methods, exact integer selection, nonfinite inputs, and shape and dtype checks.
 - [x] Native scalar quantiles and percentiles accept tuple axes and keepdims for ordinary and NaN-skipping reductions. All thirteen NumPy method names have Rust implementations. The four added empirical CDF methods passed 2,428 focused float64 selection-kernel comparisons against NumPy 2.4.6, including probabilities immediately above and below rank boundaries.
-- [D] Vector-probability dtype parity and the signs selected among tied zeros in larger partitioned lanes remain open. The kernel comparison above covers finite float64 lanes and does not establish full-array or Python binding conformance.
+- [x] `QuantileOptions` and the four `*_with_options` quantile/percentile APIs combine typed scalar/vector/matrix probabilities, tuple axes, negative axes, and `keepdims`. Probability dimensions lead the retained input dimensions. One shared selection engine preserves source-width subtraction, exact wide integer ordering/selection, integer-probability endpoint and Weibull behavior, and independent NaN counts per lane.
+- [x] All eight unweighted vector entry points use the typed engine when required, including flattened, last-axis, two-dimensional axis-zero, and general strided-axis ordinary/NaN-aware variants. Existing float64 fast paths remain available; invalid maximum-size strided axes are rejected without overflowing validation.
+- [x] All thirteen combined `quantile_precision.rs` groups passed against both NumPy 2.4.3 and 2.4.6 on 2026-12-01, executing 44,365 oracle comparisons per version. Coverage includes the scalar/tuple APIs, typed probability dimensions, all thirteen methods, exact integer provenance, specialized wrappers, and low-precision rank arithmetic on long lanes. Assertions compare dtype, shape, exact integer values, and floating-point bits, treating NaNs as equivalent. Strict Clippy for all ufunc targets passed with warnings denied.
+- [D] Weights, `out`, `overwrite_input`, and the signs selected among tied zeros in larger partitioned lanes remain separate work. This coverage concerns the native Rust APIs; existing Python tuple-axis/method/keepdims dispatch remains available. No throughput claim is made.
 
 
 ## Standalone complex Python ndarray bridge (2026-11-30)

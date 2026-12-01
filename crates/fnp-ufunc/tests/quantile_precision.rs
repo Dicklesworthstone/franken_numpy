@@ -1,7 +1,7 @@
 //! Quantiles select exact source values and interpolate at the requested precision.
 
 use fnp_dtype::{ArrayStorage, DType};
-use fnp_ufunc::{QuantileInterp, UFuncArray, UFuncError};
+use fnp_ufunc::{QuantileInterp, QuantileOptions, UFuncArray, UFuncError};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -93,6 +93,63 @@ impl OracleBatch {
         self.actual.push(actual);
     }
 
+    fn typed_case(
+        &mut self,
+        input: usize,
+        array: &UFuncArray,
+        operation: &str,
+        probability: (usize, &UFuncArray),
+        options: QuantileOptions<'_>,
+        method_name: &str,
+    ) {
+        let (q_input, q) = probability;
+        let actual = match operation {
+            "percentile" => array.percentile_with_options(q, options),
+            "quantile" => array.quantile_with_options(q, options),
+            "nanpercentile" => array.nanpercentile_with_options(q, options),
+            "nanquantile" => array.nanquantile_with_options(q, options),
+            _ => unreachable!(),
+        };
+        self.cases.push(json!({
+            "input": input, "operation": operation, "q_input": q_input,
+            "axes": options.axes, "keepdims": options.keepdims, "method": method_name,
+        }));
+        self.actual.push(actual);
+    }
+
+    fn vector_case(
+        &mut self,
+        input: usize,
+        array: &UFuncArray,
+        wrapper: &str,
+        qs: &[f64],
+        axis: Option<usize>,
+    ) {
+        let actual = match wrapper {
+            "quantiles_axis_none" => array.quantiles_axis_none(qs),
+            "nan_fractions_axis_none" => array.nan_fractions_axis_none(qs),
+            "fractions_last_axis" => array.fractions_last_axis(qs),
+            "nan_fractions_last_axis" => array.nan_fractions_last_axis(qs),
+            "fractions_axis0_2d" => array.fractions_axis0_2d(qs),
+            "nan_fractions_axis0_2d" => array.nan_fractions_axis0_2d(qs),
+            "fractions_strided_axis" => array.fractions_strided_axis(qs, axis.unwrap()),
+            "nan_fractions_strided_axis" => array.nan_fractions_strided_axis(qs, axis.unwrap()),
+            _ => unreachable!(),
+        };
+        let probabilities = UFuncArray::new(vec![qs.len()], qs.to_vec(), DType::F64).unwrap();
+        let q_input = self.input(&probabilities);
+        let operation = if wrapper.starts_with("nan_") {
+            "nanquantile"
+        } else {
+            "quantile"
+        };
+        self.cases.push(json!({
+            "input": input, "operation": operation, "q_input": q_input,
+            "axis": axis, "method": "linear", "wrapper": wrapper,
+        }));
+        self.actual.push(actual);
+    }
+
     fn assert_matches_numpy(self) {
         let script = r#"
 import json, sys, warnings
@@ -115,10 +172,11 @@ for item in data['inputs']:
 rows = []
 for case in data['cases']:
     try:
-        axis = case['axis']
+        q = inputs[case['q_input']] if 'q_input' in case else float(case['q'])
+        axis = case.get('axes', case.get('axis'))
         if isinstance(axis, list):
             axis = tuple(axis)
-        result = np.asarray(getattr(np, case['operation'])(inputs[case['input']], float(case['q']), axis=axis, method=case['method'], keepdims=case.get('keepdims', False)))
+        result = np.asarray(getattr(np, case['operation'])(inputs[case['input']], q, axis=axis, method=case['method'], keepdims=case.get('keepdims', False)))
         values = ([str(int(value)) for value in result.flat] if result.dtype.kind in 'biu' else [str(float(value)) for value in result.flat])
         rows.append(dict(dtype=str(result.dtype), shape=list(result.shape), values=values))
     except Exception as error:
@@ -273,6 +331,666 @@ fn tuple_quantiles_reduce_joint_lanes_with_exact_selection_and_keepdims() {
         }
     }
     batch.assert_matches_numpy();
+}
+
+#[test]
+fn typed_quantiles_combine_joint_axes_probability_shapes_and_keepdims() {
+    let mut batch = OracleBatch::default();
+    let values = [
+        3.10000003, 1.00000003, 7.5003, 4.00000003, 0.00000003, 2.0003, 6.10003, 10.003, 5.50003,
+        8.30003, 12.3003, 9.70003,
+    ];
+    for dtype in [
+        DType::F16,
+        DType::F32,
+        DType::F64,
+        DType::I8,
+        DType::I64,
+        DType::Bool,
+    ] {
+        let array = if dtype.is_float() {
+            UFuncArray::new(vec![2, 2, 3], values.to_vec(), dtype).unwrap()
+        } else {
+            UFuncArray::new(vec![2, 2, 3], values.to_vec(), DType::F64)
+                .unwrap()
+                .astype(dtype)
+        };
+        let input = batch.input(&array);
+        for q_dtype in [DType::F16, DType::F32, DType::F64] {
+            for (q_shape, q_values) in [
+                (vec![], vec![0.1000000000001]),
+                (vec![2, 2], vec![0.0, 1.0 / 3.0, 0.9, 1.0]),
+            ] {
+                for operation in ["quantile", "percentile"] {
+                    let q_values = q_values
+                        .iter()
+                        .map(|&q| {
+                            if operation == "percentile" {
+                                q * 100.0
+                            } else {
+                                q
+                            }
+                        })
+                        .collect();
+                    let probabilities =
+                        UFuncArray::new(q_shape.clone(), q_values, q_dtype).unwrap();
+                    let q_input = batch.input(&probabilities);
+                    for axes in [
+                        None,
+                        Some(&[][..]),
+                        Some(&[0, 2][..]),
+                        Some(&[-1, 0][..]),
+                        Some(&[1][..]),
+                    ] {
+                        for keepdims in [false, true] {
+                            for (method, name) in methods() {
+                                batch.typed_case(
+                                    input,
+                                    &array,
+                                    operation,
+                                    (q_input, &probabilities),
+                                    QuantileOptions {
+                                        axes,
+                                        keepdims,
+                                        method,
+                                    },
+                                    name,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn typed_quantiles_preserve_integer_endpoints_and_exact_order_statistics() {
+    let mut batch = OracleBatch::default();
+    for storage in [
+        ArrayStorage::I64(vec![
+            i64::MAX,
+            i64::MIN,
+            9_007_199_254_740_993,
+            -9_007_199_254_740_993,
+            i64::MAX - 1,
+            0,
+        ]),
+        ArrayStorage::U64(vec![
+            u64::MAX,
+            0,
+            9_007_199_254_740_993,
+            u64::MAX - 1,
+            9_007_199_254_740_995,
+            1,
+        ]),
+        ArrayStorage::I8(vec![i8::MIN, i8::MAX, -100, 100, 0, 1]),
+        ArrayStorage::Bool(vec![true, false, true, true, false, false]),
+    ] {
+        let array = UFuncArray::from_storage(vec![2, 3], storage).unwrap();
+        let input = batch.input(&array);
+        for q_dtype in [
+            DType::Bool,
+            DType::I8,
+            DType::I64,
+            DType::U64,
+            DType::F32,
+            DType::F64,
+        ] {
+            let q = UFuncArray::new(vec![3], vec![1.0, 0.0, 1.0], q_dtype).unwrap();
+            let q_input = batch.input(&q);
+            for axes in [None, Some(&[0][..]), Some(&[1, 0][..])] {
+                for (method, name) in methods() {
+                    batch.typed_case(
+                        input,
+                        &array,
+                        "quantile",
+                        (q_input, &q),
+                        QuantileOptions {
+                            axes,
+                            keepdims: true,
+                            method,
+                        },
+                        name,
+                    );
+                }
+            }
+        }
+    }
+    for dtype in [DType::F16, DType::F32, DType::F64] {
+        for values in [
+            vec![1.00003, 2.00003, 3.00003],
+            vec![f64::NEG_INFINITY, 1.0, f64::INFINITY],
+            vec![-0.0; i8::MAX as usize],
+        ] {
+            let array = UFuncArray::new(vec![values.len()], values, dtype).unwrap();
+            let input = batch.input(&array);
+            for q_dtype in [DType::Bool, DType::I8, DType::I64, DType::U8] {
+                let q = UFuncArray::new(vec![2], vec![0.0, 1.0], q_dtype).unwrap();
+                let q_input = batch.input(&q);
+                batch.typed_case(
+                    input,
+                    &array,
+                    "quantile",
+                    (q_input, &q),
+                    QuantileOptions {
+                        method: QuantileInterp::Weibull,
+                        ..QuantileOptions::default()
+                    },
+                    "weibull",
+                );
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn typed_cdf_probabilities_preserve_rank_precision_integer_dtypes_and_errors() {
+    let cdf_methods = [
+        (QuantileInterp::InvertedCdf, "inverted_cdf"),
+        (QuantileInterp::AveragedInvertedCdf, "averaged_inverted_cdf"),
+        (QuantileInterp::ClosestObservation, "closest_observation"),
+        (
+            QuantileInterp::InterpolatedInvertedCdf,
+            "interpolated_inverted_cdf",
+        ),
+    ];
+    let mut batch = OracleBatch::default();
+    for count in [2049, 2052, 4096, 65_520] {
+        for dtype in [DType::I32, DType::F32] {
+            let array = UFuncArray::new(
+                vec![count],
+                (0..count).map(|value| value as f64).collect(),
+                dtype,
+            )
+            .unwrap();
+            let input = batch.input(&array);
+            for q_dtype in [DType::F16, DType::F32, DType::F64] {
+                for values in [
+                    vec![0.0, 0.1, 0.5, 0.5005, 0.75, 0.9, 0.9995, 1.0],
+                    vec![1.0],
+                ] {
+                    let probabilities =
+                        UFuncArray::new(vec![values.len()], values, q_dtype).unwrap();
+                    let q_input = batch.input(&probabilities);
+                    for (method, name) in methods() {
+                        batch.typed_case(
+                            input,
+                            &array,
+                            "quantile",
+                            (q_input, &probabilities),
+                            QuantileOptions {
+                                method,
+                                ..QuantileOptions::default()
+                            },
+                            name,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let array =
+        UFuncArray::new(vec![2052], (0..2052).map(f64::from).collect(), DType::F64).unwrap();
+    let input = batch.input(&array);
+    let probabilities = UFuncArray::new(vec![1], vec![0.9995], DType::F16).unwrap();
+    let q_input = batch.input(&probabilities);
+    for (method, name) in methods() {
+        batch.typed_case(
+            input,
+            &array,
+            "quantile",
+            (q_input, &probabilities),
+            QuantileOptions {
+                method,
+                ..QuantileOptions::default()
+            },
+            name,
+        );
+    }
+    let probabilities = UFuncArray::new(vec![2], vec![0.5, 1.0], DType::F16).unwrap();
+    let q_input = batch.input(&probabilities);
+    for dtype in [DType::F16, DType::F32, DType::F64] {
+        let array = UFuncArray::new(vec![65_520], vec![-0.0; 65_520], dtype).unwrap();
+        let input = batch.input(&array);
+        batch.typed_case(
+            input,
+            &array,
+            "quantile",
+            (q_input, &probabilities),
+            QuantileOptions {
+                method: QuantileInterp::Midpoint,
+                ..QuantileOptions::default()
+            },
+            "midpoint",
+        );
+    }
+    for count in [3, 127, 128] {
+        for dtype in [DType::I8, DType::F32] {
+            let array = UFuncArray::new(
+                vec![count],
+                (0..count).map(|value| value as f64).collect(),
+                dtype,
+            )
+            .unwrap();
+            let input = batch.input(&array);
+            for q_dtype in [DType::Bool, DType::I8, DType::U8, DType::I64, DType::U64] {
+                for values in [vec![0.0, 1.0], vec![0.0], vec![1.0], vec![]] {
+                    let probabilities =
+                        UFuncArray::new(vec![values.len()], values, q_dtype).unwrap();
+                    let q_input = batch.input(&probabilities);
+                    for (method, name) in cdf_methods {
+                        batch.typed_case(
+                            input,
+                            &array,
+                            "quantile",
+                            (q_input, &probabilities),
+                            QuantileOptions {
+                                method,
+                                ..QuantileOptions::default()
+                            },
+                            name,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (count, q_dtype, q) in [(3, DType::U8, 0.0), (4096, DType::F16, 1.0)] {
+        let probabilities = UFuncArray::new(vec![1], vec![q], q_dtype).unwrap();
+        let q_input = batch.input(&probabilities);
+        for (shape, values, axis) in [
+            (vec![count], vec![f64::NAN; count], 0),
+            (vec![0, count], vec![], 1),
+            (vec![count, 0], vec![], 0),
+        ] {
+            let array = UFuncArray::new(shape, values, DType::F32).unwrap();
+            let input = batch.input(&array);
+            for operation in ["quantile", "nanquantile"] {
+                for (method, name) in cdf_methods {
+                    batch.typed_case(
+                        input,
+                        &array,
+                        operation,
+                        (q_input, &probabilities),
+                        QuantileOptions {
+                            axes: Some(&[axis]),
+                            method,
+                            keepdims: false,
+                        },
+                        name,
+                    );
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn nan_quantile_options_preserve_lane_counts_and_first_result_precision() {
+    let mut batch = OracleBatch::default();
+    for dtype in [DType::F16, DType::F32, DType::F64] {
+        for values in [
+            vec![
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                1.00003,
+                f64::NAN,
+                4.00003,
+                7.003,
+                2.103,
+                3.001,
+                f64::NAN,
+                5.03,
+                6.01,
+            ],
+            vec![
+                1.00003,
+                f64::NAN,
+                4.00003,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                7.003,
+                2.103,
+                3.001,
+                f64::NAN,
+                5.03,
+                6.01,
+            ],
+            vec![f64::NAN; 12],
+            vec![
+                f64::NEG_INFINITY,
+                -1.0,
+                2.0,
+                f64::INFINITY,
+                0.0,
+                1.0,
+                f64::NAN,
+                5.0,
+                6.0,
+                7.0,
+                8.0,
+                9.0,
+            ],
+        ] {
+            let array = UFuncArray::new(vec![2, 2, 3], values, dtype).unwrap();
+            let input = batch.input(&array);
+            for q_dtype in [DType::F16, DType::F64] {
+                for (q_shape, q_values) in [(vec![], vec![0.1]), (vec![3], vec![0.0, 0.1, 1.0])] {
+                    for operation in ["nanquantile", "nanpercentile"] {
+                        let q_values = q_values
+                            .iter()
+                            .map(|&q| {
+                                if operation == "nanpercentile" {
+                                    q * 100.0
+                                } else {
+                                    q
+                                }
+                            })
+                            .collect();
+                        let q = UFuncArray::new(q_shape.clone(), q_values, q_dtype).unwrap();
+                        let q_input = batch.input(&q);
+                        for axes in [None, Some(&[][..]), Some(&[2][..]), Some(&[-1, 0][..])] {
+                            for (method, name) in methods() {
+                                batch.typed_case(
+                                    input,
+                                    &array,
+                                    operation,
+                                    (q_input, &q),
+                                    QuantileOptions {
+                                        axes,
+                                        keepdims: true,
+                                        method,
+                                    },
+                                    name,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn quantile_options_validate_empty_dimensions_probabilities_and_axes() {
+    let mut batch = OracleBatch::default();
+    for dtype in [DType::F32, DType::I32, DType::Bool] {
+        for shape in [vec![0], vec![0, 3], vec![3, 0], vec![2, 0, 3], vec![0, 0]] {
+            let array = UFuncArray::new(shape, vec![], dtype).unwrap();
+            let input = batch.input(&array);
+            for (q_shape, q_values) in [
+                (vec![], vec![0.5]),
+                (vec![0], vec![]),
+                (vec![2], vec![0.1, 0.9]),
+            ] {
+                let q = UFuncArray::new(q_shape, q_values, DType::F64).unwrap();
+                let q_input = batch.input(&q);
+                for axes in [None, Some(&[][..]), Some(&[0][..]), Some(&[-1][..])] {
+                    for keepdims in [false, true] {
+                        for (method, name) in [
+                            (QuantileInterp::Linear, "linear"),
+                            (QuantileInterp::Lower, "lower"),
+                        ] {
+                            for operation in ["quantile", "nanquantile"] {
+                                batch.typed_case(
+                                    input,
+                                    &array,
+                                    operation,
+                                    (q_input, &q),
+                                    QuantileOptions {
+                                        axes,
+                                        keepdims,
+                                        method,
+                                    },
+                                    name,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let array = UFuncArray::new(vec![2, 3], vec![1.0; 6], DType::F32).unwrap();
+    let input = batch.input(&array);
+    for q in [
+        UFuncArray::new(vec![2], vec![0.0, f64::NAN], DType::F64).unwrap(),
+        UFuncArray::new(vec![2], vec![0.0, f64::INFINITY], DType::F64).unwrap(),
+        UFuncArray::scalar(-0.1, DType::F64),
+        UFuncArray::scalar(1.1, DType::F64),
+        UFuncArray::new(vec![1, 1, 1], vec![0.5], DType::F64).unwrap(),
+    ] {
+        let q_input = batch.input(&q);
+        for operation in ["quantile", "nanquantile"] {
+            batch.typed_case(
+                input,
+                &array,
+                operation,
+                (q_input, &q),
+                QuantileOptions::default(),
+                "linear",
+            );
+        }
+    }
+    let q = UFuncArray::scalar(0.5, DType::F64);
+    let q_input = batch.input(&q);
+    for axes in [&[0, -2][..], &[2][..], &[-3][..]] {
+        for operation in ["quantile", "nanquantile"] {
+            batch.typed_case(
+                input,
+                &array,
+                operation,
+                (q_input, &q),
+                QuantileOptions {
+                    axes: Some(axes),
+                    ..QuantileOptions::default()
+                },
+                "linear",
+            );
+        }
+    }
+    for shape in [vec![0, 300], vec![1, 300]] {
+        let size = shape.iter().product();
+        let array = UFuncArray::new(shape, vec![1.0; size], DType::F32).unwrap();
+        let input = batch.input(&array);
+        for dtype in [DType::I8, DType::U8, DType::U64] {
+            for values in [vec![], vec![0.0, 1.0]] {
+                let q = UFuncArray::new(vec![values.len()], values, dtype).unwrap();
+                let q_input = batch.input(&q);
+                for operation in ["quantile", "nanquantile"] {
+                    for (method, name) in [
+                        (QuantileInterp::Linear, "linear"),
+                        (QuantileInterp::Hazen, "hazen"),
+                    ] {
+                        batch.typed_case(
+                            input,
+                            &array,
+                            operation,
+                            (q_input, &q),
+                            QuantileOptions {
+                                axes: Some(&[-1]),
+                                keepdims: false,
+                                method,
+                            },
+                            name,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn flat_vector_quantiles_share_typed_probability_semantics() {
+    let mut batch = OracleBatch::default();
+    for dtype in [
+        DType::F16,
+        DType::F32,
+        DType::F64,
+        DType::I64,
+        DType::U64,
+        DType::Bool,
+    ] {
+        let array = UFuncArray::new(
+            vec![4],
+            vec![1.00000003, 3.00003, 2.50003, 4.00000003],
+            DType::F64,
+        )
+        .unwrap()
+        .astype(dtype);
+        let input = batch.input(&array);
+        for operation in ["quantile", "percentile"] {
+            let qs = if operation == "quantile" {
+                vec![0.1, 0.5, 1.0]
+            } else {
+                vec![10.0, 50.0, 100.0]
+            };
+            let q = UFuncArray::new(vec![qs.len()], qs.clone(), DType::F64).unwrap();
+            let q_input = batch.input(&q);
+            batch.cases.push(json!({"input": input, "operation": operation, "q_input": q_input, "axis": null, "method": "linear"}));
+            batch.actual.push(if operation == "quantile" {
+                array.quantiles_axis_none(&qs)
+            } else {
+                array.percentiles_axis_none(&qs)
+            });
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn specialized_vector_quantiles_preserve_typed_lanes_and_probability_dimensions() {
+    let mut batch = OracleBatch::default();
+    let values = [
+        1.00000003, 3.00003, 2.50003, 4.00000003, 0.00000003, 8.0003, 7.5003, 6.0003, 5.50003,
+        12.3003, 10.003, 9.70003,
+    ];
+    let mut arrays = Vec::new();
+    for shape in [vec![3, 4], vec![2, 3, 2]] {
+        for dtype in [DType::F16, DType::F32, DType::F64, DType::I8, DType::Bool] {
+            let array = if dtype.is_float() {
+                UFuncArray::new(shape.clone(), values.to_vec(), dtype).unwrap()
+            } else {
+                UFuncArray::new(shape.clone(), values.to_vec(), DType::F64)
+                    .unwrap()
+                    .astype(dtype)
+            };
+            arrays.push(array);
+        }
+        arrays.push(
+            UFuncArray::from_storage(
+                shape.clone(),
+                ArrayStorage::I64(vec![
+                    i64::MAX,
+                    i64::MIN,
+                    9_007_199_254_740_993,
+                    -9_007_199_254_740_993,
+                    9_007_199_254_740_995,
+                    9_007_199_254_740_992,
+                    i64::MAX - 1,
+                    0,
+                    -9_007_199_254_740_995,
+                    1,
+                    i64::MIN + 1,
+                    -1,
+                ]),
+            )
+            .unwrap(),
+        );
+        arrays.push(
+            UFuncArray::from_storage(
+                shape.clone(),
+                ArrayStorage::U64(vec![
+                    u64::MAX,
+                    0,
+                    9_007_199_254_740_993,
+                    u64::MAX - 1,
+                    9_007_199_254_740_995,
+                    1,
+                    9_007_199_254_740_992,
+                    u64::MAX - 3,
+                    2,
+                    9_007_199_254_740_999,
+                    3,
+                    u64::MAX - 2,
+                ]),
+            )
+            .unwrap(),
+        );
+        for dtype in [DType::F16, DType::F32, DType::F64] {
+            let mut partial_nan = values.to_vec();
+            partial_nan[0] = f64::NAN;
+            arrays.push(UFuncArray::new(shape.clone(), partial_nan, dtype).unwrap());
+            arrays.push(
+                UFuncArray::new(
+                    shape.clone(),
+                    vec![
+                        f64::NAN,
+                        f64::NAN,
+                        f64::NAN,
+                        f64::NAN,
+                        1.00003,
+                        f64::NAN,
+                        3.00003,
+                        4.00003,
+                        5.00003,
+                        6.00003,
+                        f64::NAN,
+                        -0.0,
+                    ],
+                    dtype,
+                )
+                .unwrap(),
+            );
+        }
+    }
+    for array in arrays {
+        let ndim = array.shape().len();
+        let input = batch.input(&array);
+        let mut wrappers = vec![
+            ("quantiles_axis_none", None),
+            ("nan_fractions_axis_none", None),
+            ("fractions_last_axis", Some(ndim - 1)),
+            ("nan_fractions_last_axis", Some(ndim - 1)),
+        ];
+        if ndim == 2 {
+            wrappers.extend([
+                ("fractions_axis0_2d", Some(0)),
+                ("nan_fractions_axis0_2d", Some(0)),
+            ]);
+        }
+        for axis in 0..ndim - 1 {
+            wrappers.extend([
+                ("fractions_strided_axis", Some(axis)),
+                ("nan_fractions_strided_axis", Some(axis)),
+            ]);
+        }
+        for qs in [&[0.0, 0.1, 0.5, 0.9, 1.0][..], &[0.25][..]] {
+            for &(wrapper, axis) in &wrappers {
+                batch.vector_case(input, &array, wrapper, qs, axis);
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+
+    let array = UFuncArray::new(vec![2, 3, 2], values.to_vec(), DType::F32).unwrap();
+    assert!(array.fractions_strided_axis(&[0.5], usize::MAX).is_err());
+    assert!(
+        array
+            .nan_fractions_strided_axis(&[0.5], usize::MAX)
+            .is_err()
+    );
 }
 
 #[test]

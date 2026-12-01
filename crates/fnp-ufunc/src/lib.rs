@@ -1337,6 +1337,19 @@ pub enum QuantileInterp {
     NormalUnbiased,
 }
 
+/// Combined axis, shape, and interpolation controls for typed quantiles.
+///
+/// The probability array's dimensions lead the result dimensions; `keepdims`
+/// retains only the reduced input axes, after those probability dimensions.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QuantileOptions<'a> {
+    /// `None` reduces all input axes; `Some(&[])` reduces no axes. Negative
+    /// axes are normalized together and repeated axes are rejected.
+    pub axes: Option<&'a [isize]>,
+    pub keepdims: bool,
+    pub method: QuantileInterp,
+}
+
 impl QuantileInterp {
     /// Zero-based rank for the two discontinuous empirical CDF selectors.
     fn cdf_rank(self, count: usize, q: f64) -> Option<usize> {
@@ -26941,14 +26954,61 @@ impl UFuncArray {
         round_narrow_float_or_nan(value, dtype)
     }
 
+    fn quantile_integer_gamma(value: f64, dtype: DType) -> f64 {
+        let value = value as i128;
+        match dtype {
+            DType::I8 => (value as i8) as f64,
+            DType::I16 => (value as i16) as f64,
+            DType::I32 => (value as i32) as f64,
+            DType::I64 => (value as i64) as f64,
+            DType::U8 => (value as u8) as f64,
+            DType::U16 => (value as u16) as f64,
+            DType::U32 => (value as u32) as f64,
+            DType::U64 => (value as u64) as f64,
+            _ => unreachable!("integer quantile gamma requires an integer dtype"),
+        }
+    }
+
     fn quantile_typed_plan(
         count: usize,
         fraction: f64,
         dtype: DType,
         method: QuantileInterp,
+        source_supports_nan: bool,
     ) -> Result<(usize, usize, f64), UFuncError> {
         let arithmetic = |left, right, op| Self::quantile_float_binary(left, right, dtype, op);
-        if let Some(rank) = method.cdf_rank(count, fraction) {
+        if matches!(
+            method,
+            QuantileInterp::InvertedCdf | QuantileInterp::ClosestObservation
+        ) {
+            // Each operation, including the next-rank increment, runs at q's
+            // precision. Narrow q can produce an out-of-range upper rank.
+            let mut index = arithmetic(
+                arithmetic(count as f64, fraction, BinaryOp::Mul),
+                1.0,
+                BinaryOp::Sub,
+            );
+            if method == QuantileInterp::ClosestObservation {
+                index = arithmetic(index, 0.5, BinaryOp::Sub);
+            }
+            let previous = index.floor();
+            let gamma = arithmetic(index, previous, BinaryOp::Sub);
+            let choose_previous = gamma == 0.0
+                && (method == QuantileInterp::InvertedCdf || previous.rem_euclid(2.0) == 1.0);
+            let selected = if choose_previous {
+                previous
+            } else {
+                arithmetic(previous, 1.0, BinaryOp::Add)
+            };
+            // NumPy casts non-finite ranks to intp's minimum, then clips
+            // negative ranks to zero. Finite upper ranks are not clipped.
+            let rank = if !selected.is_finite() || selected < 0.0 || selected >= isize::MAX as f64 {
+                0
+            } else if selected >= count as f64 {
+                return Err(UFuncError::Msg("quantile index is out of bounds".into()));
+            } else {
+                selected as usize
+            };
             return Ok((rank, rank, 0.0));
         }
         let index = arithmetic((count - 1) as f64, fraction, BinaryOp::Mul);
@@ -26987,6 +27047,9 @@ impl UFuncArray {
         } else {
             index
         };
+        if virtual_index.is_nan() && !source_supports_nan {
+            return Err(UFuncError::Msg("quantile index is out of bounds".into()));
+        }
         // NumPy represents the upper clamp as index -1. That matters for
         // gamma, especially when selected values or the virtual index are infinite.
         let (low, high, previous) = if virtual_index.is_nan()
@@ -26996,11 +27059,15 @@ impl UFuncArray {
         } else if virtual_index < 0.0 {
             (0, 0, 0.0)
         } else {
-            let low = virtual_index.floor() as usize;
-            (low, (low + 1).min(count - 1), low as f64)
+            let previous = virtual_index.floor();
+            let next = arithmetic(previous, 1.0, BinaryOp::Add);
+            if !next.is_finite() || previous >= count as f64 || next >= count as f64 {
+                return Err(UFuncError::Msg("quantile index is out of bounds".into()));
+            }
+            (previous as usize, next as usize, previous)
         };
         let gamma = if method == QuantileInterp::Midpoint {
-            if virtual_index == virtual_index.floor() {
+            if virtual_index.is_finite() && virtual_index == virtual_index.floor() {
                 0.0
             } else {
                 0.5
@@ -27009,6 +27076,72 @@ impl UFuncArray {
             round_narrow_float_or_nan(virtual_index - previous, dtype)
         };
         Ok((low, high, method.interpolation_weight(gamma)))
+    }
+
+    fn validate_quantile_integer_multiplier(
+        count: usize,
+        probability_dtype: DType,
+        method: QuantileInterp,
+    ) -> Result<(), UFuncError> {
+        let multiplier = if method.hf_params().is_some()
+            || matches!(
+                method,
+                QuantileInterp::InvertedCdf | QuantileInterp::ClosestObservation
+            ) {
+            count as i128
+        } else {
+            count as i128 - 1
+        };
+        let bounds = match probability_dtype {
+            DType::I8 => Some((i8::MIN as i128, i8::MAX as i128)),
+            DType::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+            DType::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+            DType::I64 => Some((i64::MIN as i128, i64::MAX as i128)),
+            DType::U8 => Some((0, u8::MAX as i128)),
+            DType::U16 => Some((0, u16::MAX as i128)),
+            DType::U32 => Some((0, u32::MAX as i128)),
+            DType::U64 => Some((0, u64::MAX as i128)),
+            _ => None,
+        };
+        if bounds.is_some_and(|(min, max)| multiplier < min || multiplier > max) {
+            return Err(UFuncError::Msg(
+                "quantile: reduction length is out of bounds for the probability dtype".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn quantile_probability_plan(
+        &self,
+        count: usize,
+        fraction: f64,
+        probability_dtype: DType,
+        method: QuantileInterp,
+    ) -> Result<(usize, usize, f64), UFuncError> {
+        let integer_probability =
+            probability_dtype.is_integer() || probability_dtype == DType::Bool;
+        if matches!(
+            method,
+            QuantileInterp::InvertedCdf | QuantileInterp::ClosestObservation
+        ) && fraction == 0.0
+            && matches!(probability_dtype, DType::U8 | DType::U16 | DType::U32)
+        {
+            // n*q - 1 wraps before conversion to intp. The smaller unsigned
+            // types produce an invalid positive rank; uint64 wraps negative
+            // on conversion and is subsequently clipped to the first rank.
+            return Err(UFuncError::Msg("quantile index is out of bounds".into()));
+        }
+        let dtype = if integer_probability {
+            DType::F64
+        } else {
+            probability_dtype
+        };
+        let method = if method == QuantileInterp::Linear && integer_probability {
+            QuantileInterp::Lower
+        } else {
+            method
+        };
+        Self::quantile_typed_plan(count, fraction, dtype, method, self.dtype.is_float())
     }
 
     /// Typed scalar quantiles. Selection retains exact integer operands;
@@ -27021,16 +27154,125 @@ impl UFuncArray {
         method: QuantileInterp,
         ignore_nan: bool,
     ) -> Result<Self, UFuncError> {
+        self.quantile_typed_probabilities(
+            &Self::scalar(fraction, DType::F64),
+            QuantileOptions {
+                axes,
+                keepdims,
+                method,
+            },
+            ignore_nan,
+            true,
+        )
+    }
+
+    /// Quantiles with a typed scalar or probability array and joint axes.
+    ///
+    /// Unlike the scalar `f64` convenience API, an explicitly typed probability
+    /// array participates in NumPy's dtype promotion. For example, float64
+    /// probabilities interpolate float32 input in float64. Integer probabilities
+    /// with the linear method select exact endpoints without interpolation.
+    pub fn quantile_with_options(
+        &self,
+        q: &Self,
+        options: QuantileOptions<'_>,
+    ) -> Result<Self, UFuncError> {
+        let probabilities = self.quantile_probabilities(q, false)?;
+        self.quantile_typed_probabilities(&probabilities, options, false, false)
+    }
+
+    /// Percentiles with typed probabilities on the `[0, 100]` scale.
+    pub fn percentile_with_options(
+        &self,
+        q: &Self,
+        options: QuantileOptions<'_>,
+    ) -> Result<Self, UFuncError> {
+        let probabilities = self.quantile_probabilities(q, true)?;
+        self.quantile_typed_probabilities(&probabilities, options, false, false)
+    }
+
+    /// NaN-aware quantiles with typed probabilities, joint axes, and keepdims.
+    /// Each lane drops NaNs before selecting ranks, while other lanes retain
+    /// their own counts. An entirely empty input follows NumPy's nanmean path.
+    pub fn nanquantile_with_options(
+        &self,
+        q: &Self,
+        options: QuantileOptions<'_>,
+    ) -> Result<Self, UFuncError> {
+        let probabilities = self.quantile_probabilities(q, false)?;
+        self.quantile_typed_probabilities(&probabilities, options, true, false)
+    }
+
+    /// NaN-aware percentiles with the same combined controls as quantiles.
+    pub fn nanpercentile_with_options(
+        &self,
+        q: &Self,
+        options: QuantileOptions<'_>,
+    ) -> Result<Self, UFuncError> {
+        let probabilities = self.quantile_probabilities(q, true)?;
+        self.quantile_typed_probabilities(&probabilities, options, true, false)
+    }
+
+    fn quantile_probabilities(&self, q: &Self, percentage: bool) -> Result<Self, UFuncError> {
         self.validate_quantile_dtype()?;
-        let all_axes;
-        let axes = match axes {
-            Some(axes) => axes,
-            None => {
-                all_axes = (0..self.shape.len() as isize).collect::<Vec<_>>();
-                &all_axes
-            }
-        };
-        let plan = AxesReductionPlan::new(&self.shape, axes, keepdims)?;
+        q.validate_quantile_dtype()?;
+        let mut probabilities = q.cast_numeric_storage(q.dtype, false)?;
+        if percentage {
+            // NumPy 2.4 divides by a weak Python integer independently of the
+            // input dtype. Floating q retains its own precision; integral q
+            // uses true division in float64.
+            let dtype = if q.dtype.is_float() {
+                q.dtype
+            } else {
+                DType::F64
+            };
+            probabilities.values.iter_mut().for_each(|value| {
+                *value = Self::quantile_float_binary(*value, 100.0, dtype, BinaryOp::Div);
+            });
+            probabilities.dtype = dtype;
+            probabilities.integer_sidecar = None;
+        }
+        if probabilities
+            .values
+            .iter()
+            .any(|value| !(0.0..=1.0).contains(value))
+        {
+            return Err(UFuncError::Msg(if percentage {
+                "Percentiles must be in the range [0, 100]".into()
+            } else {
+                "Quantiles must be in the range [0, 1]".into()
+            }));
+        }
+        Ok(probabilities)
+    }
+
+    /// Shared typed selection engine. Each input lane is gathered and sorted
+    /// once, then reused by every probability. Scalar convenience calls keep
+    /// their weak-probability interpolation contract without duplicating the
+    /// source normalization, integer provenance, or tuple-axis traversal.
+    fn quantile_typed_probabilities(
+        &self,
+        probabilities: &Self,
+        options: QuantileOptions<'_>,
+        ignore_nan: bool,
+        weak_probability: bool,
+    ) -> Result<Self, UFuncError> {
+        self.validate_quantile_dtype()?;
+        let axes: Vec<isize> = options.axes.map_or_else(
+            || (0..self.shape.len()).map(|axis| axis as isize).collect(),
+            <[isize]>::to_vec,
+        );
+        let plan = AxesReductionPlan::new(&self.shape, &axes, options.keepdims)?;
+        let method = options.method;
+        let integer_probabilities =
+            probabilities.dtype.is_integer() || probabilities.dtype == DType::Bool;
+        let integer_interpolation = integer_probabilities
+            && matches!(
+                method,
+                QuantileInterp::Weibull
+                    | QuantileInterp::AveragedInvertedCdf
+                    | QuantileInterp::InterpolatedInvertedCdf
+            );
         let discrete = matches!(
             method,
             QuantileInterp::Lower
@@ -27038,46 +27280,101 @@ impl UFuncArray {
                 | QuantileInterp::Nearest
                 | QuantileInterp::InvertedCdf
                 | QuantileInterp::ClosestObservation
-        );
-        let out_dtype = if discrete {
-            self.dtype
+        ) || (method == QuantileInterp::Linear && integer_probabilities);
+        let q_dtype = if integer_probabilities {
+            DType::F64
         } else {
+            probabilities.dtype
+        };
+        let gamma_dtype = if integer_interpolation {
+            if probabilities.dtype == DType::Bool {
+                DType::I64
+            } else {
+                probabilities.dtype
+            }
+        } else {
+            q_dtype
+        };
+        let calculation_dtype = if discrete {
+            self.dtype
+        } else if weak_probability {
             promote_for_mean_reduction(self.dtype)
+        } else {
+            promote(self.dtype, gamma_dtype)
         };
         if self.values.is_empty() {
-            if !ignore_nan {
-                // NumPy collapses a tuple of axes with reshape(..., -1).
-                // A retained zero makes the inferred extent ambiguous.
-                if axes.len() != 1 && plan.output_count == 0 {
-                    return Err(UFuncError::Msg(
-                        "cannot infer the reduced dimension of an empty quantile input".into(),
-                    ));
-                }
-                if plan.output_count != 0 {
-                    return Err(UFuncError::EmptyReduction { op: "quantile" });
-                }
-                if self.dtype == DType::Bool && !discrete {
-                    return Err(UFuncError::TypeResolutionInvalid {
-                        detail: "numpy boolean subtract is not supported in quantile interpolation"
-                            .into(),
-                    });
-                }
+            if ignore_nan {
+                let mut values = try_zeroed_f64(plan.output_count, "nanquantile")?;
+                values.fill(empty_reduction_nan());
+                return Self::from_values_with_dtype(
+                    plan.output_shape,
+                    values,
+                    promote_for_mean_reduction(self.dtype),
+                );
             }
-            return Self::from_values_with_dtype(
-                plan.output_shape,
-                vec![empty_reduction_nan(); plan.output_count],
-                if ignore_nan {
-                    promote_for_mean_reduction(self.dtype)
-                } else {
-                    out_dtype
-                },
-            );
+            if let Some(axes) = options.axes
+                && axes.len() != 1
+                && plan.output_count == 0
+            {
+                return Err(UFuncError::Msg(
+                    "quantile: cannot infer the reduced dimension of an empty array".into(),
+                ));
+            }
+            let nonempty_axis = if let Some([axis]) = options.axes {
+                self.shape[normalize_axis(*axis, self.shape.len())?] != 0
+            } else {
+                false
+            };
+            // Integral order-statistic selection with an empty probability
+            // array never indexes the empty input. Inexact inputs still probe
+            // their final element to propagate NaNs, so that case must fail.
+            let empty_integer_selection = !self.dtype.is_float() && probabilities.values.is_empty();
+            if !nonempty_axis && !empty_integer_selection {
+                return Err(UFuncError::EmptyReduction { op: "quantile" });
+            }
+        }
+        if probabilities.shape.len() > 2 {
+            return Err(UFuncError::Msg(
+                "quantile: q must have at most two dimensions".into(),
+            ));
         }
         if self.dtype == DType::Bool && !discrete {
             return Err(UFuncError::TypeResolutionInvalid {
                 detail: "numpy boolean subtract is not supported in quantile interpolation".into(),
             });
         }
+        let ordinary_plans = if ignore_nan {
+            None
+        } else {
+            // The virtual-index calculation runs even when retained input
+            // axes are empty. The general reduction plan intentionally omits
+            // unused counts, so recover the one valid empty-input axis here.
+            let count = if plan.output_count == 0 {
+                if let Some([axis]) = options.axes {
+                    self.shape[normalize_axis(*axis, self.shape.len())?]
+                } else {
+                    plan.reduction_count
+                }
+            } else {
+                plan.reduction_count
+            };
+            Self::validate_quantile_integer_multiplier(count, probabilities.dtype, method)?;
+            let mut plans = Vec::new();
+            plans
+                .try_reserve_exact(probabilities.values.len())
+                .map_err(|_| {
+                    UFuncError::Msg("quantile: unable to allocate probability ranks".into())
+                })?;
+            for &fraction in &probabilities.values {
+                plans.push(self.quantile_probability_plan(
+                    count,
+                    fraction,
+                    probabilities.dtype,
+                    method,
+                )?);
+            }
+            Some(plans)
+        };
         let source = self.cast_numeric_storage(self.dtype, false)?;
         let integers = if source.dtype.is_integer() || source.dtype == DType::Bool {
             let storage = source.to_storage()?;
@@ -27090,26 +27387,87 @@ impl UFuncArray {
         } else {
             None
         };
-        let q_dtype = DType::F64;
-        let mut lanes = vec![Vec::new(); plan.output_count];
+        let output_count = probabilities
+            .values
+            .len()
+            .checked_mul(plan.output_count)
+            .ok_or(UFuncError::Shape(ShapeError::Overflow))?;
+        let mut values = try_zeroed_f64(output_count, "quantile")?;
+        let mut lanes = Vec::new();
+        lanes
+            .try_reserve_exact(plan.output_count)
+            .map_err(|_| UFuncError::Msg("quantile: unable to allocate reduction lanes".into()))?;
+        lanes.resize_with(plan.output_count, Vec::new);
         for (index, &value) in source.values.iter().enumerate() {
             if !ignore_nan || !value.is_nan() {
                 lanes[plan.output_index(index)].push(index);
             }
         }
-        let mut values = Vec::with_capacity(plan.output_count);
-        let mut selected_integers = integers
-            .as_ref()
-            .filter(|_| discrete)
-            .map(|_| Vec::with_capacity(plan.output_count));
-        for lane in &mut lanes {
+        if probabilities.dtype == DType::U64
+            && method == QuantileInterp::Linear
+            && source.dtype.is_float()
+            && (!ignore_nan || lanes.iter().any(|lane| !lane.is_empty()))
+        {
+            // NumPy appends signed -1 to its unsigned partition ranks when
+            // propagating NaNs. The resulting float64 ranks are rejected.
+            return Err(UFuncError::TypeResolutionInvalid {
+                detail: "Partition index must be integer".into(),
+            });
+        }
+        if integer_interpolation
+            && matches!(
+                probabilities.dtype,
+                DType::U8 | DType::U16 | DType::U32 | DType::U64
+            )
+            && !probabilities.values.is_empty()
+            && (!ignore_nan || lanes.iter().any(|lane| !lane.is_empty()))
+        {
+            return Err(UFuncError::Msg(
+                "quantile: cannot store a negative clamp in an unsigned index".into(),
+            ));
+        }
+        let mut output_shape = probabilities.shape.clone();
+        output_shape.extend_from_slice(&plan.output_shape);
+        let mut out_dtype = calculation_dtype;
+        // NumPy's NaN-aware lane iterator allocates from its first result;
+        // an all-NaN first lane returns the input dtype, including when later
+        // lanes interpolate in a wider probability dtype. Ordinary scalar
+        // NaN reductions likewise return the original selected NaN scalar.
+        if ignore_nan && lanes.first().is_some_and(Vec::is_empty)
+            || !ignore_nan
+                && probabilities.shape.is_empty()
+                && axes.len() == self.shape.len()
+                && source.values.iter().any(|value| value.is_nan())
+        {
+            out_dtype = source.dtype;
+        }
+        let exact_integer_result = integers.is_some()
+            && (discrete || integer_interpolation && calculation_dtype.is_integer());
+        let mut selected_integers = if exact_integer_result {
+            let mut selected = Vec::new();
+            selected.try_reserve_exact(output_count).map_err(|_| {
+                UFuncError::Msg("quantile: unable to allocate integer results".into())
+            })?;
+            selected.resize(output_count, 0i128);
+            Some(selected)
+        } else {
+            None
+        };
+        for (output, lane) in lanes.iter_mut().enumerate() {
+            if ignore_nan && !lane.is_empty() {
+                Self::validate_quantile_integer_multiplier(
+                    lane.len(),
+                    probabilities.dtype,
+                    method,
+                )?;
+            }
             if lane.is_empty() || lane.iter().any(|&index| source.values[index].is_nan()) {
-                values.push(f64::NAN);
+                for q_index in 0..probabilities.values.len() {
+                    values[q_index * plan.output_count + output] = f64::NAN;
+                }
                 continue;
             }
-            let (low, high, gamma) =
-                Self::quantile_typed_plan(lane.len(), fraction, q_dtype, method)?;
-            let compare = |&left: &usize, &right: &usize| match &integers {
+            lane.sort_unstable_by(|&left, &right| match &integers {
                 Some(integers) => integers[left].cmp(&integers[right]),
                 None => {
                     // Numerically equal zeros have no order in NumPy's
@@ -27122,66 +27480,86 @@ impl UFuncArray {
                         a.total_cmp(&b)
                     }
                 }
-            };
-            let (prefix, upper, _) = lane.select_nth_unstable_by(high, compare);
-            let low = if low == high {
-                *upper
-            } else {
-                *prefix
-                    .iter()
-                    .max_by(|left, right| compare(left, right))
-                    .expect("adjacent quantile ranks have a lower element")
-            };
-            let high = *upper;
-            if discrete {
-                values.push(source.values[low]);
-                if let Some(selected) = &mut selected_integers {
-                    selected.push(
-                        integers
-                            .as_ref()
-                            .expect("integer selection has integer input")[low],
-                    );
-                }
-                continue;
-            }
-            let (left, right, difference) = if let Some(integers) = &integers {
-                let (left, right) = (integers[low], integers[high]);
-                let difference = right - left;
-                let difference = match source.dtype {
-                    DType::I8 => (difference as i8) as f64,
-                    DType::I16 => (difference as i16) as f64,
-                    DType::I32 => (difference as i32) as f64,
-                    DType::I64 => (difference as i64) as f64,
-                    DType::U8 => (difference as u8) as f64,
-                    DType::U16 => (difference as u16) as f64,
-                    DType::U32 => (difference as u32) as f64,
-                    DType::U64 => (difference as u64) as f64,
-                    _ => unreachable!("Boolean interpolation was rejected"),
+            });
+            for (q_index, &fraction) in probabilities.values.iter().enumerate() {
+                let (low, high, gamma) = if let Some(plans) = &ordinary_plans {
+                    plans[q_index]
+                } else {
+                    self.quantile_probability_plan(
+                        lane.len(),
+                        fraction,
+                        probabilities.dtype,
+                        method,
+                    )?
                 };
-                (left as f64, right as f64, difference)
-            } else {
-                let (left, right) = (source.values[low], source.values[high]);
-                (
-                    left,
-                    right,
-                    Self::quantile_float_binary(right, left, source.dtype, BinaryOp::Sub),
-                )
-            };
-            let (base, weight, op) = if gamma >= 0.5 {
-                (
-                    right,
-                    Self::quantile_float_binary(1.0, gamma, q_dtype, BinaryOp::Sub),
-                    BinaryOp::Sub,
-                )
-            } else {
-                (left, gamma, BinaryOp::Add)
-            };
-            values.push(Self::quantile_float_binary(
-                base,
-                Self::quantile_float_binary(difference, weight, out_dtype, BinaryOp::Mul),
-                out_dtype,
-                op,
-            ));
+                let (low, high) = (lane[low], lane[high]);
+                let position = q_index * plan.output_count + output;
+                if discrete || exact_integer_result {
+                    // Integral interpolation probabilities are 0 or 1. Both
+                    // neighboring ranks clamp to the same endpoint, so the
+                    // integer interpolation has zero difference and preserves
+                    // that exact endpoint in the promoted integer dtype.
+                    values[position] = source.values[low];
+                    if let Some(selected) = &mut selected_integers {
+                        selected[position] = integers
+                            .as_ref()
+                            .expect("integer selection has integer input")[low];
+                    }
+                    continue;
+                }
+                let gamma = if integer_interpolation {
+                    Self::quantile_integer_gamma(gamma, gamma_dtype)
+                } else {
+                    gamma
+                };
+                let (left, right, difference) = if let Some(integers) = &integers {
+                    let (left, right) = (integers[low], integers[high]);
+                    let difference = right - left;
+                    let difference = match source.dtype {
+                        DType::I8 => (difference as i8) as f64,
+                        DType::I16 => (difference as i16) as f64,
+                        DType::I32 => (difference as i32) as f64,
+                        DType::I64 => (difference as i64) as f64,
+                        DType::U8 => (difference as u8) as f64,
+                        DType::U16 => (difference as u16) as f64,
+                        DType::U32 => (difference as u32) as f64,
+                        DType::U64 => (difference as u64) as f64,
+                        _ => unreachable!("Boolean interpolation was rejected"),
+                    };
+                    (left as f64, right as f64, difference)
+                } else {
+                    let (left, right) = (source.values[low], source.values[high]);
+                    (
+                        left,
+                        right,
+                        Self::quantile_float_binary(right, left, source.dtype, BinaryOp::Sub),
+                    )
+                };
+                let (base, weight, op) = if gamma >= 0.5 {
+                    (
+                        right,
+                        if integer_interpolation {
+                            Self::quantile_integer_gamma(1.0 - gamma, gamma_dtype)
+                        } else {
+                            Self::quantile_float_binary(1.0, gamma, q_dtype, BinaryOp::Sub)
+                        },
+                        BinaryOp::Sub,
+                    )
+                } else {
+                    (left, gamma, BinaryOp::Add)
+                };
+                values[position] = Self::quantile_float_binary(
+                    base,
+                    Self::quantile_float_binary(
+                        difference,
+                        weight,
+                        calculation_dtype,
+                        BinaryOp::Mul,
+                    ),
+                    calculation_dtype,
+                    op,
+                );
+            }
         }
         if let Some(integers) = selected_integers {
             let mut storage = ArrayStorage::zeros(out_dtype, integers.len());
@@ -27190,9 +27568,9 @@ impl UFuncArray {
                     .set_i128(index, value)
                     .map_err(|error| UFuncError::Msg(format!("quantile: {error}")))?;
             }
-            Self::from_storage(plan.output_shape, storage)
+            Self::from_storage(output_shape, storage)
         } else {
-            Self::from_values_with_dtype(plan.output_shape, values, out_dtype)
+            Self::from_values_with_dtype(output_shape, values, out_dtype)
         }
     }
 
@@ -27329,6 +27707,27 @@ impl UFuncArray {
         self.fractions_axis_none(&fractions)
     }
 
+    /// Adapt vector fast-path entry points to the typed engine without losing
+    /// source precision or exact integer operands during lane gathering.
+    fn quantile_typed_vector(
+        &self,
+        qs: &[f64],
+        axis: Option<isize>,
+        ignore_nan: bool,
+    ) -> Result<Self, UFuncError> {
+        let probabilities = Self::new(vec![qs.len()], qs.to_vec(), DType::F64)?;
+        let axes = axis.map(|axis| [axis]);
+        let options = QuantileOptions {
+            axes: axes.as_ref().map(<[isize; 1]>::as_slice),
+            ..QuantileOptions::default()
+        };
+        if ignore_nan {
+            self.nanquantile_with_options(&probabilities, options)
+        } else {
+            self.quantile_with_options(&probabilities, options)
+        }
+    }
+
     /// Multi-q percentile/quantile over the LAST axis (fraction scale), numpy
     /// layout: output shape = [k] ++ shape[..ndim-1] (the q axis comes FIRST).
     /// Per lane: one sort, then numpy_quantile_lerp per q via the shared
@@ -27343,6 +27742,9 @@ impl UFuncArray {
             return Err(UFuncError::Msg(
                 "fractions_last_axis: need ndim >= 2 and at least one q".into(),
             ));
+        }
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, Some((ndim - 1) as isize), false);
         }
         for &q in qs {
             if !(0.0..=1.0).contains(&q) {
@@ -27405,10 +27807,13 @@ impl UFuncArray {
 
     /// NaN-aware multi-q over the flattened array (fraction scale): numpy's
     /// _nanquantile compacts the NaNs out and runs the plain quantile on the
-    /// remainder, so filtering (order-preserving) + fractions_axis_none is
-    /// byte-exact by construction. An all-NaN input errs so the caller defers
-    /// to numpy (which owns the "All-NaN slice encountered" RuntimeWarning).
+    /// remainder. The float64 fast path filters before selecting ranks; an
+    /// all-NaN input errs there so the Python caller can emit NumPy's warning.
+    /// Other dtypes retain source precision through the typed engine.
     pub fn nan_fractions_axis_none(&self, qs: &[f64]) -> Result<Self, UFuncError> {
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, None, true);
+        }
         let filtered: Vec<f64> = self
             .values
             .iter()
@@ -27432,15 +27837,18 @@ impl UFuncArray {
     /// [k] ++ shape[..ndim-1]. Per lane: compact NaNs out, sort, and read all k
     /// order-stat pairs through the shared fraction plan + numpy_quantile_lerp
     /// with the lane's COMPACTED length - exactly numpy's _nanquantile_1d, so
-    /// byte-exact by construction. Any all-NaN lane errs so the caller defers
-    /// (numpy owns the "All-NaN slice" warning). Lanes are independent ->
-    /// parallel across lanes.
+    /// byte-exact by construction. In the float64 fast path, any all-NaN lane
+    /// errs so the caller defers (numpy owns the "All-NaN slice" warning).
+    /// Other dtypes use the typed engine. Lanes are independent -> parallel.
     pub fn nan_fractions_last_axis(&self, qs: &[f64]) -> Result<Self, UFuncError> {
         let ndim = self.shape.len();
         if ndim < 2 || qs.is_empty() {
             return Err(UFuncError::Msg(
                 "nan_fractions_last_axis: need ndim >= 2 and at least one q".into(),
             ));
+        }
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, Some((ndim - 1) as isize), true);
         }
         for &q in qs {
             if !(0.0..=1.0).contains(&q) {
@@ -27516,6 +27924,9 @@ impl UFuncArray {
             return Err(UFuncError::Msg(
                 "fractions_axis0_2d: need ndim == 2 and at least one q".into(),
             ));
+        }
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, Some(0), false);
         }
         for &q in qs {
             if !(0.0..=1.0).contains(&q) {
@@ -27593,14 +28004,17 @@ impl UFuncArray {
     /// layout [k, cols]: the 8-wide block column gather of fractions_axis0_2d
     /// composed with the per-lane NaN compaction of nan_fractions_last_axis -
     /// byte-exact by construction (numpy's _nanquantile is compact-then-quantile
-    /// on the moved axis). Any all-NaN column errs so the caller defers (numpy
-    /// owns the "All-NaN slice" warning). numpy's delegate: ~396ms at 2896^2 x
-    /// 3 qs on hz1.
+    /// on the moved axis). In the float64 fast path, any all-NaN column errs so
+    /// the caller defers (numpy owns the "All-NaN slice" warning). Other dtypes
+    /// use the typed engine. numpy's delegate: ~396ms at 2896^2 x 3 qs on hz1.
     pub fn nan_fractions_axis0_2d(&self, qs: &[f64]) -> Result<Self, UFuncError> {
         if self.shape.len() != 2 || qs.is_empty() {
             return Err(UFuncError::Msg(
                 "nan_fractions_axis0_2d: need ndim == 2 and at least one q".into(),
             ));
+        }
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, Some(0), true);
         }
         for &q in qs {
             if !(0.0..=1.0).contains(&q) {
@@ -27688,10 +28102,13 @@ impl UFuncArray {
     /// silently). numpy's delegate: 297-360ms at 8.39M 3-D x 3..9 qs on hz1.
     pub fn fractions_strided_axis(&self, qs: &[f64], ax: usize) -> Result<Self, UFuncError> {
         let ndim = self.shape.len();
-        if ndim < 2 || ax + 1 >= ndim || qs.is_empty() {
+        if ndim < 2 || ax >= ndim - 1 || qs.is_empty() {
             return Err(UFuncError::Msg(
                 "fractions_strided_axis: need ndim >= 2, a non-last axis, and >= 1 q".into(),
             ));
+        }
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, Some(ax as isize), false);
         }
         for &q in qs {
             if !(0.0..=1.0).contains(&q) {
@@ -27785,15 +28202,19 @@ impl UFuncArray {
     /// 8-wide inner-block gather of fractions_strided_axis composed with the
     /// per-lane NaN compaction of nan_fractions_last_axis - byte-exact by
     /// construction (numpy's _nanquantile compacts then quantiles per moved
-    /// lane). Any all-NaN lane errs so the caller defers (numpy owns the
-    /// "All-NaN slice" warning). numpy's delegate DEGRADES CATASTROPHICALLY
-    /// here: 1122ms (3-D ax1 x 3 qs) / 6846ms (3-D ax0 x 9 qs) at 8.39M on hz1.
+    /// lane). In the float64 fast path, any all-NaN lane errs so the caller
+    /// defers (numpy owns the "All-NaN slice" warning). Other dtypes use the
+    /// typed engine. numpy's delegate: 1122ms (3-D ax1 x 3 qs) / 6846ms
+    /// (3-D ax0 x 9 qs) at 8.39M on hz1.
     pub fn nan_fractions_strided_axis(&self, qs: &[f64], ax: usize) -> Result<Self, UFuncError> {
         let ndim = self.shape.len();
-        if ndim < 2 || ax + 1 >= ndim || qs.is_empty() {
+        if ndim < 2 || ax >= ndim - 1 || qs.is_empty() {
             return Err(UFuncError::Msg(
                 "nan_fractions_strided_axis: need ndim >= 2, a non-last axis, and >= 1 q".into(),
             ));
+        }
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, Some(ax as isize), true);
         }
         for &q in qs {
             if !(0.0..=1.0).contains(&q) {
@@ -27996,6 +28417,9 @@ impl UFuncArray {
 
     /// Fraction-scale multi-q core (same round-trip fix; quantiles enter directly).
     fn fractions_axis_none(&self, qs: &[f64]) -> Result<Self, UFuncError> {
+        if self.quantile_needs_typed_path() {
+            return self.quantile_typed_vector(qs, None, false);
+        }
         let n = self.values.len();
         if n == 0 {
             return Ok(Self {
@@ -37208,7 +37632,9 @@ impl UFuncArray {
             let candidates = test_elements.cast_numeric_storage(dtype, false)?;
             let mut set: Vec<(f64, f64)> = candidates
                 .values
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|parts| (parts[0], parts[1]))
                 .filter(|&(re, im)| !re.is_nan() && !im.is_nan())
                 .collect();
@@ -37216,7 +37642,9 @@ impl UFuncArray {
             set.dedup_by(|lhs, rhs| *lhs == *rhs);
             let values = source
                 .values
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|parts| {
                     let value = (parts[0], parts[1]);
                     let present = !value.0.is_nan()
