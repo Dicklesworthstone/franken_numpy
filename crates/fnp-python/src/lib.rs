@@ -1127,6 +1127,14 @@ enum ArithmeticReduction {
 }
 
 #[derive(Clone, Copy)]
+enum StandaloneQuantile {
+    Quantile,
+    Percentile,
+    NanQuantile,
+    NanPercentile,
+}
+
+#[derive(Clone, Copy)]
 enum StandaloneStatistic {
     Mean,
     Var,
@@ -2108,6 +2116,56 @@ impl PyNdArray {
             }
             StandaloneStatistic::NanStd => {
                 self.array.nanstd_with_correction(options, correction, mean.as_ref())
+            }
+        }
+        .map_err(map_ufunc_error)?;
+        Self::wrap_reduction_output(py, result, keepdims)
+    }
+
+    fn standalone_quantile(
+        &self,
+        py: Python<'_>,
+        operation: StandaloneQuantile,
+        q: f64,
+        axis: Option<&Bound<'_, PyAny>>,
+        method: &str,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
+        use fnp_ufunc::QuantileInterp;
+        let method = match method {
+            "linear" => QuantileInterp::Linear,
+            "lower" => QuantileInterp::Lower,
+            "higher" => QuantileInterp::Higher,
+            "midpoint" => QuantileInterp::Midpoint,
+            "nearest" => QuantileInterp::Nearest,
+            "inverted_cdf" => QuantileInterp::InvertedCdf,
+            "averaged_inverted_cdf" => QuantileInterp::AveragedInvertedCdf,
+            "closest_observation" => QuantileInterp::ClosestObservation,
+            "interpolated_inverted_cdf" => QuantileInterp::InterpolatedInvertedCdf,
+            "hazen" => QuantileInterp::Hazen,
+            "weibull" => QuantileInterp::Weibull,
+            "median_unbiased" => QuantileInterp::MedianUnbiased,
+            "normal_unbiased" => QuantileInterp::NormalUnbiased,
+            _ => return Err(PyValueError::new_err(format!("invalid quantile method: {method}"))),
+        };
+        let (single, tuple) = Self::extract_reduction_axis_arg(axis)?;
+        let result = if tuple.is_none() && !keepdims && method == QuantileInterp::Linear {
+            match operation {
+                StandaloneQuantile::Quantile => self.array.quantile(q, single),
+                StandaloneQuantile::Percentile => self.array.percentile(q, single),
+                StandaloneQuantile::NanQuantile => self.array.nanquantile(q, single),
+                StandaloneQuantile::NanPercentile => self.array.nanpercentile(q, single),
+            }
+        } else {
+            let axes = tuple.unwrap_or_else(|| match single {
+                Some(axis) => vec![axis],
+                None => (0..self.logical_shape().len() as isize).collect(),
+            });
+            match operation {
+                StandaloneQuantile::Quantile => self.array.quantile_axes(q, &axes, keepdims, method),
+                StandaloneQuantile::Percentile => self.array.percentile_axes(q, &axes, keepdims, method),
+                StandaloneQuantile::NanQuantile => self.array.nanquantile_axes(q, &axes, keepdims, method),
+                StandaloneQuantile::NanPercentile => self.array.nanpercentile_axes(q, &axes, keepdims, method),
             }
         }
         .map_err(map_ufunc_error)?;
@@ -3454,28 +3512,52 @@ impl PyNdArray {
         Self::wrap_reduction_output(py, out, false)
     }
 
-    #[pyo3(signature = (q, axis=None))]
-    fn percentile(&self, py: Python<'_>, q: f64, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-        let out = self.array.percentile(q, axis).map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, false)
+    #[pyo3(signature = (q, axis=None, *, method="linear", keepdims=false))]
+    fn percentile(
+        &self,
+        py: Python<'_>,
+        q: f64,
+        axis: Option<&Bound<'_, PyAny>>,
+        method: &str,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.standalone_quantile(py, StandaloneQuantile::Percentile, q, axis, method, keepdims)
     }
 
-    #[pyo3(signature = (q, axis=None))]
-    fn quantile(&self, py: Python<'_>, q: f64, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-        let out = self.array.quantile(q, axis).map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, false)
+    #[pyo3(signature = (q, axis=None, *, method="linear", keepdims=false))]
+    fn quantile(
+        &self,
+        py: Python<'_>,
+        q: f64,
+        axis: Option<&Bound<'_, PyAny>>,
+        method: &str,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.standalone_quantile(py, StandaloneQuantile::Quantile, q, axis, method, keepdims)
     }
 
-    #[pyo3(signature = (q, axis=None))]
-    fn nanpercentile(&self, py: Python<'_>, q: f64, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-        let out = self.array.nanpercentile(q, axis).map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, false)
+    #[pyo3(signature = (q, axis=None, *, method="linear", keepdims=false))]
+    fn nanpercentile(
+        &self,
+        py: Python<'_>,
+        q: f64,
+        axis: Option<&Bound<'_, PyAny>>,
+        method: &str,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.standalone_quantile(py, StandaloneQuantile::NanPercentile, q, axis, method, keepdims)
     }
 
-    #[pyo3(signature = (q, axis=None))]
-    fn nanquantile(&self, py: Python<'_>, q: f64, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-        let out = self.array.nanquantile(q, axis).map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, false)
+    #[pyo3(signature = (q, axis=None, *, method="linear", keepdims=false))]
+    fn nanquantile(
+        &self,
+        py: Python<'_>,
+        q: f64,
+        axis: Option<&Bound<'_, PyAny>>,
+        method: &str,
+        keepdims: bool,
+    ) -> PyResult<Py<PyAny>> {
+        self.standalone_quantile(py, StandaloneQuantile::NanQuantile, q, axis, method, keepdims)
     }
 
     fn conj(&self) -> PyResult<Self> {
@@ -3626,7 +3708,8 @@ impl PyNdArray {
     ) -> PyResult<Py<PyAny>> {
         let name_obj = func.getattr(intern!(py, "__name__"))?;
         let fn_name = name_obj.extract::<&str>()?;
-        if matches!(
+        let quantile = matches!(fn_name, "quantile" | "percentile" | "nanquantile" | "nanpercentile");
+        if quantile || matches!(
             fn_name,
             "sum" | "prod" | "mean" | "var" | "std" | "nansum" | "nanprod" | "nanmean" | "nanvar" | "nanstd"
         ) {
@@ -3635,6 +3718,7 @@ impl PyNdArray {
             let positional: &[&str] = match fn_name {
                 "sum" | "prod" | "nansum" | "nanprod" => &["a", "axis", "dtype", "out", "keepdims", "initial", "where"],
                 "mean" | "nanmean" => &["a", "axis", "dtype", "out", "keepdims"],
+                _ if quantile => &["a", "q", "axis", "out", "overwrite_input", "method", "keepdims"],
                 _ => &["a", "axis", "dtype", "out", "ddof", "keepdims"],
             };
             if args.len() > positional.len() {
@@ -3661,6 +3745,20 @@ impl PyNdArray {
                     return Ok(py.NotImplemented());
                 }
                 bound.del_item("out")?;
+            }
+            if quantile {
+                if let Some(weights) = bound.get_item("weights")? {
+                    if !weights.is_none() {
+                        return Ok(py.NotImplemented());
+                    }
+                    bound.del_item("weights")?;
+                }
+                if let Some(overwrite) = bound.get_item("overwrite_input")? {
+                    // This is permission to use input storage as workspace.
+                    // The standalone kernel allocates its own selection buffer.
+                    overwrite.is_truthy()?;
+                    bound.del_item("overwrite_input")?;
+                }
             }
             return Ok(input.call_method(fn_name, (), Some(&bound))?.unbind());
         }
@@ -3694,28 +3792,6 @@ impl PyNdArray {
             "nancumprod" => Ok(Py::new(py, self.nancumprod(axis)?)?.into_any()),
             "median" => self.median(py, axis),
             "nanmedian" => self.nanmedian(py, axis),
-            "percentile" | "quantile" | "nanpercentile" | "nanquantile" => {
-                let q = args
-                    .get_item(1)
-                    .ok()
-                    .and_then(|v| v.extract::<f64>().ok())
-                    .or_else(|| {
-                        kwargs
-                            .and_then(|kw| kw.get_item("q").ok().flatten())
-                            .and_then(|v| v.extract::<f64>().ok())
-                    })
-                    .ok_or_else(|| PyTypeError::new_err(format!("{fn_name}() missing q argument")))?;
-                let q_axis = kwargs
-                    .and_then(|kw| kw.get_item("axis").ok().flatten())
-                    .and_then(|v| v.extract::<isize>().ok())
-                    .or_else(|| args.get_item(2).ok()?.extract::<isize>().ok());
-                match fn_name {
-                    "percentile" => self.percentile(py, q, q_axis),
-                    "quantile" => self.quantile(py, q, q_axis),
-                    "nanpercentile" => self.nanpercentile(py, q, q_axis),
-                    _ => self.nanquantile(py, q, q_axis),
-                }
-            }
             "all" => self.all(py, axis, keepdims),
             "any" => self.any(py, axis, keepdims),
             "ravel" => Ok(Py::new(py, self.ravel()?)?.into_any()),

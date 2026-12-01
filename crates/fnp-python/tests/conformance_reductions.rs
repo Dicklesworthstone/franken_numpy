@@ -172,6 +172,53 @@ with warnings.catch_warnings(), np.errstate(all="ignore"):
     });
 }
 
+#[test]
+fn standalone_quantiles_preserve_joint_axes_and_method_on_numpy_dispatch() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import warnings
+x = np.array([3.5, np.nan, 2., 4., -1., 5., -3., 0., 1., 8., 9., 4.5]).reshape(2, 2, 3)
+a = fnp.PyNdArray(x)
+methods = ["linear", "lower", "higher", "nearest", "midpoint", "inverted_cdf",
+           "averaged_inverted_cdf", "closest_observation", "interpolated_inverted_cdf",
+           "hazen", "weibull", "median_unbiased", "normal_unbiased"]
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", RuntimeWarning)
+    for name in ("quantile", "nanquantile", "percentile", "nanpercentile"):
+        op = getattr(np, name)
+        q = 37.5 if "percentile" in name else 0.375
+        for axis in [None, 0, (), (-1, 0)]:
+            for method in methods:
+                kw = dict(axis=axis, method=method, keepdims=True)
+                expected = op(x, q, **kw)
+                for result in [getattr(a, name)(q, **kw), op(a, q, **kw),
+                               op(a, q, axis, None, False, method, True)]:
+                    np.testing.assert_allclose(np.asarray(result), expected, strict=True)
+        with np.testing.assert_raises(ValueError):
+            op(a, q, axis=(0, -3))
+        with np.testing.assert_raises(ValueError):
+            op(a, q, method="misspelled")
+        with np.testing.assert_raises(TypeError):
+            op(a, q, 1, axis=0)
+
+wide = np.arange(24, dtype=np.uint64).reshape(2, 3, 4) + np.uint64(2**63)
+expected = np.quantile(wide, 0.5, axis=(0, 2), method="lower")
+result = np.quantile(fnp.PyNdArray(wide), 0.5, axis=(0, 2), method="lower")
+np.testing.assert_array_equal(np.asarray(result), expected, strict=True)
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
 fn no_kwargs<'py>(_py: Python<'py>) -> PyResult<Option<pyo3::Bound<'py, PyDict>>> {
     Ok(None)
 }
