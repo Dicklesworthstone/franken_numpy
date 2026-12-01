@@ -2534,7 +2534,7 @@ impl PyNdArray {
             // Passing its -1 reverse sentinel through slice normalization a
             // second time changes an open-ended reverse into an empty slice.
             let selected: Vec<i64> = (0..indices.slicelength)
-                .map(|offset| (indices.start + offset * indices.step) as i64)
+                .map(|offset| (indices.start + (offset as isize) * indices.step) as i64)
                 .collect();
             let out = self.array.take(&selected, Some(0)).map_err(map_ufunc_error)?;
             return Ok(Py::new(py, Self::from_ufunc_array(out)?)?.into_any());
