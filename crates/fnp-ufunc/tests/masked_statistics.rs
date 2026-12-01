@@ -162,10 +162,56 @@ impl OracleBatch {
         }));
         let _errors = errstate(Some(FloatErrorMode::Ignore), None, None, None, None);
         self.actual.push(match operation {
+            "sum" => array.reduce_sum_with_options(options),
+            "prod" => array.reduce_prod_with_options(options),
             "nansum" => array.nansum_with_options(options),
             "nanprod" => array.nanprod_with_options(options),
             _ => panic!("unknown NaN arithmetic fixture operation: {operation}"),
         });
+    }
+
+    fn push_uint32_dtype_interfaces(
+        &mut self,
+        input: usize,
+        array: &UFuncArray,
+        operation: &str,
+        axes: &[isize],
+        keepdims: bool,
+    ) {
+        let _errors = errstate(Some(FloatErrorMode::Ignore), None, None, None, None);
+        let tuple = match operation {
+            "sum" => array.reduce_sum_axes_with_dtype(axes, keepdims, DType::U32),
+            "prod" => array.reduce_prod_axes_with_dtype(axes, keepdims, DType::U32),
+            "mean" => array.reduce_mean_axes_with_dtype(axes, keepdims, DType::U32),
+            "var" => array.reduce_var_axes_with_dtype(axes, keepdims, 0, DType::U32),
+            _ => panic!("unknown uint32 reduction operation: {operation}"),
+        };
+        self.cases.push(json!({
+            "input": input, "op": operation, "axes": axes, "keepdims": keepdims,
+            "dtype": "uint32", "mask": null, "ddof": 0, "interface": "tuple",
+        }));
+        self.actual.push(tuple);
+        let ndim = array.ndim() - usize::from(array.dtype().is_complex());
+        let axis = if axes.len() == ndim {
+            None
+        } else if axes.len() == 1 {
+            Some(axes[0])
+        } else {
+            return;
+        };
+        let single = match operation {
+            "sum" => array.reduce_sum_with_dtype(axis, keepdims, DType::U32),
+            "prod" => array.reduce_prod_with_dtype(axis, keepdims, DType::U32),
+            "mean" => array.reduce_mean_with_dtype(axis, keepdims, DType::U32),
+            "var" => array.reduce_var_with_dtype(axis, keepdims, 0, DType::U32),
+            _ => unreachable!("validated uint32 operation"),
+        };
+        self.cases.push(json!({
+            "input": input, "op": operation, "axes": axis.map(|axis| [axis]),
+            "keepdims": keepdims, "dtype": "uint32", "mask": null, "ddof": 0,
+            "interface": "single",
+        }));
+        self.actual.push(single);
     }
 
     fn push_average(
@@ -345,6 +391,188 @@ print(json.dumps(rows))
 }
 
 #[test]
+fn uint32_reductions_preserve_complex_cast_vector_bodies_and_scalar_tails() {
+    let mut batch = OracleBatch::default();
+    for dtype in [DType::Complex64, DType::Complex128] {
+        for length in [1, 3, 4, 7, 8, 9, 16] {
+            for invalid in [
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                9.223372036854776e18,
+            ] {
+                let mut values = vec![(1.0, 0.0); length];
+                values[0].0 = invalid;
+                values[length - 1].0 = invalid;
+                let array = complex(&[length], &values, dtype);
+                let input = batch.add_input(&array);
+                for axes in [&[][..], &[0][..]] {
+                    for keepdims in [false, true] {
+                        for operation in ["sum", "prod", "mean", "var"] {
+                            batch.push_uint32_dtype_interfaces(
+                                input, &array, operation, axes, keepdims,
+                            );
+                        }
+                        for operation in ["mean", "var"] {
+                            batch.push(
+                                input,
+                                &array,
+                                (operation, 0),
+                                StatisticalReductionOptions {
+                                    axes: Some(axes),
+                                    keepdims,
+                                    dtype: Some(DType::U32),
+                                    where_mask: None,
+                                },
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn uint32_reductions_restart_casts_at_iterator_transfer_boundaries() {
+    let mut batch = OracleBatch::default();
+    for dtype in [
+        DType::F16,
+        DType::F32,
+        DType::F64,
+        DType::Complex64,
+        DType::Complex128,
+    ] {
+        for shape in [[3, 8192], [3, 8193], [8193, 2]] {
+            let count = shape.iter().product::<usize>();
+            let mut values = vec![1.0; count];
+            for (index, value) in [
+                (0, f64::NAN),
+                (7, f64::NEG_INFINITY),
+                (8191, f64::NAN),
+                (8192, f64::INFINITY),
+                (count - 1, f64::NAN),
+            ] {
+                values[index] = value;
+            }
+            let array = if dtype.is_complex() {
+                complex(
+                    &shape,
+                    &values.iter().map(|&value| (value, 0.0)).collect::<Vec<_>>(),
+                    dtype,
+                )
+            } else {
+                UFuncArray::new(shape.to_vec(), values, dtype).unwrap()
+            };
+            let input = batch.add_input(&array);
+            for axes in [&[0][..], &[1][..], &[1, 0][..]] {
+                for keepdims in [false, true] {
+                    for operation in ["sum", "prod", "mean"] {
+                        batch
+                            .push_uint32_dtype_interfaces(input, &array, operation, axes, keepdims);
+                    }
+                    let options = ReductionOptions {
+                        axes: Some(axes),
+                        keepdims,
+                        dtype: Some(DType::U32),
+                        ..ReductionOptions::default()
+                    };
+                    for operation in ["sum", "prod", "nansum", "nanprod"] {
+                        batch.push_arithmetic(input, &array, operation, options, (None, None));
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn uint32_masked_reductions_keep_original_source_conversion_transfers() {
+    let mut batch = OracleBatch::default();
+    let width = 8193;
+    let mask = boolean(
+        &[1, width],
+        &(0..width).map(|index| index % 5 != 2).collect::<Vec<_>>(),
+    );
+    let mask_id = batch.add_input(&mask);
+    let initial = UFuncArray::from_storage(vec![], ArrayStorage::U32(vec![3])).unwrap();
+    let initial_id = batch.add_input(&initial);
+    for dtype in [DType::F32, DType::F64, DType::Complex64, DType::Complex128] {
+        let values: Vec<f64> = (0..3 * width)
+            .map(|index| {
+                if matches!(index % 8192, 0 | 7 | 8191) {
+                    f64::NAN
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let array = if dtype.is_complex() {
+            complex(
+                &[3, width],
+                &values.iter().map(|&value| (value, 0.0)).collect::<Vec<_>>(),
+                dtype,
+            )
+        } else {
+            UFuncArray::new(vec![3, width], values, dtype).unwrap()
+        };
+        let input = batch.add_input(&array);
+        for axes in [None, Some(&[0][..]), Some(&[1][..]), Some(&[1, 0][..])] {
+            for operation in ["sum", "prod", "nansum", "nanprod"] {
+                batch.push_arithmetic(
+                    input,
+                    &array,
+                    operation,
+                    ReductionOptions {
+                        axes,
+                        keepdims: true,
+                        dtype: Some(DType::U32),
+                        where_mask: Some(&mask),
+                        initial: Some(&initial),
+                    },
+                    (Some(mask_id), Some(initial_id)),
+                );
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn uint32_scalar_reductions_keep_scalar_and_tuple_axis_contracts() {
+    for array in [
+        UFuncArray::scalar(f64::NAN, DType::F64),
+        complex(&[], &[(f64::NAN, 0.0)], DType::Complex128),
+    ] {
+        for axis in [None, Some(0), Some(-1)] {
+            for keepdims in [false, true] {
+                for result in [
+                    array.reduce_sum_with_dtype(axis, keepdims, DType::U32),
+                    array.reduce_prod_with_dtype(axis, keepdims, DType::U32),
+                ] {
+                    let result = result.unwrap();
+                    assert!(result.shape().is_empty());
+                    assert_eq!(result.to_storage().unwrap(), ArrayStorage::U32(vec![0]));
+                }
+            }
+        }
+        assert!(
+            array
+                .reduce_sum_axes_with_dtype(&[0], false, DType::U32)
+                .is_err()
+        );
+        assert!(
+            array
+                .reduce_prod_axes_with_dtype(&[-1], false, DType::U32)
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn weighted_average_preserves_axis_order_kept_dimensions_and_weight_sums() {
     let mut batch = OracleBatch::default();
     let shapes: &[&[usize]] = &[&[2, 3, 4], &[0, 3, 4], &[2, 0, 4], &[]];
@@ -442,8 +670,7 @@ fn variance_supplied_means_and_real_corrections_match_numpy() {
             .collect::<Vec<_>>(),
         DType::Complex64,
     );
-    let integer =
-        UFuncArray::from_storage(vec![2, 2, 3], ArrayStorage::I8(vec![110; 12])).unwrap();
+    let integer = UFuncArray::from_storage(vec![2, 2, 3], ArrayStorage::I8(vec![110; 12])).unwrap();
     let mask = boolean(&[1, 2, 3], &[true, false, true, false, false, false]);
     let mask_id = batch.add_input(&mask);
     let means = [
@@ -460,14 +687,7 @@ fn variance_supplied_means_and_real_corrections_match_numpy() {
     for array in [&real, &complex_input, &integer] {
         let input = batch.add_input(array);
         for mean in std::iter::once(None).chain(ids.iter().copied().zip(&means).map(Some)) {
-            for correction in [
-                -1.5,
-                0.5,
-                4.0,
-                f64::NAN,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            ] {
+            for correction in [-1.5, 0.5, 4.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 for op in ["var", "std"] {
                     for keepdims in [false, true] {
                         let options = StatisticalReductionOptions {

@@ -9205,6 +9205,27 @@ impl UFuncArray {
         product: bool,
         force_conversion_buffer: bool,
     ) -> Result<Self, UFuncError> {
+        if dtype == DType::U32 && (self.dtype.is_float() || self.dtype.is_complex()) {
+            // Invalid uint32 conversions distinguish vector bodies from scalar
+            // tails. Keep the original typed source and the iterator's transfer
+            // boundaries, including the complex conversion loop's own tail.
+            let shape = self.complex_logical_shape(if product { "prod" } else { "sum" })?;
+            let axis = if shape.is_empty() && matches!(axis, Some(0 | -1)) {
+                None
+            } else {
+                axis
+            };
+            let axes = axis.map(|axis| [axis]);
+            return self.reduce_arithmetic_with_options(
+                ReductionOptions {
+                    axes: axes.as_ref().map(|axes| axes.as_slice()),
+                    keepdims,
+                    dtype: Some(dtype),
+                    ..ReductionOptions::default()
+                },
+                product,
+            );
+        }
         if self.dtype.is_complex() || dtype.is_complex() {
             return self.reduce_complex_sum_prod(axis, keepdims, dtype, product);
         }
@@ -10535,6 +10556,17 @@ impl UFuncArray {
         product: bool,
         force_conversion_buffer: bool,
     ) -> Result<Self, UFuncError> {
+        if dtype == DType::U32 && (self.dtype.is_float() || self.dtype.is_complex()) {
+            return self.reduce_arithmetic_with_options(
+                ReductionOptions {
+                    axes: Some(axes),
+                    keepdims,
+                    dtype: Some(dtype),
+                    ..ReductionOptions::default()
+                },
+                product,
+            );
+        }
         let operation = if product { "prod" } else { "sum" };
         let numeric = |dt: DType| {
             dt.is_integer()
@@ -10758,6 +10790,13 @@ impl UFuncArray {
         } else {
             options.dtype.unwrap_or(squared.dtype)
         };
+        let squared = if !squared.dtype.is_complex()
+            && (self.dtype.is_complex() || mean.dtype.is_complex())
+        {
+            squared.cast_variance_component_view(sum_dtype)?
+        } else {
+            squared
+        };
         squared
             .reduce_sum_with_options(ReductionOptions {
                 axes: Some(&axes),
@@ -10949,6 +10988,23 @@ impl UFuncArray {
         Self::new(shape, values, dtype)
     }
 
+    // NumPy keeps squared complex magnitudes in the real-component view of
+    // its complex deviation buffer. That view has a two-component stride,
+    // so uint32 conversion uses scalar casts rather than a contiguous SIMD
+    // body. Preserve that distinction before materializing our dense sum input.
+    fn cast_variance_component_view(self, dtype: DType) -> Result<Self, UFuncError> {
+        if dtype != DType::U32 {
+            return Ok(self);
+        }
+        let mut storage = ArrayStorage::zeros(dtype, self.values.len());
+        for (index, value) in self.values.into_iter().enumerate() {
+            storage
+                .set_f64(index, value)
+                .map_err(|err| UFuncError::Msg(format!("var: input cast failed: {err}")))?;
+        }
+        Self::from_storage(self.shape, storage)
+    }
+
     /// Variance over an axis tuple with an explicit accumulator/result dtype.
     ///
     /// Only the reductions use `dtype`; deviations retain the promotion of
@@ -10974,6 +11030,11 @@ impl UFuncArray {
         let plan = AxesReductionPlan::new(&logical_shape, axes, keepdims)?;
         let mean = self.reduce_mean_axes_with_dtype(axes, true, dtype)?;
         let squared = self.squared_statistical_reduction_deviations(&mean, &plan)?;
+        let squared = if self.dtype.is_complex() {
+            squared.cast_variance_component_view(dtype)?
+        } else {
+            squared
+        };
         squared
             .reduce_sum_axes_with_dtype(axes, keepdims, dtype)?
             .divide_complex_reduction_by_count(count.saturating_sub(ddof))
@@ -11332,7 +11393,7 @@ impl UFuncArray {
             )?,
         };
         let source = self.to_storage()?;
-        let storage = if dtype == DType::U32 && self.dtype.is_float() {
+        let storage = if dtype == DType::U32 && (self.dtype.is_float() || self.dtype.is_complex()) {
             // This conversion's vector-body and scalar-tail values depend on
             // each transfer length. Preserve source precision and the original
             // complex layout when restarting a cast at a buffer boundary.
@@ -20434,7 +20495,7 @@ impl UFuncArray {
         dtype: DType,
     ) -> Result<Self, UFuncError> {
         let count = self.complex_statistical_reduction_count(axis)?;
-        self.reduce_complex_sum_prod(axis, keepdims, dtype, false)?
+        self.reduce_sum_with_dtype(axis, keepdims, dtype)?
             .divide_complex_reduction_by_count(count)
     }
 
@@ -20501,6 +20562,11 @@ impl UFuncArray {
             deviation_dtype
         };
         let squared = Self::new(squared_shape, squared_values, squared_dtype)?;
+        let squared = if magnitude {
+            squared.cast_variance_component_view(dtype.unwrap_or(component_dtype))?
+        } else {
+            squared
+        };
         squared
             .reduce_sum_with_dtype(axis, keepdims, dtype.unwrap_or(component_dtype))?
             .divide_complex_reduction_by_count(count.saturating_sub(ddof))
