@@ -276,6 +276,47 @@ for name in ('nansum', 'nanprod'):
 }
 
 #[test]
+fn standalone_nan_statistics_honor_selected_counts_and_supplied_mean() -> Result<(), String> {
+    numpy_oracle(&fnp_script(
+        r#"
+import warnings
+source = np.arange(1, 13, dtype='float32').reshape(2, 3, 2)
+source[0, 0, 1] = np.nan
+source[1, 1, 0] = np.nan
+mask = np.array([[[True, True], [True, False], [False, False]]])
+native = fnp.PyNdArray(source)
+mean = np.array([1, 4, 0], dtype='float64').reshape(1, 3, 1)
+for name in ('nanmean', 'nanvar', 'nanstd'):
+    op = getattr(np, name)
+    options = dict(axis=(0, -1), keepdims=True, dtype='float64', where=mask)
+    if name != 'nanmean':
+        options.update(correction=0.5, mean=mean)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        expected = op(source, **options)
+        for got in (op(native, **options), getattr(native, name)(**options)):
+            got = np.asarray(got)
+            assert got.shape == expected.shape and got.dtype == expected.dtype
+            np.testing.assert_array_equal(got, expected)
+    # Positional NumPy axes, dtype, out=None, and ddof are bound by NEP 18.
+    args = ((1,), 'float64', None, True) if name == 'nanmean' else ((1,), 'float64', None, -1.5, True)
+    np.testing.assert_array_equal(np.asarray(op(native, *args)), op(source, *args))
+    scalar = fnp.PyNdArray(2.0)
+    assert op(scalar, axis=0, where=True) == op(np.array(2.0), axis=0, where=True)
+    if name != 'nanmean':
+        try:
+            op(native, ddof=1, correction=0.5)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('conflicting corrections accepted')
+"#
+        .into(),
+    ))?;
+    Ok(())
+}
+
+#[test]
 fn nansum_basic() -> Result<(), String> {
     let script = fnp_script(
         r#"

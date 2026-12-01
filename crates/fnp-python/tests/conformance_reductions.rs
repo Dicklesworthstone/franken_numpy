@@ -103,6 +103,75 @@ for op, values, seed in [
     });
 }
 
+#[test]
+fn standalone_statistics_combine_masks_means_and_real_corrections() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import warnings
+with warnings.catch_warnings(), np.errstate(all="ignore"):
+    warnings.simplefilter("ignore", RuntimeWarning)
+    for dtype in [np.int16, np.float16, np.float32, np.complex64]:
+        x = np.arange(12).reshape(2, 2, 3).astype(dtype)
+        if dtype == np.complex64:
+            x += 1j * x[::-1]
+        a = fnp.PyNdArray(x)
+        for axis in [None, 0, (), (-1, 0)]:
+            for mask in [True, False, np.array([True, False, True])]:
+                kw = dict(axis=axis, keepdims=True, where=mask)
+                ref_mean = np.mean(x, **kw)
+                actual_mean = a.mean(**kw)
+                for actual in [actual_mean, np.mean(a, **kw)]:
+                    np.testing.assert_array_equal(np.asarray(actual), ref_mean, strict=True)
+                for op in [np.var, np.std]:
+                    for extra in [dict(ddof=-1.5), dict(correction=0.5),
+                                  dict(ddof=0, correction=-1, mean=ref_mean + 1),
+                                  dict(ddof=1, mean=ref_mean)]:
+                        expected = op(x, **kw, **extra)
+                        for actual in [getattr(a, op.__name__)(**kw, **extra), op(a, **kw, **extra)]:
+                            np.testing.assert_allclose(np.asarray(actual), expected,
+                                                       rtol=2*np.finfo(expected.dtype).eps,
+                                                       atol=0, strict=True)
+                    native_mean = op(a, **kw, mean=actual_mean)
+                    np.testing.assert_array_equal(np.asarray(native_mean),
+                                                  op(x, **kw, mean=ref_mean), strict=True)
+
+    kw = dict(axis=(-1, 0), dtype="float32", where=[True, False, True], keepdims=True)
+    x = np.arange(12, dtype="float64").reshape(2, 2, 3)
+    a = fnp.PyNdArray(x)
+    for op in [np.mean, np.var, np.std]:
+        np.testing.assert_array_equal(np.asarray(op(a, **kw)), op(x, **kw), strict=True)
+        with np.testing.assert_raises(TypeError):
+            op(a, where=None)
+        empty = x[:0]
+        missing = dict(where=None, axis=0, keepdims=True)
+        np.testing.assert_array_equal(np.asarray(op(fnp.PyNdArray(empty), **missing)),
+                                      op(empty, **missing), strict=True)
+    for op in [np.var, np.std]:
+        with np.testing.assert_raises(ValueError):
+            op(a, ddof=0.5, correction=-1)
+        with np.testing.assert_raises(TypeError):
+            op(a, correction=None)
+        with np.testing.assert_raises(ValueError):
+            op(a, mean=np.ones(5))
+    for op in [np.var, np.std, np.nanvar, np.nanstd]:
+        with np.testing.assert_raises(ValueError):
+            op(a, ddof=1, correction=None)
+    with np.testing.assert_raises(TypeError):
+        a.mean(where=np.ones(3, dtype="int32"))
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
 fn no_kwargs<'py>(_py: Python<'py>) -> PyResult<Option<pyo3::Bound<'py, PyDict>>> {
     Ok(None)
 }

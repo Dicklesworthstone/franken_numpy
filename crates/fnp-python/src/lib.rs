@@ -1126,6 +1126,29 @@ enum ArithmeticReduction {
     NanProduct,
 }
 
+#[derive(Clone, Copy)]
+enum StandaloneStatistic {
+    Mean,
+    Var,
+    Std,
+    NanMean,
+    NanVar,
+    NanStd,
+}
+
+fn extract_correction(py: Python<'_>, ddof: f64, correction: &SuppliedArg) -> PyResult<Option<f64>> {
+    let SuppliedArg::Supplied(value) = correction else {
+        return Ok(None);
+    };
+    // NumPy rejects competing controls before interpreting the correction.
+    if ddof != 0.0 {
+        return Err(PyValueError::new_err(
+            "ddof and correction can't be provided simultaneously.",
+        ));
+    }
+    value.bind(py).extract::<f64>().map(Some)
+}
+
 impl PyNdArray {
     fn storage_to_ne_bytes(storage: ArrayStorage) -> PyResult<Vec<u8>> {
         Ok(match storage {
@@ -2017,6 +2040,96 @@ impl PyNdArray {
         Self::wrap_reduction_output(py, out, keepdims)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn statistical_reduction(
+        &self,
+        py: Python<'_>,
+        statistic: StandaloneStatistic,
+        axis: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        selection: WhereArg,
+        ddof: f64,
+        mean: Option<&Bound<'_, PyAny>>,
+        correction: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let (single, tuple) = Self::extract_reduction_axis_arg(axis)?;
+        let nan_counts = matches!(
+            statistic,
+            StandaloneStatistic::NanMean | StandaloneStatistic::NanVar | StandaloneStatistic::NanStd
+        ) && !self.array.dtype().is_integer()
+            && self.array.dtype() != DType::Bool;
+        let axes = tuple.or_else(|| single.and_then(|axis| {
+            if self.logical_shape().is_empty() && matches!(axis, 0 | -1) {
+                // A mask count (including nan-statistics' validity mask) uses
+                // sum's scalar integer-axis rules. The default shape count
+                // normalizes the axis against ndim=0 and rejects it.
+                let shape_count = matches!(&selection, WhereArg::Absent)
+                    || matches!(&selection, WhereArg::Value(v)
+                        if v.bind(py).cast_exact::<PyBool>().is_ok_and(|b| b.is_true()));
+                if nan_counts || !shape_count {
+                    return None;
+                }
+            }
+            Some(vec![axis])
+        }));
+        let dtype = Self::reduction_dtype(dtype)?;
+        // Ordinary statistics count by converting every broadcast mask element
+        // to intp. None fails that conversion unless the input is empty.
+        // Inexact nan-statistics count selected non-NaN values instead.
+        if matches!(selection, WhereArg::ExplicitNone)
+            && !self.array.values().is_empty()
+            && !nan_counts
+        {
+            return Err(PyTypeError::new_err("cannot convert None to an integer mask count"));
+        }
+        let mask = Self::reduction_mask(py, &selection)?;
+        let mean = mean
+            .map(|value| Self::coerce_any_to_ufunc_array(py, value, None, None))
+            .transpose()?;
+        let options = fnp_ufunc::StatisticalReductionOptions {
+            axes: axes.as_deref(),
+            dtype,
+            keepdims,
+            where_mask: mask.as_ref(),
+        };
+        let correction = correction.unwrap_or(ddof);
+        let result = match statistic {
+            StandaloneStatistic::Mean => self.array.reduce_mean_with_options(options),
+            StandaloneStatistic::Var => {
+                self.array.reduce_var_with_correction(options, correction, mean.as_ref())
+            }
+            StandaloneStatistic::Std => {
+                self.array.reduce_std_with_correction(options, correction, mean.as_ref())
+            }
+            StandaloneStatistic::NanMean => self.array.nanmean_with_options(options),
+            StandaloneStatistic::NanVar => {
+                self.array.nanvar_with_correction(options, correction, mean.as_ref())
+            }
+            StandaloneStatistic::NanStd => {
+                self.array.nanstd_with_correction(options, correction, mean.as_ref())
+            }
+        }
+        .map_err(map_ufunc_error)?;
+        Self::wrap_reduction_output(py, result, keepdims)
+    }
+
+    fn nan_variance_mean<'py>(
+        &self,
+        py: Python<'py>,
+        mean: &SuppliedArg,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if mean.is_explicit_none(py) {
+            // Integer inputs follow ordinary var; inexact inputs subtract the
+            // supplied object and Python cannot subtract None.
+            if self.array.dtype().is_integer() || self.array.dtype() == DType::Bool {
+                return Ok(None);
+            }
+            return Err(PyTypeError::new_err("cannot subtract a None mean"));
+        }
+        Ok(mean.value(py).map(|value| value.into_bound(py)))
+    }
+
     fn reshape_for_keepdims(&self, out: UFuncArray, axis: Option<isize>) -> PyResult<UFuncArray> {
         let kept_shape: Vec<isize> = match axis {
             None => vec![1isize; self.logical_shape().len()],
@@ -2807,14 +2920,20 @@ impl PyNdArray {
         self.arithmetic_reduction(py, axis, dtype, keepdims, initial, r#where, ArithmeticReduction::Product)
     }
 
-    #[pyo3(signature = (axis=None, dtype=None, keepdims=false))]
+    #[pyo3(signature = (axis=None, dtype=None, keepdims=false, *, r#where=WhereArg::Absent))]
     fn mean<'py>(
         &self,
         py: Python<'py>,
         axis: Option<&Bound<'py, PyAny>>,
         dtype: Option<&Bound<'py, PyAny>>,
         keepdims: bool,
+        r#where: WhereArg,
     ) -> PyResult<Py<PyAny>> {
+        if r#where.is_supplied() {
+            return self.statistical_reduction(
+                py, StandaloneStatistic::Mean, axis, dtype, keepdims, r#where, 0.0, None, None,
+            );
+        }
         let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
         let out = match (multi_axes, Self::reduction_dtype(dtype)?) {
             (Some(axes), Some(dtype)) => {
@@ -2828,15 +2947,28 @@ impl PyNdArray {
         Self::wrap_reduction_output(py, out, keepdims)
     }
 
-    #[pyo3(signature = (axis=None, dtype=None, ddof=0, keepdims=false))]
+    #[pyo3(signature = (axis=None, dtype=None, ddof=0.0, keepdims=false, *, r#where=WhereArg::Absent, mean=None, correction=SuppliedArg::Omitted))]
+    #[allow(clippy::too_many_arguments)]
     fn var<'py>(
         &self,
         py: Python<'py>,
         axis: Option<&Bound<'py, PyAny>>,
         dtype: Option<&Bound<'py, PyAny>>,
-        ddof: usize,
+        ddof: f64,
         keepdims: bool,
+        r#where: WhereArg,
+        mean: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = parse_supplied_arg)] correction: SuppliedArg,
     ) -> PyResult<Py<PyAny>> {
+        let correction = extract_correction(py, ddof, &correction)?;
+        if r#where.is_supplied() || mean.is_some() || correction.is_some()
+            || ddof < 0.0 || ddof.fract() != 0.0 || ddof >= usize::MAX as f64
+        {
+            return self.statistical_reduction(
+                py, StandaloneStatistic::Var, axis, dtype, keepdims, r#where, ddof, mean, correction,
+            );
+        }
+        let ddof = ddof as usize;
         let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
         let out = match (multi_axes, Self::reduction_dtype(dtype)?) {
             (Some(axes), Some(dtype)) => {
@@ -2852,15 +2984,28 @@ impl PyNdArray {
         Self::wrap_reduction_output(py, out, keepdims)
     }
 
-    #[pyo3(signature = (axis=None, dtype=None, ddof=0, keepdims=false))]
+    #[pyo3(signature = (axis=None, dtype=None, ddof=0.0, keepdims=false, *, r#where=WhereArg::Absent, mean=None, correction=SuppliedArg::Omitted))]
+    #[allow(clippy::too_many_arguments)]
     fn std<'py>(
         &self,
         py: Python<'py>,
         axis: Option<&Bound<'py, PyAny>>,
         dtype: Option<&Bound<'py, PyAny>>,
-        ddof: usize,
+        ddof: f64,
         keepdims: bool,
+        r#where: WhereArg,
+        mean: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = parse_supplied_arg)] correction: SuppliedArg,
     ) -> PyResult<Py<PyAny>> {
+        let correction = extract_correction(py, ddof, &correction)?;
+        if r#where.is_supplied() || mean.is_some() || correction.is_some()
+            || ddof < 0.0 || ddof.fract() != 0.0 || ddof >= usize::MAX as f64
+        {
+            return self.statistical_reduction(
+                py, StandaloneStatistic::Std, axis, dtype, keepdims, r#where, ddof, mean, correction,
+            );
+        }
+        let ddof = ddof as usize;
         let (single_axis, multi_axes) = Self::extract_reduction_axis_arg(axis)?;
         let out = match (multi_axes, Self::reduction_dtype(dtype)?) {
             (Some(axes), Some(dtype)) => {
@@ -3199,43 +3344,66 @@ impl PyNdArray {
         )
     }
 
-    #[pyo3(signature = (axis=None, keepdims=false))]
-    fn nanmean(&self, py: Python<'_>, axis: Option<isize>, keepdims: bool) -> PyResult<Py<PyAny>> {
-        let out = self
-            .array
-            .nanmean(axis, keepdims)
-            .map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, keepdims)
+    #[pyo3(signature = (axis=None, keepdims=false, *, dtype=None, r#where=WhereArg::Absent))]
+    fn nanmean(
+        &self,
+        py: Python<'_>,
+        axis: Option<&Bound<'_, PyAny>>,
+        keepdims: bool,
+        dtype: Option<&Bound<'_, PyAny>>,
+        r#where: WhereArg,
+    ) -> PyResult<Py<PyAny>> {
+        if dtype.is_none() && !r#where.is_supplied() {
+            let (single, tuple) = Self::extract_reduction_axis_arg(axis)?;
+            let result = match tuple {
+                Some(axes) => self.array.nanmean_axes(&axes, keepdims),
+                None => self.array.nanmean(single, keepdims),
+            }.map_err(map_ufunc_error)?;
+            return Self::wrap_reduction_output(py, result, keepdims);
+        }
+        self.statistical_reduction(
+            py, StandaloneStatistic::NanMean, axis, dtype, keepdims, r#where, 0.0, None, None,
+        )
     }
 
-    #[pyo3(signature = (axis=None, ddof=0, keepdims=false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (axis=None, ddof=0.0, keepdims=false, *, dtype=None, r#where=WhereArg::Absent, mean=SuppliedArg::Omitted, correction=SuppliedArg::Omitted))]
     fn nanvar(
         &self,
         py: Python<'_>,
-        axis: Option<isize>,
-        ddof: usize,
+        axis: Option<&Bound<'_, PyAny>>,
+        ddof: f64,
         keepdims: bool,
+        dtype: Option<&Bound<'_, PyAny>>,
+        r#where: WhereArg,
+        #[pyo3(from_py_with = parse_supplied_arg)] mean: SuppliedArg,
+        #[pyo3(from_py_with = parse_supplied_arg)] correction: SuppliedArg,
     ) -> PyResult<Py<PyAny>> {
-        let out = self
-            .array
-            .nanvar(axis, keepdims, ddof)
-            .map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, keepdims)
+        let correction = extract_correction(py, ddof, &correction)?;
+        let mean = self.nan_variance_mean(py, &mean)?;
+        self.statistical_reduction(
+            py, StandaloneStatistic::NanVar, axis, dtype, keepdims, r#where, ddof, mean.as_ref(), correction,
+        )
     }
 
-    #[pyo3(signature = (axis=None, ddof=0, keepdims=false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (axis=None, ddof=0.0, keepdims=false, *, dtype=None, r#where=WhereArg::Absent, mean=SuppliedArg::Omitted, correction=SuppliedArg::Omitted))]
     fn nanstd(
         &self,
         py: Python<'_>,
-        axis: Option<isize>,
-        ddof: usize,
+        axis: Option<&Bound<'_, PyAny>>,
+        ddof: f64,
         keepdims: bool,
+        dtype: Option<&Bound<'_, PyAny>>,
+        r#where: WhereArg,
+        #[pyo3(from_py_with = parse_supplied_arg)] mean: SuppliedArg,
+        #[pyo3(from_py_with = parse_supplied_arg)] correction: SuppliedArg,
     ) -> PyResult<Py<PyAny>> {
-        let out = self
-            .array
-            .nanstd(axis, keepdims, ddof)
-            .map_err(map_ufunc_error)?;
-        Self::wrap_reduction_output(py, out, keepdims)
+        let correction = extract_correction(py, ddof, &correction)?;
+        let mean = self.nan_variance_mean(py, &mean)?;
+        self.statistical_reduction(
+            py, StandaloneStatistic::NanStd, axis, dtype, keepdims, r#where, ddof, mean.as_ref(), correction,
+        )
     }
 
     #[pyo3(signature = (axis=None, keepdims=false))]
@@ -3458,12 +3626,15 @@ impl PyNdArray {
     ) -> PyResult<Py<PyAny>> {
         let name_obj = func.getattr(intern!(py, "__name__"))?;
         let fn_name = name_obj.extract::<&str>()?;
-        if matches!(fn_name, "sum" | "prod" | "mean" | "var" | "std" | "nansum" | "nanprod") {
+        if matches!(
+            fn_name,
+            "sum" | "prod" | "mean" | "var" | "std" | "nansum" | "nanprod" | "nanmean" | "nanvar" | "nanstd"
+        ) {
             // NumPy functions accept out before keepdims/ddof. Bind their
             // positions first, then let the standalone method parse the values.
             let positional: &[&str] = match fn_name {
                 "sum" | "prod" | "nansum" | "nanprod" => &["a", "axis", "dtype", "out", "keepdims", "initial", "where"],
-                "mean" => &["a", "axis", "dtype", "out", "keepdims"],
+                "mean" | "nanmean" => &["a", "axis", "dtype", "out", "keepdims"],
                 _ => &["a", "axis", "dtype", "out", "ddof", "keepdims"],
             };
             if args.len() > positional.len() {
@@ -3508,10 +3679,6 @@ impl PyNdArray {
             .and_then(|kw| kw.get_item("keepdims").ok().flatten())
             .and_then(|v| v.extract::<bool>().ok())
             .unwrap_or(false);
-        let ddof = kwargs
-            .and_then(|kw| kw.get_item("ddof").ok().flatten())
-            .and_then(|v| v.extract::<usize>().ok())
-            .unwrap_or(0);
 
         match fn_name {
             "min" | "amin" => self.min(py, axis_obj.as_ref(), keepdims),
@@ -3519,9 +3686,6 @@ impl PyNdArray {
             "ptp" => self.ptp(py, axis, keepdims),
             "argmin" => self.argmin(py, axis),
             "argmax" => self.argmax(py, axis),
-            "nanmean" => self.nanmean(py, axis, keepdims),
-            "nanvar" => self.nanvar(py, axis, ddof, keepdims),
-            "nanstd" => self.nanstd(py, axis, ddof, keepdims),
             "nanmin" => self.nanmin(py, axis, keepdims),
             "nanmax" => self.nanmax(py, axis, keepdims),
             "nanargmin" => self.nanargmin(py, axis),
