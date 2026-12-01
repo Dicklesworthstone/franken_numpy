@@ -26911,16 +26911,21 @@ impl UFuncArray {
     fn quantile_typed_fraction(
         &self,
         fraction: f64,
-        axis: Option<isize>,
+        axes: Option<&[isize]>,
+        keepdims: bool,
         method: QuantileInterp,
         ignore_nan: bool,
     ) -> Result<Self, UFuncError> {
         self.validate_quantile_dtype()?;
-        let axes: Vec<isize> = axis.map_or_else(
-            || (0..self.shape.len()).map(|axis| axis as isize).collect(),
-            |axis| vec![axis],
-        );
-        let plan = AxesReductionPlan::new(&self.shape, &axes, false)?;
+        let all_axes;
+        let axes = match axes {
+            Some(axes) => axes,
+            None => {
+                all_axes = (0..self.shape.len() as isize).collect::<Vec<_>>();
+                &all_axes
+            }
+        };
+        let plan = AxesReductionPlan::new(&self.shape, axes, keepdims)?;
         let discrete = matches!(
             method,
             QuantileInterp::Lower | QuantileInterp::Higher | QuantileInterp::Nearest
@@ -26932,6 +26937,13 @@ impl UFuncArray {
         };
         if self.values.is_empty() {
             if !ignore_nan {
+                // NumPy collapses a tuple of axes with reshape(..., -1).
+                // A retained zero makes the inferred extent ambiguous.
+                if axes.len() != 1 && plan.output_count == 0 {
+                    return Err(UFuncError::Msg(
+                        "cannot infer the reduced dimension of an empty quantile input".into(),
+                    ));
+                }
                 if plan.output_count != 0 {
                     return Err(UFuncError::EmptyReduction { op: "quantile" });
                 }
@@ -26986,13 +26998,22 @@ impl UFuncArray {
                 values.push(f64::NAN);
                 continue;
             }
-            lane.sort_unstable_by(|&left, &right| match &integers {
-                Some(integers) => integers[left].cmp(&integers[right]),
-                None => source.values[left].total_cmp(&source.values[right]),
-            });
             let (low, high, gamma) =
                 Self::quantile_typed_plan(lane.len(), fraction, q_dtype, method)?;
-            let (low, high) = (lane[low], lane[high]);
+            let compare = |&left: &usize, &right: &usize| match &integers {
+                Some(integers) => integers[left].cmp(&integers[right]),
+                None => source.values[left].total_cmp(&source.values[right]),
+            };
+            let (prefix, upper, _) = lane.select_nth_unstable_by(high, compare);
+            let low = if low == high {
+                *upper
+            } else {
+                *prefix
+                    .iter()
+                    .max_by(|left, right| compare(left, right))
+                    .expect("adjacent quantile ranks have a lower element")
+            };
+            let high = *upper;
             if discrete {
                 values.push(source.values[low]);
                 if let Some(selected) = &mut selected_integers {
@@ -27062,7 +27083,13 @@ impl UFuncArray {
     /// interpolated output with it (bead deadlock-audit-19jv4).
     fn percentile_fraction(&self, fraction: f64, axis: Option<isize>) -> Result<Self, UFuncError> {
         if self.quantile_needs_typed_path() {
-            return self.quantile_typed_fraction(fraction, axis, QuantileInterp::Linear, false);
+            return self.quantile_typed_fraction(
+                fraction,
+                axis.as_ref().map(std::slice::from_ref),
+                false,
+                QuantileInterp::Linear,
+                false,
+            );
         }
         match axis {
             None => Ok(Self::scalar(
@@ -28005,7 +28032,13 @@ impl UFuncArray {
         method: QuantileInterp,
     ) -> Result<Self, UFuncError> {
         if self.quantile_needs_typed_path() {
-            return self.quantile_typed_fraction(fraction, axis, method, false);
+            return self.quantile_typed_fraction(
+                fraction,
+                axis.as_ref().map(std::slice::from_ref),
+                false,
+                method,
+                false,
+            );
         }
         match axis {
             None => {
@@ -28095,6 +28128,75 @@ impl UFuncArray {
         method: QuantileInterp,
     ) -> Result<Self, UFuncError> {
         self.percentile_method_fraction(self.scalar_quantile_fraction(q, false)?, axis, method)
+    }
+
+    /// Scalar quantile over a tuple of axes. With keepdims, each reduced
+    /// dimension has length one. An empty tuple selects one value per element.
+    pub fn quantile_axes(
+        &self,
+        q: f64,
+        axes: &[isize],
+        keepdims: bool,
+        method: QuantileInterp,
+    ) -> Result<Self, UFuncError> {
+        self.quantile_typed_fraction(
+            self.scalar_quantile_fraction(q, false)?,
+            Some(axes),
+            keepdims,
+            method,
+            false,
+        )
+    }
+
+    /// Scalar percentile over a tuple of axes on the [0, 100] scale.
+    pub fn percentile_axes(
+        &self,
+        q: f64,
+        axes: &[isize],
+        keepdims: bool,
+        method: QuantileInterp,
+    ) -> Result<Self, UFuncError> {
+        self.quantile_typed_fraction(
+            self.scalar_quantile_fraction(q, true)?,
+            Some(axes),
+            keepdims,
+            method,
+            false,
+        )
+    }
+
+    /// Scalar quantile over a tuple of axes, omitting NaNs in each output lane.
+    pub fn nanquantile_axes(
+        &self,
+        q: f64,
+        axes: &[isize],
+        keepdims: bool,
+        method: QuantileInterp,
+    ) -> Result<Self, UFuncError> {
+        self.quantile_typed_fraction(
+            self.scalar_quantile_fraction(q, false)?,
+            Some(axes),
+            keepdims,
+            method,
+            true,
+        )
+    }
+
+    /// Scalar percentile over a tuple of axes, omitting NaNs in each output lane.
+    pub fn nanpercentile_axes(
+        &self,
+        q: f64,
+        axes: &[isize],
+        keepdims: bool,
+        method: QuantileInterp,
+    ) -> Result<Self, UFuncError> {
+        self.quantile_typed_fraction(
+            self.scalar_quantile_fraction(q, true)?,
+            Some(axes),
+            keepdims,
+            method,
+            true,
+        )
     }
 
     /// Central moment of order `order` over the flattened array
@@ -39260,7 +39362,13 @@ impl UFuncArray {
         axis: Option<isize>,
     ) -> Result<Self, UFuncError> {
         if self.quantile_needs_typed_path() {
-            return self.quantile_typed_fraction(fraction, axis, QuantileInterp::Linear, true);
+            return self.quantile_typed_fraction(
+                fraction,
+                axis.as_ref().map(std::slice::from_ref),
+                false,
+                QuantileInterp::Linear,
+                true,
+            );
         }
         match axis {
             None => {

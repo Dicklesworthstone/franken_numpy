@@ -108,7 +108,10 @@ for item in data['inputs']:
 rows = []
 for case in data['cases']:
     try:
-        result = np.asarray(getattr(np, case['operation'])(inputs[case['input']], float(case['q']), axis=case['axis'], method=case['method']))
+        axis = case['axis']
+        if isinstance(axis, list):
+            axis = tuple(axis)
+        result = np.asarray(getattr(np, case['operation'])(inputs[case['input']], float(case['q']), axis=axis, method=case['method'], keepdims=case.get('keepdims', False)))
         values = ([str(int(value)) for value in result.flat] if result.dtype.kind in 'biu' else [str(float(value)) for value in result.flat])
         rows.append(dict(dtype=str(result.dtype), shape=list(result.shape), values=values))
     except Exception as error:
@@ -181,6 +184,73 @@ json.dump(rows, sys.stdout, allow_nan=False)
             }
         }
     }
+}
+
+#[test]
+fn tuple_quantiles_reduce_joint_lanes_with_exact_selection_and_keepdims() {
+    let mut batch = OracleBatch::default();
+    let exact = (0..24).rev().map(|i| u64::MAX - i).collect();
+    for array in [
+        UFuncArray::from_storage(vec![2, 3, 4], ArrayStorage::U64(exact)).unwrap(),
+        UFuncArray::new(
+            vec![2, 3, 4],
+            (0..24)
+                .map(|i| {
+                    if i % 4 == 0 {
+                        f64::NAN
+                    } else {
+                        (i * 17 % 23) as f64 / 3.0
+                    }
+                })
+                .collect(),
+            DType::F32,
+        )
+        .unwrap(),
+        UFuncArray::new(vec![0, 3, 2], vec![], DType::I16).unwrap(),
+    ] {
+        let input = batch.input(&array);
+        for axes in [
+            &[][..],
+            &[0, 2],
+            &[-1, 0],
+            &[1, 2],
+            &[1],
+            &[2, 0, 1],
+            &[1, -2],
+            &[3],
+        ] {
+            for keepdims in [true, false] {
+                for (method, name) in methods() {
+                    for (op, q, actual) in [
+                        (
+                            "quantile",
+                            0.37,
+                            array.quantile_axes(0.37, axes, keepdims, method),
+                        ),
+                        (
+                            "nanquantile",
+                            0.37,
+                            array.nanquantile_axes(0.37, axes, keepdims, method),
+                        ),
+                        (
+                            "percentile",
+                            37.0,
+                            array.percentile_axes(37.0, axes, keepdims, method),
+                        ),
+                        (
+                            "nanpercentile",
+                            37.0,
+                            array.nanpercentile_axes(37.0, axes, keepdims, method),
+                        ),
+                    ] {
+                        batch.cases.push(json!({"input": input, "operation": op, "q": q.to_string(), "axis": axes, "method": name, "keepdims": keepdims}));
+                        batch.actual.push(actual);
+                    }
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
 }
 
 #[test]
