@@ -256,13 +256,23 @@ for name in ('nansum', 'nanprod'):
     zeros = np.array([[-0.0, -0.0]])
     seedless = getattr(fnp.PyNdArray(zeros), name)(1, True, initial=None)
     assert seedless.tobytes() == op(zeros, 1, keepdims=True, initial=None).tobytes()
-    for data, opts in ((zeros, {'where': False}), (np.empty((1, 0)), {})):
-        try:
-            op(fnp.PyNdArray(data), axis=1, initial=None, **opts)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError('seedless reduction accepted without a first element')
+    for data in (zeros, large, np.array([[1+2j, np.nan+3j]], dtype='complex64')):
+        expected = op(data, axis=1, keepdims=True, initial=None)
+        dispatched = op(fnp.PyNdArray(data), axis=1, keepdims=True, initial=None)
+        assert dispatched.tobytes() == expected.tobytes()
+    selected = fnp.PyNdArray(np.array([[True, False]]))
+    for data, opts in ((fnp.PyNdArray(zeros), {'where': False}),
+                       (fnp.PyNdArray(zeros), {'where': selected}),
+                       (selected, {'where': selected}),
+                       (fnp.PyNdArray(np.empty((1, 0))), {})):
+        for reduce in (lambda: op(data, axis=1, initial=None, **opts),
+                       lambda: getattr(data, name)(axis=1, initial=None, **opts)):
+            try:
+                reduce()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('seedless reduction accepted without a first element')
     try:
         op(native, axis=(0, 0))
     except ValueError:

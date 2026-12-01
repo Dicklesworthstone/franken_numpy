@@ -1936,7 +1936,6 @@ impl PyNdArray {
 
     /// An explicit None removes the reduction identity. NumPy seeds each lane
     /// from its first element, which changes signed zeros and the sum tree.
-    /// Its buffer view also preserves exact integer inputs without conversion.
     fn seedless_nan_reduction(
         py: Python<'_>,
         input: &Bound<'_, Self>,
@@ -1947,7 +1946,22 @@ impl PyNdArray {
         selection: WhereArg,
     ) -> PyResult<Py<PyAny>> {
         let numpy = cached_numpy(py)?;
-        let array = numpy.getattr(intern!(py, "asarray"))?.call1((input,))?;
+        // __array_function__ already borrows the standalone input. Re-entering
+        // its buffer exporter would request an exclusive borrow. Snapshot the
+        // bytes so NumPy gets the original dtype (including uint64 and complex)
+        // without holding a Rust borrow across any Python calls.
+        let (bytes, source_dtype, shape) = {
+            let input = input.try_borrow()?;
+            (
+                PyBytes::new(py, &input.raw_bytes),
+                PyDType::from_dtype(input.array.dtype()).name(),
+                input.logical_shape().to_vec(),
+            )
+        };
+        let array = numpy
+            .getattr(intern!(py, "frombuffer"))?
+            .call1((bytes, source_dtype))?
+            .call_method1(intern!(py, "reshape"), (shape,))?;
         let kwargs = PyDict::new(py);
         if let Some(axis) = axis {
             kwargs.set_item(intern!(py, "axis"), axis)?;
@@ -1961,7 +1975,20 @@ impl PyNdArray {
         }
         kwargs.set_item(intern!(py, "keepdims"), keepdims)?;
         kwargs.set_item(intern!(py, "initial"), py.None())?;
-        selection.apply(py, &kwargs)?;
+        if let WhereArg::Value(mask) = &selection
+            && let Ok(mask) = mask.bind(py).cast::<Self>()
+        {
+            // A standalone mask could intercept NumPy's internal ufunc call.
+            // The input snapshot also serves as mask when the operands alias.
+            let mask = if mask.is(input) {
+                array.clone()
+            } else {
+                numpy.getattr(intern!(py, "asarray"))?.call1((mask,))?
+            };
+            kwargs.set_item(intern!(py, "where"), mask)?;
+        } else {
+            selection.apply(py, &kwargs)?;
+        }
         let reduced = numpy.getattr(name)?.call((array,), Some(&kwargs))?;
         let result = Self::coerce_any_to_ufunc_array(py, &reduced, None, None)?;
         Self::wrap_reduction_output(py, result, keepdims)
