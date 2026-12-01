@@ -236,7 +236,8 @@
 
 - [~] Scalar `quantile`, `percentile`, their interpolation-method variants, `nanquantile`, and `nanpercentile` honor source precision and exact integer storage. Discontinuous selection retains source dtype and wide integer values; interpolation subtracts at the source integer width before promotion. Unsupported complex inputs and Boolean interpolation are rejected, and empty/nonfinite/signed-zero cases have explicit handling. `nanquantile` no longer round-trips probabilities through percentages. Existing optimized ordinary finite float64 paths remain available.
 - [~] An independent arithmetic model matched NumPy 2.4.3 in all 4,788 comparisons after correcting the version's float64 scalar-probability/virtual-index rule. Rust formatting and the compiler check for the core library plus both new integration targets passed. `quantile_precision.rs` adds four test groups with 16,535 authored live NumPy cases; runtime execution is pending, so these are not recorded as passing Rust tests.
-- [D] Tuple axes/keepdims, vector-probability dtype parity, and the four quantile methods absent from the existing enum remain separate work. The new coverage concerns the native Rust APIs; Python's existing NumPy fallback routing is unchanged.
+- [x] Native scalar quantiles and percentiles accept tuple axes and keepdims for ordinary and NaN-skipping reductions. All thirteen NumPy method names have Rust implementations. The four added empirical CDF methods passed 2,428 focused float64 selection-kernel comparisons against NumPy 2.4.6, including probabilities immediately above and below rank boundaries.
+- [D] Vector-probability dtype parity and the signs selected among tied zeros in larger partitioned lanes remain open. The kernel comparison above covers finite float64 lanes and does not establish full-array or Python binding conformance.
 
 
 ## Standalone complex Python ndarray bridge (2026-11-30)

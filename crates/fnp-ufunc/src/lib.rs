@@ -1319,6 +1319,14 @@ pub enum QuantileInterp {
     Nearest,
     /// Average of Lower and Higher.
     Midpoint,
+    /// Inverse empirical CDF (Hyndman-Fan type 1).
+    InvertedCdf,
+    /// Average adjacent observations at CDF jumps (type 2).
+    AveragedInvertedCdf,
+    /// Nearest order statistic, with even one-based ranks winning ties (type 3).
+    ClosestObservation,
+    /// Linear interpolation between empirical CDF jumps (type 4).
+    InterpolatedInvertedCdf,
     /// Hazen plotting positions (alpha = beta = 0.5).
     Hazen,
     /// Weibull plotting positions (alpha = beta = 0).
@@ -1330,10 +1338,38 @@ pub enum QuantileInterp {
 }
 
 impl QuantileInterp {
+    /// Zero-based rank for the two discontinuous empirical CDF selectors.
+    fn cdf_rank(self, count: usize, q: f64) -> Option<usize> {
+        let index = count as f64 * q - 1.0;
+        let rank = match self {
+            Self::InvertedCdf => index.ceil(),
+            Self::ClosestObservation => {
+                let boundary = index - 0.5;
+                let lower = boundary.floor();
+                if boundary == lower && lower.rem_euclid(2.0) == 1.0 {
+                    lower
+                } else {
+                    lower + 1.0
+                }
+            }
+            _ => return None,
+        };
+        Some((rank as usize).min(count - 1))
+    }
+
+    fn interpolation_weight(self, gamma: f64) -> f64 {
+        if self == Self::AveragedInvertedCdf {
+            if gamma == 0.0 { 0.5 } else { 1.0 }
+        } else {
+            gamma
+        }
+    }
+
     /// (alpha, beta) for the continuous Hyndman-Fan methods; None for the
     /// discontinuous/linear methods that use the plain (n-1)*q virtual index.
     fn hf_params(self) -> Option<(f64, f64)> {
         match self {
+            Self::AveragedInvertedCdf | Self::InterpolatedInvertedCdf => Some((0.0, 1.0)),
             QuantileInterp::Hazen => Some((0.5, 0.5)),
             QuantileInterp::Weibull => Some((0.0, 0.0)),
             QuantileInterp::MedianUnbiased => Some((1.0 / 3.0, 1.0 / 3.0)),
@@ -26846,6 +26882,9 @@ impl UFuncArray {
         method: QuantileInterp,
     ) -> Result<(usize, usize, f64), UFuncError> {
         let arithmetic = |left, right, op| Self::quantile_float_binary(left, right, dtype, op);
+        if let Some(rank) = method.cdf_rank(count, fraction) {
+            return Ok((rank, rank, 0.0));
+        }
         let index = arithmetic((count - 1) as f64, fraction, BinaryOp::Mul);
         if matches!(
             method,
@@ -26903,7 +26942,7 @@ impl UFuncArray {
         } else {
             round_narrow_float_or_nan(virtual_index - previous, dtype)
         };
-        Ok((low, high, gamma))
+        Ok((low, high, method.interpolation_weight(gamma)))
     }
 
     /// Typed scalar quantiles. Selection retains exact integer operands;
@@ -26928,7 +26967,11 @@ impl UFuncArray {
         let plan = AxesReductionPlan::new(&self.shape, axes, keepdims)?;
         let discrete = matches!(
             method,
-            QuantileInterp::Lower | QuantileInterp::Higher | QuantileInterp::Nearest
+            QuantileInterp::Lower
+                | QuantileInterp::Higher
+                | QuantileInterp::Nearest
+                | QuantileInterp::InvertedCdf
+                | QuantileInterp::ClosestObservation
         );
         let out_dtype = if discrete {
             self.dtype
@@ -27002,7 +27045,17 @@ impl UFuncArray {
                 Self::quantile_typed_plan(lane.len(), fraction, q_dtype, method)?;
             let compare = |&left: &usize, &right: &usize| match &integers {
                 Some(integers) => integers[left].cmp(&integers[right]),
-                None => source.values[left].total_cmp(&source.values[right]),
+                None => {
+                    // Numerically equal zeros have no order in NumPy's
+                    // comparison. Preserve their source order when selecting
+                    // tied ranks, including both signs in short lanes.
+                    let (a, b) = (source.values[left], source.values[right]);
+                    if a == b {
+                        left.cmp(&right)
+                    } else {
+                        a.total_cmp(&b)
+                    }
+                }
             };
             let (prefix, upper, _) = lane.select_nth_unstable_by(high, compare);
             let low = if low == high {
@@ -42744,9 +42797,12 @@ fn interpolate_percentile_method(sorted: &[f64], fraction: f64, method: Quantile
     if n == 1 {
         return sorted[0];
     }
+    if let Some(rank) = method.cdf_rank(n, fraction) {
+        return sorted[rank];
+    }
     if let Some((alpha, beta)) = method.hf_params() {
         let (lo, hi, gamma) = percentile_hf_plan(n, fraction, alpha, beta);
-        return numpy_quantile_lerp(sorted[lo], sorted[hi], gamma);
+        return numpy_quantile_lerp(sorted[lo], sorted[hi], method.interpolation_weight(gamma));
     }
     let idx = fraction * (n - 1) as f64;
     let lo = idx.floor() as usize;
@@ -42770,7 +42826,11 @@ fn interpolate_percentile_method(sorted: &[f64], fraction: f64, method: Quantile
         // numpy 'midpoint' is _lerp(a, b, 0.5) = b - (b-a)*0.5, NOT (a+b)/2
         // (pinned 2025/2025 cases vs 2.4.3; midpoint recon 2026-07-12).
         QuantileInterp::Midpoint => numpy_quantile_lerp(sorted[lo], sorted[hi], 0.5),
-        QuantileInterp::Hazen
+        QuantileInterp::InvertedCdf
+        | QuantileInterp::AveragedInvertedCdf
+        | QuantileInterp::ClosestObservation
+        | QuantileInterp::InterpolatedInvertedCdf
+        | QuantileInterp::Hazen
         | QuantileInterp::Weibull
         | QuantileInterp::MedianUnbiased
         | QuantileInterp::NormalUnbiased => {
@@ -42797,8 +42857,12 @@ fn select_percentile_method(data: &mut [f64], fraction: f64, method: QuantileInt
     // Continuous H&F methods: dedicated clamped plan + two-sided lerp; the
     // linear/discontinuous paths below stay byte-untouched (shared-helper
     // two-contract lesson, 2026-07-12).
+    if let Some(rank) = method.cdf_rank(n, fraction) {
+        return *data.select_nth_unstable_by(rank, f64::total_cmp).1;
+    }
     if let Some((alpha, beta)) = method.hf_params() {
         let (lo, hi, gamma) = percentile_hf_plan(n, fraction, alpha, beta);
+        let gamma = method.interpolation_weight(gamma);
         if lo == hi {
             let (_, kth, _) = data.select_nth_unstable_by(lo, |a, b| a.total_cmp(b));
             return numpy_quantile_lerp(*kth, *kth, gamma);
@@ -42834,7 +42898,11 @@ fn select_percentile_method(data: &mut [f64], fraction: f64, method: QuantileInt
             }
         }
         QuantileInterp::Midpoint => numpy_quantile_lerp(v_lo, v_hi, 0.5),
-        QuantileInterp::Hazen
+        QuantileInterp::InvertedCdf
+        | QuantileInterp::AveragedInvertedCdf
+        | QuantileInterp::ClosestObservation
+        | QuantileInterp::InterpolatedInvertedCdf
+        | QuantileInterp::Hazen
         | QuantileInterp::Weibull
         | QuantileInterp::MedianUnbiased
         | QuantileInterp::NormalUnbiased => {
@@ -43393,10 +43461,13 @@ fn par_select_percentile(data: &[f64], fraction: f64, method: QuantileInterp) ->
         return data[0];
     }
     // Continuous H&F methods: dedicated clamped plan (see select_percentile_method).
+    if let Some(rank) = method.cdf_rank(n, fraction) {
+        return par_select_two(data, rank, rank).0;
+    }
     if let Some((alpha, beta)) = method.hf_params() {
         let (lo, hi, gamma) = percentile_hf_plan(n, fraction, alpha, beta);
         let (v_lo, v_hi) = par_select_two(data, lo, hi);
-        return numpy_quantile_lerp(v_lo, v_hi, gamma);
+        return numpy_quantile_lerp(v_lo, v_hi, method.interpolation_weight(gamma));
     }
     let idx = fraction * (n - 1) as f64;
     let lo = idx.floor() as usize;
@@ -43420,7 +43491,11 @@ fn par_select_percentile(data: &[f64], fraction: f64, method: QuantileInterp) ->
             }
         }
         QuantileInterp::Midpoint => numpy_quantile_lerp(v_lo, v_hi, 0.5),
-        QuantileInterp::Hazen
+        QuantileInterp::InvertedCdf
+        | QuantileInterp::AveragedInvertedCdf
+        | QuantileInterp::ClosestObservation
+        | QuantileInterp::InterpolatedInvertedCdf
+        | QuantileInterp::Hazen
         | QuantileInterp::Weibull
         | QuantileInterp::MedianUnbiased
         | QuantileInterp::NormalUnbiased => {

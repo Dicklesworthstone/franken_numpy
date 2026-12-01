@@ -26,13 +26,20 @@ fn dtype_name(dtype: DType) -> &'static str {
     }
 }
 
-fn methods() -> [(QuantileInterp, &'static str); 9] {
+fn methods() -> [(QuantileInterp, &'static str); 13] {
     [
         (QuantileInterp::Linear, "linear"),
         (QuantileInterp::Lower, "lower"),
         (QuantileInterp::Higher, "higher"),
         (QuantileInterp::Nearest, "nearest"),
         (QuantileInterp::Midpoint, "midpoint"),
+        (QuantileInterp::InvertedCdf, "inverted_cdf"),
+        (QuantileInterp::AveragedInvertedCdf, "averaged_inverted_cdf"),
+        (QuantileInterp::ClosestObservation, "closest_observation"),
+        (
+            QuantileInterp::InterpolatedInvertedCdf,
+            "interpolated_inverted_cdf",
+        ),
         (QuantileInterp::Hazen, "hazen"),
         (QuantileInterp::Weibull, "weibull"),
         (QuantileInterp::MedianUnbiased, "median_unbiased"),
@@ -184,6 +191,21 @@ json.dump(rows, sys.stdout, allow_nan=False)
             }
         }
     }
+}
+
+#[test]
+fn cdf_and_order_statistic_methods_preserve_signed_zero_in_pairs() {
+    let mut batch = OracleBatch::default();
+    for values in [vec![0.0, -0.0], vec![-0.0, 0.0]] {
+        let array = UFuncArray::new(vec![2], values, DType::F64).unwrap();
+        let input = batch.input(&array);
+        for q in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for method in methods() {
+                batch.case(input, &array, "quantile", q, Some(0), method);
+            }
+        }
+    }
+    batch.assert_matches_numpy();
 }
 
 #[test]
