@@ -5993,32 +5993,6 @@ impl UFuncArray {
         }
     }
 
-    fn constant_integer_sidecar(&self, value: f64, len: usize) -> Option<IntegerSidecar> {
-        match &self.integer_sidecar {
-            Some(IntegerSidecar::I64(_)) => {
-                ensure_exact_integer_bridge_value_supported(
-                    value,
-                    DType::I64,
-                    "integer sidecar",
-                    0,
-                )
-                .ok()?;
-                Some(IntegerSidecar::I64(vec![value as i64; len]))
-            }
-            Some(IntegerSidecar::U64(_)) => {
-                ensure_exact_integer_bridge_value_supported(
-                    value,
-                    DType::U64,
-                    "integer sidecar",
-                    0,
-                )
-                .ok()?;
-                Some(IntegerSidecar::U64(vec![value as u64; len]))
-            }
-            None => None,
-        }
-    }
-
     /// Build an array from f64 values by routing through typed storage casting.
     fn from_values_with_dtype(
         shape: Vec<usize>,
@@ -29024,8 +28998,68 @@ impl UFuncArray {
         }
     }
 
-    /// Pad an array with constant values (np.pad with mode='constant').
-    /// `pad_width` is a list of (before, after) tuples, one per dimension.
+    /// Validate logical padding, then add the unpadded complex component axis
+    /// for the storage-moving kernels. No public width can split a complex pair.
+    fn padding_layout(
+        &self,
+        pad_width: &[(usize, usize)],
+        context: &str,
+    ) -> Result<(Vec<usize>, Vec<(usize, usize)>), UFuncError> {
+        let shape = self.complex_logical_shape(context)?;
+        if pad_width.len() != shape.len() {
+            return Err(UFuncError::Msg(format!(
+                "{context}: pad_width length {} != logical ndim {}",
+                pad_width.len(),
+                shape.len()
+            )));
+        }
+        let mut output = shape
+            .iter()
+            .zip(pad_width)
+            .map(|(&dim, &(before, after))| {
+                dim.checked_add(before)
+                    .and_then(|value| value.checked_add(after))
+                    .ok_or(UFuncError::Shape(ShapeError::Overflow))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut widths = pad_width.to_vec();
+        if self.dtype.is_complex() {
+            output.push(2);
+            widths.push((0, 0));
+        }
+        let count = element_count(&output).map_err(UFuncError::Shape)?;
+        if count > isize::MAX as usize / std::mem::size_of::<f64>() {
+            return Err(UFuncError::Shape(ShapeError::Overflow));
+        }
+        Ok((output, widths))
+    }
+
+    /// Normalize narrow working cells once before relocating them. Native f64,
+    /// complex128, and exact wide-integer buffers stay borrowed.
+    fn padding_source(&self) -> Result<std::borrow::Cow<'_, Self>, UFuncError> {
+        match self.dtype {
+            DType::Bool
+            | DType::I8
+            | DType::I16
+            | DType::I32
+            | DType::U8
+            | DType::U16
+            | DType::U32
+            | DType::F16
+            | DType::F32
+            | DType::Complex64 => Ok(std::borrow::Cow::Owned(
+                self.cast_numeric_storage(self.dtype, false)?,
+            )),
+            DType::I64 | DType::U64 | DType::DateTime64 | DType::TimeDelta64
+                if !self.has_integer_sidecar() =>
+            {
+                ensure_values_bridge_output_supported(&self.values, self.dtype, "pad")?;
+                Ok(std::borrow::Cow::Borrowed(self))
+            }
+            _ => Ok(std::borrow::Cow::Borrowed(self)),
+        }
+    }
+
     /// Gather an `out_shape` output where the source coordinate along each axis
     /// `d` is given by `axis_maps[d][out_idx]` (the per-mode pad map: edge clamp,
     /// wrap, reflect, symmetric). Replaces the per-element coordinate-decomposition
@@ -29041,22 +29075,26 @@ impl UFuncArray {
         src_strides: &[usize],
         out_shape: &[usize],
         axis_maps: &[Vec<usize>],
-    ) -> (Vec<f64>, Vec<usize>) {
+    ) -> Result<(Vec<f64>, Vec<usize>), UFuncError> {
         let ndim = out_shape.len();
         let out_count: usize = out_shape.iter().product();
         if out_count == 0 {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         if ndim == 0 {
-            return (vec![src_values[0]], vec![0]);
+            return Ok((vec![src_values[0]], vec![0]));
         }
         let last = ndim - 1;
         let out_last = out_shape[last];
         let last_step = src_strides[last];
         let last_map = &axis_maps[last];
         let out_outer_strides = c_strides_elems(&out_shape[..last]);
-        let mut values = vec![0.0f64; out_count];
-        let mut source_indices = vec![0usize; out_count];
+        let mut values = try_zeroed_f64(out_count, "pad")?;
+        let mut source_indices = Vec::new();
+        source_indices.try_reserve_exact(out_count).map_err(|_| {
+            UFuncError::Msg("pad: unable to allocate source indices (out of memory)".into())
+        })?;
+        source_indices.resize(out_count, 0usize);
         let fill_row = |(orow, (vrow, irow)): (usize, (&mut [f64], &mut [usize]))| {
             // Decode this row's outer index into per-axis source contributions once.
             let mut rem = orow;
@@ -29086,7 +29124,7 @@ impl UFuncArray {
                 .enumerate()
                 .for_each(fill_row);
         }
-        (values, source_indices)
+        Ok((values, source_indices))
     }
 
     /// Scatter the source rows of a constant-pad into an already constant-filled
@@ -29140,309 +29178,206 @@ impl UFuncArray {
         }
     }
 
+    /// Pad logical axes with a real constant, cast to the array's dtype.
+    /// Complex padding values have a zero imaginary component; source pairs
+    /// and exact wide integers are copied without passing through scalar casts.
     pub fn pad(&self, pad_width: &[(usize, usize)], constant: f64) -> Result<Self, UFuncError> {
-        let ndim = self.shape.len();
-        if pad_width.len() != ndim {
-            return Err(UFuncError::Msg(format!(
-                "pad: pad_width length {} != ndim {}",
-                pad_width.len(),
-                ndim
-            )));
+        let (out_shape, widths) = self.padding_layout(pad_width, "pad")?;
+        let source = self.padding_source()?;
+        if pad_width.is_empty() {
+            // There are no axes to extend, so NumPy never assigns the constant.
+            return Ok(source.into_owned());
         }
-        if matches!(self.dtype, DType::I64 | DType::U64)
-            && self.has_integer_sidecar()
-            && self.constant_integer_sidecar(constant, 1).is_none()
+        let scalar = if matches!(self.dtype, DType::I8 | DType::I16 | DType::I32 | DType::I64) {
+            // Signed scalar assignment truncates finite values, but rejects
+            // NaN, infinity and out-of-range Python floats before writing.
+            Self::pack_python_float_values(&[constant], self.dtype, "pad")?
+        } else if self.dtype.is_numeric()
+            || matches!(
+                self.dtype,
+                DType::Bool | DType::DateTime64 | DType::TimeDelta64
+            )
         {
-            ensure_exact_integer_bridge_value_supported(constant, self.dtype, "pad", 0)?;
+            let dtype = if matches!(self.dtype, DType::DateTime64 | DType::TimeDelta64) {
+                // Temporal constants use signed tick array casts, including
+                // NaT for invalid values, rather than Python integer packing.
+                DType::I64
+            } else {
+                self.dtype
+            };
+            let (scalar, flags) =
+                Self::scalar(constant, DType::F64).cast_numeric_with_flags(dtype)?;
+            // NumPy assigns both sides of every axis, even when a side is
+            // empty. Reuse the cast once, but retain each observable warning,
+            // callback, log or raising point through the common error policy.
+            for _ in pad_width {
+                dispatch_float_error_flags(flags, "cast")?;
+                dispatch_float_error_flags(flags, "cast")?;
+            }
+            scalar
+        } else {
+            Self::new(vec![1], vec![constant], self.dtype)?
+        };
+        let out_count = element_count(&out_shape).map_err(UFuncError::Shape)?;
+        let mut values = try_filled_f64(out_count, scalar.values[0], "pad")?;
+        if self.dtype.is_complex() {
+            for pair in values.as_chunks_mut::<2>().0 {
+                pair[1] = 0.0;
+            }
         }
-        let out_shape: Vec<usize> = self
-            .shape
-            .iter()
-            .zip(pad_width)
-            .map(|(&s, &(b, a))| {
-                s.checked_add(b)
-                    .and_then(|x| x.checked_add(a))
-                    .ok_or(UFuncError::Shape(fnp_ndarray::ShapeError::Overflow))
-            })
-            .collect::<Result<_, _>>()?;
-        let out_count = fnp_ndarray::element_count(&out_shape).map_err(UFuncError::Shape)?;
-        let src_strides = c_strides_elems(&self.shape);
-        let out_strides = c_strides_elems(&out_shape);
-        let mut values = vec![constant; out_count];
-        let mut sidecar_vals = self.constant_integer_sidecar(constant, out_count);
 
-        let src_count: usize =
-            fnp_ndarray::element_count(&self.shape).map_err(UFuncError::Shape)?;
-        let pad_before: Vec<usize> = pad_width.iter().map(|&(b, _)| b).collect();
-
-        if ndim >= 1 && src_count > 0 {
-            // Fast path: scatter contiguous source rows into the constant-filled
-            // output, parallel across output rows (see pad_constant_scatter_rows).
-            Self::pad_constant_scatter_rows(
-                &mut values,
-                &self.values,
-                &out_shape,
-                &self.shape,
-                &pad_before,
-            );
-            if let Some(ref mut sidecar) = sidecar_vals {
-                match (sidecar, &self.integer_sidecar) {
-                    (IntegerSidecar::I64(v_out), Some(IntegerSidecar::I64(v_in))) => {
-                        Self::pad_constant_scatter_rows(
-                            v_out,
-                            v_in,
-                            &out_shape,
-                            &self.shape,
-                            &pad_before,
-                        );
-                    }
-                    (IntegerSidecar::U64(v_out), Some(IntegerSidecar::U64(v_in))) => {
-                        Self::pad_constant_scatter_rows(
-                            v_out,
-                            v_in,
-                            &out_shape,
-                            &self.shape,
-                            &pad_before,
-                        );
-                    }
-                    _ => {}
-                }
+        // Either the original data or the cast padding value can require an
+        // exact sidecar (e.g. padding uint64 with -1.0 gives u64::MAX).
+        let source_sidecar = if source.has_integer_sidecar() || scalar.has_integer_sidecar() {
+            if matches!(self.dtype, DType::DateTime64 | DType::TimeDelta64) {
+                source
+                    .astype(DType::I64)
+                    .synthesized_integer_sidecar("pad")?
+            } else {
+                source.synthesized_integer_sidecar("pad")?
             }
         } else {
-            // 0-d / empty-source fallback: per-element coordinate decomposition.
-            for flat in 0..src_count {
-                let mut remainder = flat;
-                let mut out_flat = 0;
-                for d in 0..ndim {
-                    let idx = remainder / src_strides[d];
-                    remainder %= src_strides[d];
-                    out_flat += (idx + pad_width[d].0) * out_strides[d];
+            None
+        };
+        let mut integer_sidecar = match &source_sidecar {
+            Some(IntegerSidecar::I64(_)) => {
+                let Some(IntegerSidecar::I64(value)) = scalar.synthesized_integer_sidecar("pad")?
+                else {
+                    unreachable!("padding constant and source have the same dtype");
+                };
+                Some(IntegerSidecar::I64(vec![value[0]; out_count]))
+            }
+            Some(IntegerSidecar::U64(_)) => {
+                let Some(IntegerSidecar::U64(value)) = scalar.synthesized_integer_sidecar("pad")?
+                else {
+                    unreachable!("padding constant and source have the same dtype");
+                };
+                Some(IntegerSidecar::U64(vec![value[0]; out_count]))
+            }
+            None => None,
+        };
+
+        if !source.values.is_empty() {
+            let pad_before: Vec<usize> = widths.iter().map(|&(before, _)| before).collect();
+            // The complex storage axis has width (0, 0), so whole rows always
+            // retain both components while real arrays retain their fast path.
+            Self::pad_constant_scatter_rows(
+                &mut values,
+                &source.values,
+                &out_shape,
+                &source.shape,
+                &pad_before,
+            );
+            match (&mut integer_sidecar, &source_sidecar) {
+                (Some(IntegerSidecar::I64(output)), Some(IntegerSidecar::I64(input))) => {
+                    Self::pad_constant_scatter_rows(
+                        output,
+                        input,
+                        &out_shape,
+                        &source.shape,
+                        &pad_before,
+                    );
                 }
-                values[out_flat] = self.values[flat];
-                if let Some(ref mut sidecar) = sidecar_vals {
-                    match (sidecar, &self.integer_sidecar) {
-                        (IntegerSidecar::I64(v_out), Some(IntegerSidecar::I64(v_in))) => {
-                            v_out[out_flat] = v_in[flat];
-                        }
-                        (IntegerSidecar::U64(v_out), Some(IntegerSidecar::U64(v_in))) => {
-                            v_out[out_flat] = v_in[flat];
-                        }
-                        _ => {}
-                    }
+                (Some(IntegerSidecar::U64(output)), Some(IntegerSidecar::U64(input))) => {
+                    Self::pad_constant_scatter_rows(
+                        output,
+                        input,
+                        &out_shape,
+                        &source.shape,
+                        &pad_before,
+                    );
                 }
+                _ => {}
             }
         }
         Ok(Self {
             shape: out_shape,
             values,
             dtype: self.dtype,
-            integer_sidecar: sidecar_vals,
+            integer_sidecar,
         })
     }
 
     /// Pad an array with edge values (np.pad with mode='edge').
     pub fn pad_edge(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
-        let ndim = self.shape.len();
-        if pad_width.len() != ndim {
-            return Err(UFuncError::Msg(format!(
-                "pad_edge: pad_width length {} != ndim {}",
-                pad_width.len(),
-                ndim
-            )));
-        }
-        for (d, (&s, &(b, a))) in self.shape.iter().zip(pad_width).enumerate() {
-            if s == 0 && (b > 0 || a > 0) {
+        self.pad_gather_mode(pad_width, "edge")
+    }
+
+    /// Pad an array with wrapped values (np.pad with mode='wrap').
+    pub fn pad_wrap(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
+        self.pad_gather_mode(pad_width, "wrap")
+    }
+
+    /// Pad an array with reflected values (np.pad with mode='reflect').
+    /// Reflects without duplicating the edge value.
+    pub fn pad_reflect(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
+        self.pad_gather_mode(pad_width, "reflect")
+    }
+
+    /// Pad an array with symmetric reflection (np.pad with mode='symmetric').
+    /// Reflects including the edge value.
+    pub fn pad_symmetric(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
+        self.pad_gather_mode(pad_width, "symmetric")
+    }
+
+    fn pad_gather_mode(
+        &self,
+        pad_width: &[(usize, usize)],
+        mode: &str,
+    ) -> Result<Self, UFuncError> {
+        let context = format!("pad_{mode}");
+        let (out_shape, widths) = self.padding_layout(pad_width, &context)?;
+        for (axis, (&dim, &(before, after))) in self.shape.iter().zip(&widths).enumerate() {
+            if dim == 0 && (before > 0 || after > 0) {
                 return Err(UFuncError::Msg(format!(
-                    "pad_edge: axis {d} has size {s}, cannot extend"
+                    "{context}: axis {axis} has size 0, cannot extend"
                 )));
             }
         }
-        let out_shape: Vec<usize> = self
-            .shape
+        let source = self.padding_source()?;
+        if pad_width.is_empty() {
+            return Ok(source.into_owned());
+        }
+        // Empty arrays can retain very large unpadded axes. Do not allocate
+        // maps or compute nonempty strides for an output with no elements.
+        if out_shape.contains(&0) {
+            return Ok(Self {
+                shape: out_shape,
+                values: Vec::new(),
+                dtype: self.dtype,
+                integer_sidecar: source.reindexed_integer_sidecar(&[]),
+            });
+        }
+        let src_strides = c_strides_elems(&source.shape);
+        let axis_maps: Vec<Vec<usize>> = out_shape
             .iter()
-            .zip(pad_width)
-            .map(|(&s, &(b, a))| {
-                s.checked_add(b)
-                    .and_then(|x| x.checked_add(a))
-                    .ok_or(UFuncError::Shape(fnp_ndarray::ShapeError::Overflow))
-            })
-            .collect::<Result<_, _>>()?;
-        fnp_ndarray::element_count(&out_shape).map_err(UFuncError::Shape)?;
-        let src_strides = c_strides_elems(&self.shape);
-        let axis_maps: Vec<Vec<usize>> = (0..ndim)
-            .map(|d| {
-                let before = pad_width[d].0;
-                let s = self.shape[d];
-                (0..out_shape[d])
-                    .map(|out_idx| {
-                        if out_idx < before {
-                            0
-                        } else if out_idx >= before + s {
-                            s.saturating_sub(1)
-                        } else {
-                            out_idx - before
+            .enumerate()
+            .map(|(axis, &output_dim)| {
+                let before = widths[axis].0;
+                let dim = source.shape[axis];
+                // Nonempty physical output fits in isize bytes, so the
+                // differences and reflection periods below are representable.
+                (0..output_dim)
+                    .map(|index| {
+                        let shifted = index as isize - before as isize;
+                        match mode {
+                            "edge" => index.saturating_sub(before).min(dim - 1),
+                            "wrap" => shifted.rem_euclid(dim as isize) as usize,
+                            "reflect" => reflect_index(shifted, dim),
+                            "symmetric" => symmetric_index(shifted, dim),
+                            _ => unreachable!("padding mode is selected by a public method"),
                         }
                     })
                     .collect()
             })
             .collect();
         let (values, source_indices) =
-            Self::pad_gather_by_axis_maps(&self.values, &src_strides, &out_shape, &axis_maps);
+            Self::pad_gather_by_axis_maps(&source.values, &src_strides, &out_shape, &axis_maps)?;
         Ok(Self {
             shape: out_shape,
             values,
             dtype: self.dtype,
-            integer_sidecar: self.reindexed_integer_sidecar(&source_indices),
-        })
-    }
-
-    /// Pad an array with wrapped values (np.pad with mode='wrap').
-    pub fn pad_wrap(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
-        let ndim = self.shape.len();
-        if pad_width.len() != ndim {
-            return Err(UFuncError::Msg(format!(
-                "pad_wrap: pad_width length {} != ndim {}",
-                pad_width.len(),
-                ndim
-            )));
-        }
-        for (d, (&s, &(b, a))) in self.shape.iter().zip(pad_width).enumerate() {
-            if s == 0 && (b > 0 || a > 0) {
-                return Err(UFuncError::Msg(format!(
-                    "pad_wrap: axis {d} has size 0, cannot wrap"
-                )));
-            }
-        }
-        let out_shape: Vec<usize> = self
-            .shape
-            .iter()
-            .zip(pad_width)
-            .map(|(&s, &(b, a))| {
-                s.checked_add(b)
-                    .and_then(|x| x.checked_add(a))
-                    .ok_or(UFuncError::Shape(fnp_ndarray::ShapeError::Overflow))
-            })
-            .collect::<Result<_, _>>()?;
-        fnp_ndarray::element_count(&out_shape).map_err(UFuncError::Shape)?;
-        let src_strides = c_strides_elems(&self.shape);
-        let axis_maps: Vec<Vec<usize>> = (0..ndim)
-            .map(|d| {
-                let pad_isize = isize::try_from(pad_width[d].0).unwrap_or(isize::MAX);
-                let dim_isize = isize::try_from(self.shape[d]).unwrap_or(isize::MAX);
-                (0..out_shape[d])
-                    .map(|out_idx| {
-                        let out_isize = isize::try_from(out_idx).unwrap_or(isize::MAX);
-                        let shifted = out_isize.saturating_sub(pad_isize);
-                        shifted.rem_euclid(dim_isize) as usize
-                    })
-                    .collect()
-            })
-            .collect();
-        let (values, source_indices) =
-            Self::pad_gather_by_axis_maps(&self.values, &src_strides, &out_shape, &axis_maps);
-        Ok(Self {
-            shape: out_shape,
-            values,
-            dtype: self.dtype,
-            integer_sidecar: self.reindexed_integer_sidecar(&source_indices),
-        })
-    }
-
-    /// Pad an array with reflected values (np.pad with mode='reflect').
-    /// Reflects without duplicating the edge value.
-    pub fn pad_reflect(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
-        let ndim = self.shape.len();
-        if pad_width.len() != ndim {
-            return Err(UFuncError::Msg(format!(
-                "pad_reflect: pad_width length {} != ndim {}",
-                pad_width.len(),
-                ndim
-            )));
-        }
-        for (d, (&s, &(b, a))) in self.shape.iter().zip(pad_width).enumerate() {
-            if s <= 1 && (b > 0 || a > 0) {
-                return Err(UFuncError::Msg(format!(
-                    "pad_reflect: axis {d} has size {s}, cannot reflect"
-                )));
-            }
-        }
-        let out_shape: Vec<usize> = self
-            .shape
-            .iter()
-            .zip(pad_width)
-            .map(|(&s, &(b, a))| {
-                s.checked_add(b)
-                    .and_then(|x| x.checked_add(a))
-                    .ok_or(UFuncError::Shape(fnp_ndarray::ShapeError::Overflow))
-            })
-            .collect::<Result<_, _>>()?;
-        fnp_ndarray::element_count(&out_shape).map_err(UFuncError::Shape)?;
-        let src_strides = c_strides_elems(&self.shape);
-        let axis_maps: Vec<Vec<usize>> = (0..ndim)
-            .map(|d| {
-                let before = pad_width[d].0 as isize;
-                let s = self.shape[d];
-                (0..out_shape[d])
-                    .map(|out_idx| reflect_index(out_idx as isize - before, s))
-                    .collect()
-            })
-            .collect();
-        let (values, source_indices) =
-            Self::pad_gather_by_axis_maps(&self.values, &src_strides, &out_shape, &axis_maps);
-        Ok(Self {
-            shape: out_shape,
-            values,
-            dtype: self.dtype,
-            integer_sidecar: self.reindexed_integer_sidecar(&source_indices),
-        })
-    }
-
-    /// Pad an array with symmetric reflection (np.pad with mode='symmetric').
-    /// Reflects including the edge value.
-    pub fn pad_symmetric(&self, pad_width: &[(usize, usize)]) -> Result<Self, UFuncError> {
-        let ndim = self.shape.len();
-        if pad_width.len() != ndim {
-            return Err(UFuncError::Msg(format!(
-                "pad_symmetric: pad_width length {} != ndim {}",
-                pad_width.len(),
-                ndim
-            )));
-        }
-        for (d, (&s, &(b, a))) in self.shape.iter().zip(pad_width).enumerate() {
-            if s == 0 && (b > 0 || a > 0) {
-                return Err(UFuncError::Msg(format!(
-                    "pad_symmetric: axis {d} has size {s}, cannot reflect"
-                )));
-            }
-        }
-        let out_shape: Vec<usize> = self
-            .shape
-            .iter()
-            .zip(pad_width)
-            .map(|(&s, &(b, a))| {
-                s.checked_add(b)
-                    .and_then(|x| x.checked_add(a))
-                    .ok_or(UFuncError::Shape(fnp_ndarray::ShapeError::Overflow))
-            })
-            .collect::<Result<_, _>>()?;
-        fnp_ndarray::element_count(&out_shape).map_err(UFuncError::Shape)?;
-        let src_strides = c_strides_elems(&self.shape);
-        let axis_maps: Vec<Vec<usize>> = (0..ndim)
-            .map(|d| {
-                let before = pad_width[d].0 as isize;
-                let s = self.shape[d];
-                (0..out_shape[d])
-                    .map(|out_idx| symmetric_index(out_idx as isize - before, s))
-                    .collect()
-            })
-            .collect();
-        let (values, source_indices) =
-            Self::pad_gather_by_axis_maps(&self.values, &src_strides, &out_shape, &axis_maps);
-        Ok(Self {
-            shape: out_shape,
-            values,
-            dtype: self.dtype,
-            integer_sidecar: self.reindexed_integer_sidecar(&source_indices),
+            integer_sidecar: source.reindexed_integer_sidecar(&source_indices),
         })
     }
 
@@ -65473,25 +65408,27 @@ print(json.dumps(np.asarray(result).reshape(-1).view(np.uint64).tolist()))
     }
 
     #[test]
-    fn pad_rejects_fractional_i64_constant() {
+    fn pad_truncates_fractional_i64_constant_without_losing_source_bits() {
         let large_val = (1_i64 << 53) + 7;
         let arr = UFuncArray::from_storage(vec![1], ArrayStorage::I64(vec![large_val]))
             .expect("from_storage");
-        let err = arr
-            .pad(&[(1, 1)], 1.5)
-            .expect_err("pad must reject fractional integer constants");
-        assert!(matches!(err, UFuncError::Msg(message) if message.contains("pad")));
+        let padded = arr.pad(&[(1, 1)], 1.5).expect("pad");
+        assert_eq!(
+            padded.to_storage().expect("to_storage"),
+            ArrayStorage::I64(vec![1, large_val, 1])
+        );
     }
 
     #[test]
-    fn pad_rejects_negative_u64_constant() {
+    fn pad_wraps_negative_u64_constant_without_losing_source_bits() {
         let large_val = (1_u64 << 53) + 42;
         let arr = UFuncArray::from_storage(vec![1], ArrayStorage::U64(vec![large_val]))
             .expect("from_storage");
-        let err = arr
-            .pad(&[(1, 1)], -1.0)
-            .expect_err("pad must reject negative u64 constants");
-        assert!(matches!(err, UFuncError::Msg(message) if message.contains("pad")));
+        let padded = arr.pad(&[(1, 1)], -1.0).expect("pad");
+        assert_eq!(
+            padded.to_storage().expect("to_storage"),
+            ArrayStorage::U64(vec![u64::MAX, large_val, u64::MAX])
+        );
     }
 
     #[test]

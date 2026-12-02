@@ -2,7 +2,10 @@
 
 use fnp_dtype::{ArrayStorage, DType};
 use fnp_ndarray::ShapeError;
-use fnp_ufunc::{MaskedArray, UFuncArray, UFuncError};
+use fnp_ufunc::{
+    FloatErrorKind, FloatErrorMode, MaskedArray, UFuncArray, UFuncError, errstate,
+    take_float_error_events,
+};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
 
@@ -42,6 +45,8 @@ fn dtype_name(dtype: DType) -> &'static str {
         DType::F64 => "float64",
         DType::Complex64 => "complex64",
         DType::Complex128 => "complex128",
+        DType::DateTime64 => "datetime64[ns]",
+        DType::TimeDelta64 => "timedelta64[ns]",
         _ => panic!("unsupported oracle dtype"),
     }
 }
@@ -59,8 +64,17 @@ fn oracle_input(array: &UFuncArray) -> Value {
                 .map(|parts| [parts[0].to_string(), parts[1].to_string()])
                 .collect::<Vec<_>>()
         )
-    } else if array.dtype().is_integer() || array.dtype() == DType::Bool {
-        let storage = array.to_storage().unwrap();
+    } else if array.dtype().is_integer()
+        || matches!(
+            array.dtype(),
+            DType::Bool | DType::DateTime64 | DType::TimeDelta64
+        )
+    {
+        let storage = if matches!(array.dtype(), DType::DateTime64 | DType::TimeDelta64) {
+            array.astype(DType::I64).to_storage().unwrap()
+        } else {
+            array.to_storage().unwrap()
+        };
         json!(
             (0..storage.len())
                 .map(|index| storage.get_i128(index).unwrap().to_string())
@@ -119,7 +133,7 @@ def load(item):
         array.real = [float(pair[0]) for pair in item['values']]
         array.imag = [float(pair[1]) for pair in item['values']]
     else:
-        convert = int if dtype.kind in 'biu' else float
+        convert = int if dtype.kind in 'biuMm' else float
         array = np.array([convert(value) for value in item['values']], dtype=dtype)
     return array.reshape(item['shape'])
 
@@ -163,6 +177,13 @@ for case in data['cases']:
             result = np.resize(array, args['shape'])
         elif op == 'roll':
             result = np.roll(array, args['shift'], axis=args['axis'])
+        elif op == 'pad':
+            width = args['width'] if array.ndim else 0
+            options = dict(mode=args['mode'])
+            if args['mode'] == 'constant':
+                options['constant_values'] = float(args['constant'])
+            with np.errstate(all=args.get('errors', 'ignore')):
+                result = np.pad(array, width, **options)
         elif op in ('fliplr', 'flipud'):
             result = getattr(np, op)(array)
         elif op == 'rot90':
@@ -187,9 +208,10 @@ for case in data['cases']:
             parts = result.astype(np.float64).ravel()
         rows.append(dict(shape=list(result.shape), dtype=str(result.dtype),
                          bits=parts.view(np.uint64).tolist(),
-                         integers=[str(int(value)) for value in result.flat]
-                             if result.dtype.kind in 'biu' else None))
-    except (IndexError, TypeError, ValueError, OverflowError) as error:
+                         integers=[str(int(value)) for value in
+                                   (result.astype(np.int64) if result.dtype.kind in 'Mm' else result).flat]
+                             if result.dtype.kind in 'biuMm' else None))
+    except (IndexError, TypeError, ValueError, OverflowError, FloatingPointError) as error:
         rows.append(dict(error=type(error).__name__, message=str(error)))
 print(json.dumps(rows))
 "#;
@@ -236,8 +258,17 @@ print(json.dumps(rows))
                 expected["dtype"],
                 "{case}: dtype"
             );
-            if actual.dtype().is_integer() || actual.dtype() == DType::Bool {
-                let storage = actual.to_storage().unwrap();
+            if actual.dtype().is_integer()
+                || matches!(
+                    actual.dtype(),
+                    DType::Bool | DType::DateTime64 | DType::TimeDelta64
+                )
+            {
+                let storage = if matches!(actual.dtype(), DType::DateTime64 | DType::TimeDelta64) {
+                    actual.astype(DType::I64).to_storage().unwrap()
+                } else {
+                    actual.to_storage().unwrap()
+                };
                 let integers = (0..storage.len())
                     .map(|index| storage.get_i128(index).unwrap().to_string())
                     .collect::<Vec<_>>();
@@ -1434,6 +1465,356 @@ fn flips_and_rotations_preserve_exact_integer_sidecars() {
                 json!({"k": k, "axes": [0, 1]}),
                 array.rot90(k),
             );
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+fn padding(
+    array: &UFuncArray,
+    width: &[(usize, usize)],
+    mode: &str,
+) -> Result<UFuncArray, UFuncError> {
+    match mode {
+        "edge" => array.pad_edge(width),
+        "wrap" => array.pad_wrap(width),
+        "reflect" => array.pad_reflect(width),
+        "symmetric" => array.pad_symmetric(width),
+        _ => unreachable!("gather padding mode"),
+    }
+}
+
+#[test]
+fn complex_padding_matches_numpy_on_logical_axes() {
+    let shapes: &[&[usize]] = &[
+        &[],
+        &[0],
+        &[1],
+        &[3],
+        &[11],
+        &[2, 3],
+        &[1, 3],
+        &[2, 1, 3],
+        &[2, 0, 3],
+    ];
+    let mut batch = OracleBatch::default();
+    for dtype in [DType::Complex64, DType::Complex128] {
+        for &shape in shapes {
+            let array = complex(shape, dtype);
+            let input = batch.input(&array);
+            for width in [
+                vec![(0, 0); shape.len()],
+                (0..shape.len()).map(|axis| (axis + 1, axis + 2)).collect(),
+                vec![(7, 5); shape.len()],
+            ] {
+                for mode in ["edge", "wrap", "reflect", "symmetric"] {
+                    batch.case(
+                        input,
+                        "pad",
+                        json!({"mode": mode, "width": width}),
+                        padding(&array, &width, mode),
+                    );
+                }
+                for constant in [0.0, -0.0, 1.0 + 2.0_f64.powi(-24), -2.75, f64::NAN] {
+                    batch.case(
+                        input,
+                        "pad",
+                        json!({"mode": "constant", "width": width,
+                               "constant": constant.to_string()}),
+                        array.pad(&width, constant),
+                    );
+                }
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn padding_preserves_typed_values_and_casts_constants_like_numpy() {
+    let mut batch = OracleBatch::default();
+    let mut arrays = Vec::new();
+    for dtype in [
+        DType::Bool,
+        DType::I8,
+        DType::I16,
+        DType::I32,
+        DType::I64,
+        DType::U8,
+        DType::U16,
+        DType::U32,
+        DType::U64,
+        DType::F16,
+        DType::F32,
+        DType::F64,
+    ] {
+        // Raw narrow working cells must be observed at the declared source
+        // precision, including Boolean truth and float rounding.
+        let values = if dtype.is_integer() {
+            vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+        } else {
+            vec![0.0, -0.0, 1.0 + 2.0_f64.powi(-24), -1.125, 1e-50, 2.75]
+        };
+        arrays.push(UFuncArray::new(vec![2, 3], values, dtype).unwrap());
+    }
+    arrays.push(
+        UFuncArray::from_storage(
+            vec![2, 3],
+            ArrayStorage::I64(vec![i64::MIN, i64::MAX, (1_i64 << 53) + 1, -1, 0, 1]),
+        )
+        .unwrap(),
+    );
+    arrays.push(
+        UFuncArray::from_storage(
+            vec![2, 3],
+            ArrayStorage::U64(vec![u64::MAX, u64::MAX - 1, (1_u64 << 63) + 1, 0, 1, 2]),
+        )
+        .unwrap(),
+    );
+    for array in arrays {
+        let input = batch.input(&array);
+        for width in [vec![(0, 0), (0, 0)], vec![(2, 1), (7, 5)]] {
+            for mode in ["edge", "wrap", "reflect", "symmetric"] {
+                batch.case(
+                    input,
+                    "pad",
+                    json!({"mode": mode, "width": width}),
+                    padding(&array, &width, mode),
+                );
+            }
+            for constant in [
+                0.0,
+                -0.0,
+                1.5,
+                -1.0,
+                1.0 + 2.0_f64.powi(-24),
+                256.0,
+                2.0_f64.powi(63),
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                batch.case(
+                    input,
+                    "pad",
+                    json!({"mode": "constant", "width": width,
+                                  "constant": constant.to_string()}),
+                    array.pad(&width, constant),
+                );
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn padding_preserves_complex_pairs_across_parallel_rows() {
+    let array = complex(&[64, 257], DType::Complex64);
+    let width = [(2, 1), (3, 5)];
+    let mut batch = OracleBatch::default();
+    let input = batch.input(&array);
+    for mode in ["edge", "wrap", "reflect", "symmetric"] {
+        batch.case(
+            input,
+            "pad",
+            json!({"mode": mode, "width": width}),
+            padding(&array, &width, mode),
+        );
+    }
+    batch.case(
+        input,
+        "pad",
+        json!({"mode": "constant", "width": width, "constant": "-3.25"}),
+        array.pad(&width, -3.25),
+    );
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn padding_constant_casts_honor_float_error_policy() {
+    let mut batch = OracleBatch::default();
+    for (dtype, constant, kind) in [
+        (DType::F16, 1e300, FloatErrorKind::Over),
+        (DType::F32, 1e300, FloatErrorKind::Over),
+        (DType::Complex64, 1e300, FloatErrorKind::Over),
+        (DType::F16, 1e-50, FloatErrorKind::Under),
+        (DType::F32, 1e-50, FloatErrorKind::Under),
+        (DType::Complex64, 1e-50, FloatErrorKind::Under),
+        (DType::U8, f64::NAN, FloatErrorKind::Invalid),
+        (DType::U32, f64::INFINITY, FloatErrorKind::Invalid),
+        (DType::U64, f64::INFINITY, FloatErrorKind::Invalid),
+        (DType::DateTime64, f64::NAN, FloatErrorKind::Invalid),
+        (DType::TimeDelta64, f64::INFINITY, FloatErrorKind::Invalid),
+    ] {
+        for shape in [&[][..], &[0][..], &[1][..], &[1, 2][..]] {
+            let array = UFuncArray::from_storage_with_dtype(
+                shape.to_vec(),
+                ArrayStorage::I64(vec![1; shape.iter().product()]),
+                dtype,
+            )
+            .unwrap();
+            let input = batch.input(&array);
+            for width in [vec![(0, 0); shape.len()], vec![(1, 2); shape.len()]] {
+                for mode in [FloatErrorMode::Ignore, FloatErrorMode::Raise] {
+                    let _errors = errstate(Some(mode), None, None, None, None);
+                    let result = array.pad(&width, constant);
+                    if mode == FloatErrorMode::Raise && !shape.is_empty() {
+                        assert!(matches!(&result,
+                            Err(UFuncError::FloatingPoint { kind: actual, detail })
+                                if *actual == kind && detail.ends_with(" in cast")));
+                    }
+                    batch.case(
+                        input,
+                        "pad",
+                        json!({"mode": "constant", "width": width,
+                               "constant": constant.to_string(),
+                               "errors": if mode == FloatErrorMode::Raise { "raise" } else { "ignore" }}),
+                        result,
+                    );
+                }
+                let _errors = errstate(Some(FloatErrorMode::Warn), None, None, None, None);
+                take_float_error_events();
+                array.pad(&width, constant).unwrap();
+                let events = take_float_error_events();
+                assert_eq!(
+                    events.len(),
+                    2 * shape.len(),
+                    "{dtype:?} {shape:?} {width:?}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event.kind == kind && event.op == "cast")
+                );
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn padding_preserves_temporal_ticks_and_nat_constants() {
+    let mut batch = OracleBatch::default();
+    for dtype in [DType::DateTime64, DType::TimeDelta64] {
+        for ticks in [vec![], vec![1, -1], vec![(1_i64 << 53) + 1, i64::MIN, -1]] {
+            let array = UFuncArray::from_storage_with_dtype(
+                vec![ticks.len()],
+                ArrayStorage::I64(ticks),
+                dtype,
+            )
+            .unwrap();
+            let input = batch.input(&array);
+            let width = [(1, 2)];
+            for constant in [
+                1.5,
+                -1.0,
+                2.0_f64.powi(53) + 2.0,
+                f64::NAN,
+                f64::INFINITY,
+                2.0_f64.powi(63),
+            ] {
+                let _errors = errstate(Some(FloatErrorMode::Ignore), None, None, None, None);
+                batch.case(
+                    input,
+                    "pad",
+                    json!({"mode": "constant", "width": width,
+                                  "constant": constant.to_string()}),
+                    array.pad(&width, constant),
+                );
+            }
+            for mode in ["edge", "wrap", "reflect", "symmetric"] {
+                batch.case(
+                    input,
+                    "pad",
+                    json!({"mode": mode, "width": width}),
+                    padding(&array, &width, mode),
+                );
+            }
+        }
+    }
+    batch.assert_matches_numpy();
+}
+
+#[test]
+fn padding_rejects_invalid_layouts_and_handles_empty_and_singleton_axes() {
+    for malformed in [
+        UFuncArray::new(vec![], vec![1.0], DType::Complex128).unwrap(),
+        UFuncArray::new(vec![2, 3], vec![1.0; 6], DType::Complex64).unwrap(),
+        UFuncArray::new(vec![0, 1], vec![], DType::Complex128).unwrap(),
+    ] {
+        assert!(malformed.pad(&[], 0.0).is_err());
+        for mode in ["edge", "wrap", "reflect", "symmetric"] {
+            assert!(padding(&malformed, &[], mode).is_err());
+        }
+    }
+    let array = complex(&[1], DType::Complex128);
+    let max_cells = isize::MAX as usize / std::mem::size_of::<[f64; 2]>();
+    for width in [[(0, max_cells)], [(usize::MAX, 1)]] {
+        assert!(matches!(
+            array.pad(&width, 0.0),
+            Err(UFuncError::Shape(ShapeError::Overflow))
+        ));
+        for mode in ["edge", "wrap", "reflect", "symmetric"] {
+            assert!(matches!(
+                padding(&array, &width, mode),
+                Err(UFuncError::Shape(ShapeError::Overflow))
+            ));
+        }
+    }
+    assert!(array.pad(&[(1, 1), (0, 0)], 0.0).is_err());
+    for dtype in [
+        DType::I64,
+        DType::U64,
+        DType::DateTime64,
+        DType::TimeDelta64,
+    ] {
+        let raw = UFuncArray::new(vec![1], vec![1.5], dtype).unwrap();
+        assert!(raw.pad(&[(1, 1)], 0.0).is_err());
+        for mode in ["edge", "wrap", "reflect", "symmetric"] {
+            assert!(padding(&raw, &[(1, 1)], mode).is_err());
+        }
+    }
+    let empty =
+        UFuncArray::from_storage(vec![0, usize::MAX], ArrayStorage::Complex128(vec![])).unwrap();
+    for mode in ["edge", "wrap", "reflect", "symmetric"] {
+        let result = padding(&empty, &[(0, 0), (0, 0)], mode).unwrap();
+        assert_eq!(result.shape(), &[0, usize::MAX, 2]);
+        assert!(result.values().is_empty());
+    }
+    let result = empty.pad(&[(0, 0), (0, 0)], 2.5).unwrap();
+    assert_eq!(result.shape(), &[0, usize::MAX, 2]);
+    assert!(result.values().is_empty());
+
+    let mut batch = OracleBatch::default();
+    for dtype in [DType::F32, DType::Complex128] {
+        for shape in [&[1][..], &[0, 2][..], &[2, 0][..]] {
+            let array = if dtype.is_complex() {
+                complex(shape, dtype)
+            } else {
+                UFuncArray::new(shape.to_vec(), vec![3.5; shape.iter().product()], dtype).unwrap()
+            };
+            let input = batch.input(&array);
+            for width in [
+                vec![(2, 3); shape.len()],
+                shape
+                    .iter()
+                    .map(|&dim| if dim == 0 { (0, 0) } else { (2, 3) })
+                    .collect(),
+            ] {
+                for mode in ["edge", "wrap", "reflect", "symmetric"] {
+                    batch.case(
+                        input,
+                        "pad",
+                        json!({"mode": mode, "width": width}),
+                        padding(&array, &width, mode),
+                    );
+                }
+                batch.case(
+                    input,
+                    "pad",
+                    json!({"mode": "constant", "width": width, "constant": "2.5"}),
+                    array.pad(&width, 2.5),
+                );
+            }
         }
     }
     batch.assert_matches_numpy();
