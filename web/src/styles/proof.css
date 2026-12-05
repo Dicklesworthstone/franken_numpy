@@ -1,0 +1,448 @@
+/* ---------- Four layers: plant a bug ---------- */
+.layers {
+  display: grid;
+  gap: 1.3rem;
+}
+.bugs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.layers .preset:hover,
+.layers .preset[aria-pressed="true"] {
+  border-color: var(--chapter);
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+}
+.layer-list {
+  display: grid;
+  gap: 0.6rem;
+}
+@media (min-width: 900px) {
+  .layer-list {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+.layer-list li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 1rem 1.05rem 1.1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+  transition:
+    border-color 0.45s var(--ease),
+    background-color 0.45s var(--ease),
+    opacity 0.45s var(--ease);
+}
+.layer-list b {
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.layer-list p {
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.verdict-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  align-self: flex-start;
+  margin-top: auto;
+  padding: 0.25rem 0.7rem 0.25rem 0.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font-size: 0.8rem;
+  font-weight: 650;
+  color: var(--faint);
+}
+.verdict-chip svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.layer-list li.passed {
+  opacity: 0.62;
+}
+.layer-list li.caught {
+  border-color: color-mix(in srgb, var(--ok) 60%, transparent);
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 25%, transparent) inset;
+}
+.layer-list li.caught .verdict-chip {
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+/* The bug passes down the layers in order: each verdict lands a beat after the last. */
+@media (prefers-reduced-motion: no-preference) {
+  .fig.run .layer-list li {
+    animation: layer-in 0.5s var(--ease) both;
+    animation-delay: calc(var(--i, 0) * 0.14s);
+  }
+  .fig.run .layer-list li.caught .verdict-chip {
+    animation: chip-in 0.6s var(--ease) both;
+    animation-delay: calc(var(--i, 0) * 0.14s + 0.18s);
+  }
+}
+@keyframes layer-in {
+  from {
+    opacity: 0.25;
+    transform: translateY(6px);
+  }
+}
+@keyframes chip-in {
+  from {
+    transform: scale(0.8);
+    opacity: 0;
+  }
+}
+.bug-note {
+  min-height: 3.2em;
+  font-size: 0.95rem;
+  line-height: 1.6;
+  color: var(--soft);
+}
+.bug-note b {
+  color: #fff;
+}
+
+/* ---------- Nine gates: a chain, and one gate beside it ---------- */
+.pipe {
+  display: grid;
+  gap: 1.3rem;
+}
+.pipe-nodes {
+  position: relative;
+  display: grid;
+  gap: 0.9rem;
+}
+.pipe-node {
+  position: relative;
+}
+.pipe-node button {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  height: 100%;
+  min-height: 3.4rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  /* Heavier gates sit on a slightly stronger tint, cheapest to heaviest. */
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) calc(var(--i) * 1.4% + 3%), transparent), transparent 85%), var(--raise);
+  text-align: left;
+  color: inherit;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s,
+    box-shadow 0.25s;
+}
+.pipe-node .num {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.2rem;
+  height: 2.2rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 45%, transparent);
+  border-radius: 0.6rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--chapter);
+}
+.pipe-node b {
+  font-size: 0.88rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--soft);
+}
+.pipe-node button:hover {
+  border-color: color-mix(in srgb, var(--chapter) 55%, transparent);
+}
+.pipe-node button[aria-pressed="true"] {
+  border-color: var(--chapter);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--chapter) 18%, transparent), 0 10px 30px -12px color-mix(in srgb, var(--chapter) 60%, transparent);
+}
+.pipe-node button[aria-pressed="true"] .num {
+  background: var(--chapter);
+  color: #120c22;
+}
+.pipe-node button[aria-pressed="true"] b {
+  color: #fff;
+}
+.pipe-node.beside button {
+  border-style: dashed;
+}
+/* The chain: an arrow from each of G1 to G7 into the next. */
+.pipe-node:not(.beside):not(:nth-child(8))::after {
+  content: "";
+  position: absolute;
+  left: 1.9rem;
+  bottom: -0.85rem;
+  width: 1px;
+  height: 0.8rem;
+  background: color-mix(in srgb, var(--chapter) 50%, transparent);
+}
+.pipe-detail {
+  min-height: 6.2rem;
+  padding: 1.1rem 1.25rem 1.2rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 30%, var(--line));
+  border-radius: 1rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) 7%, transparent), transparent);
+}
+.gd-id {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.gd-id .num {
+  font-size: 0.8rem;
+  color: var(--chapter);
+}
+.gd-runs {
+  margin-top: 0.4rem;
+  max-width: 52rem;
+  font-size: 0.95rem;
+  line-height: 1.6;
+  color: var(--soft);
+}
+.js .gd:not(.on) {
+  display: none;
+}
+html:not(.js) .gd + .gd {
+  margin-top: 1rem;
+}
+.pn-note {
+  font: 500 0.72rem/1.3 var(--mono);
+  color: var(--faint);
+}
+@media (max-width: 899px) {
+  /* Two short columns, numbered in order, so a gate's text sits close under the one pressed;
+     G9 runs the full width beneath, set apart from the chain. */
+  .pipe-nodes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+  .pipe-node:not(.beside):not(:nth-child(8))::after {
+    content: none;
+  }
+  .pipe-node button {
+    min-height: 3rem;
+    gap: 0.6rem;
+    padding: 0.5rem 0.6rem;
+  }
+  .pipe-node .num {
+    width: 1.9rem;
+    height: 1.9rem;
+    font-size: 0.74rem;
+  }
+  .pipe-node b {
+    font-size: 0.82rem;
+  }
+  .pipe-node.beside {
+    grid-column: 1 / -1;
+    margin-top: 0.3rem;
+  }
+  .pipe-node.beside button {
+    flex-wrap: wrap;
+  }
+  .pipe-node.beside .pn-note {
+    flex-basis: 100%;
+    padding-left: 2.5rem;
+    margin-top: -0.4rem;
+  }
+}
+@media (min-width: 900px) {
+  /* G1 to G8 across, G9 under G1: it starts when G1 passes, beside the chain. */
+  .pipe-nodes {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 1.6rem 0.9rem;
+  }
+  .pipe-node button {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.55rem;
+    padding: 0.8rem 0.8rem 0.9rem;
+  }
+  .pipe-node:not(.beside):not(:nth-child(8))::after {
+    left: auto;
+    right: -0.9rem;
+    top: 1.9rem;
+    bottom: auto;
+    width: 0.9rem;
+    height: 1px;
+  }
+  .pipe-node.beside {
+    grid-column: 1 / span 3;
+    grid-row: 2;
+  }
+  .pipe-node.beside .pn-note {
+    margin-left: auto;
+  }
+  .pipe-node.beside::before {
+    content: "";
+    position: absolute;
+    left: 1.9rem;
+    top: -1.6rem;
+    width: 1px;
+    height: 1.6rem;
+    border-left: 1px dashed color-mix(in srgb, var(--chapter) 55%, transparent);
+  }
+  .pipe-node.beside button {
+    flex-direction: row;
+    align-items: center;
+  }
+}
+
+/* ---------- The divergence ledger ---------- */
+.ledger-sum {
+  display: grid;
+  gap: 0.9rem;
+}
+.ledger-why {
+  display: grid;
+  gap: 0.7rem 1.4rem;
+}
+@media (min-width: 800px) {
+  .ledger-why {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.ledger-why li {
+  padding-left: 0.85rem;
+  border-left: 3px solid var(--k);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.ledger-why b {
+  display: block;
+  margin-bottom: 0.15rem;
+  font-size: 0.92rem;
+  color: #fff;
+}
+.ledger-why .lb-h {
+  --k: #fb7185;
+}
+.ledger-why .lb-r {
+  --k: #c4a7ff;
+}
+.ledger-why .lb-u {
+  --k: #fbbf24;
+}
+.ledger {
+  display: grid;
+  gap: 0.5rem;
+}
+.ledger .row {
+  border: 1px solid var(--line-2);
+  border-radius: 0.95rem;
+  background: rgb(0 0 0 / 0.2);
+  transition: border-color 0.2s;
+}
+.ledger .row.own {
+  --tone: var(--chapter);
+}
+.ledger .row.up {
+  --tone: var(--warn);
+}
+.ledger .row:hover,
+.ledger .row[open] {
+  border-color: color-mix(in srgb, var(--tone) 55%, transparent);
+}
+.ledger summary {
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto;
+  gap: 0.35rem 0.9rem;
+  align-items: center;
+  padding: 0.85rem 1rem 0.85rem 2.2rem;
+  position: relative;
+  cursor: pointer;
+  list-style: none;
+}
+.ledger summary::-webkit-details-marker {
+  display: none;
+}
+.ledger summary::before {
+  content: "";
+  position: absolute;
+  left: 1rem;
+  top: 1.25rem;
+  width: 0.45rem;
+  height: 0.45rem;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+  transition: transform 0.25s var(--ease);
+}
+.ledger .row[open] summary::before {
+  transform: rotate(45deg);
+}
+.ledger summary code {
+  background: none;
+  padding: 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--tone) 60%, #fff);
+  overflow-wrap: anywhere;
+}
+.ledger .disp {
+  justify-self: end;
+  padding: 0.15rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--tone) 40%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--tone) 9%, transparent);
+  font-size: 0.74rem;
+  font-weight: 650;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--tone) 55%, #fff);
+}
+.ledger .what {
+  grid-column: 1 / -1;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.ledger dl {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: 0.6rem 1rem;
+  padding: 0.2rem 1rem 1.1rem 2.2rem;
+  font-size: 0.86rem;
+  line-height: 1.58;
+}
+.ledger dt {
+  font: 500 0.72rem/1.9 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.ledger dd {
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+  .ledger summary {
+    grid-template-columns: 1fr;
+  }
+  .ledger .disp {
+    justify-self: start;
+  }
+  .ledger dl {
+    grid-template-columns: 1fr;
+    gap: 0.15rem;
+    padding-left: 1rem;
+  }
+  .ledger dd + dt {
+    margin-top: 0.6rem;
+  }
+}

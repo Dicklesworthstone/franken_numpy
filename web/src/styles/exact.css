@@ -1,0 +1,422 @@
+/* ---------- Exact: shared ---------- */
+.k-b {
+  --k: #a9b6c6;
+}
+.k-i {
+  --k: #5cc8f2;
+}
+.k-u {
+  --k: #2dd4bf;
+}
+.k-f {
+  --k: #fbbf24;
+}
+.k-c {
+  --k: #c4a7ff;
+}
+.draws-tally,
+.promo-tally,
+.npy-verdict {
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.draws-tally b,
+.promo-tally b,
+.npy-verdict b {
+  font-weight: 650;
+}
+.draws-tally b.all,
+.promo-tally b.all,
+.npy-verdict b.all {
+  color: var(--ok);
+}
+.draws-tally b.some,
+.promo-tally b.some,
+.npy-verdict b.some {
+  color: var(--warn);
+}
+.draws-tally .ms,
+.promo-tally .ms,
+.npy-verdict .ms {
+  display: inline-block;
+  margin-left: 0.4rem;
+  font: 500 0.76rem/1.4 var(--mono);
+  color: var(--faint);
+}
+
+/* ---------- Random streams ---------- */
+.seed-pick {
+  min-width: 0;
+}
+.seed-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.seed-row .preset {
+  font-family: var(--mono);
+  font-weight: 500;
+}
+.seed-field {
+  width: 9.5rem;
+  min-height: 2.4rem;
+  border-radius: 99rem;
+  font-size: 0.86rem;
+}
+.seed-field[data-bad] {
+  border-color: var(--refuse);
+}
+pre.code.call {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.82rem;
+}
+.draws {
+  border-top: 1px solid var(--line-2);
+}
+.draw-row {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr) minmax(0, 1fr) 1.8rem;
+  align-items: center;
+  gap: 0.15rem 1.2rem;
+  padding: 0.5rem 0.4rem;
+  border-bottom: 1px solid var(--line);
+}
+.draws.solo .draw-row {
+  grid-template-columns: 2rem minmax(0, 1fr);
+}
+.draw-head {
+  padding-block: 0.55rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--soft);
+}
+.draw-head small {
+  font-weight: 400;
+  color: var(--faint);
+}
+.draw-row.off {
+  background: rgb(251 113 133 / 0.06);
+}
+.draw-row .idx {
+  font: 500 0.78rem var(--mono);
+  color: var(--faint);
+}
+.draw-row .val {
+  min-width: 0;
+}
+.draw-row .val b {
+  display: block;
+  font: 500 0.94rem/1.35 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+.draw-row .val.theirs b {
+  color: var(--soft);
+}
+.draw-row .bits {
+  display: block;
+  margin-top: 0.1rem;
+  padding: 0;
+  background: none;
+  font: 400 0.74rem/1.3 var(--mono);
+  letter-spacing: 0.05em;
+  color: var(--faint);
+  overflow-wrap: anywhere;
+}
+.draw-row .bits mark {
+  border-radius: 2px;
+  background: rgb(251 113 133 / 0.3);
+  color: #fff;
+}
+.draw-row .who {
+  display: none;
+}
+.draw-row .mark {
+  font-weight: 700;
+  text-align: center;
+  color: var(--ok);
+}
+.draw-row.off .mark {
+  color: var(--refuse);
+}
+@media (max-width: 640px) {
+  .draw-row {
+    grid-template-columns: 1.4rem minmax(0, 1fr) 1.4rem;
+    grid-template-areas: "i a m" ". b m";
+    gap: 0.35rem 0.7rem;
+  }
+  .draws.solo .draw-row {
+    grid-template-columns: 1.4rem minmax(0, 1fr);
+    grid-template-areas: "i a";
+  }
+  .draw-row .idx {
+    grid-area: i;
+    align-self: start;
+    padding-top: 0.15rem;
+  }
+  .draw-row .ours {
+    grid-area: a;
+  }
+  .draw-row .theirs {
+    grid-area: b;
+  }
+  .draw-row .mark {
+    grid-area: m;
+  }
+  .draw-head span:nth-child(3),
+  .draw-head span:nth-child(4) {
+    display: none;
+  }
+  .draw-head {
+    grid-template-columns: 1.4rem minmax(0, 1fr);
+    grid-template-areas: none;
+  }
+  .draws:not(.solo) .draw-row .who {
+    display: inline-block;
+    width: 3.2rem;
+    font: 500 0.68rem var(--mono);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--faint);
+  }
+  .draws:not(.solo) .draw-row .val b {
+    display: inline;
+  }
+  .draws:not(.solo) .draw-row .bits {
+    padding-left: 3.2rem;
+    font-size: 0.7rem;
+  }
+  .draw-row .val b {
+    font-size: 0.86rem;
+  }
+}
+
+/* ---------- Type promotion ---------- */
+.promo {
+  display: grid;
+  gap: 1.6rem 2rem;
+}
+@media (min-width: 1100px) {
+  .promo {
+    grid-template-columns: minmax(0, 1fr) 18.5rem;
+    align-items: start;
+  }
+}
+.promo-table {
+  padding-bottom: 0.3rem;
+}
+.promo-grid {
+  display: grid;
+  grid-template-columns: 2.6rem repeat(var(--n), minmax(2.35rem, 1fr));
+  gap: 3px;
+  min-width: 38rem;
+}
+.promo-grid .corner,
+.promo-grid .ch,
+.promo-grid .rh {
+  display: grid;
+  place-items: center;
+  min-height: 2rem;
+  font: 600 0.72rem var(--mono);
+  color: color-mix(in srgb, var(--k, var(--muted)) 70%, #fff);
+  transition: color 0.15s;
+}
+.promo-grid .corner {
+  color: var(--faint);
+}
+.promo-grid .ch.line,
+.promo-grid .rh.line {
+  color: #fff;
+  text-decoration: underline;
+  text-decoration-color: var(--k);
+  text-underline-offset: 0.3em;
+}
+.promo-grid .cell {
+  min-height: 2.35rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, var(--k) 13%, transparent);
+  font: 500 0.72rem var(--mono);
+  color: color-mix(in srgb, var(--k) 62%, #fff);
+  transition:
+    background-color 0.15s,
+    color 0.15s;
+}
+.promo-grid .cell.line {
+  background: color-mix(in srgb, var(--k) 24%, transparent);
+  color: #fff;
+}
+.promo-grid .cell.on {
+  background: color-mix(in srgb, var(--k) 42%, transparent);
+  color: #fff;
+  box-shadow: 0 0 0 2px #fff;
+}
+.promo-grid .cell.off {
+  border-color: var(--refuse);
+}
+.promo-grid .cell:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 1px;
+  border-radius: 0.4rem;
+}
+.promo-side {
+  display: grid;
+  gap: 1rem;
+  align-content: start;
+}
+.promo-pick {
+  min-height: 9.5rem;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.25);
+}
+.promo-pick .formula {
+  font: 600 1.12rem/1.4 var(--mono);
+  color: #fff;
+}
+.promo-pick .formula .dt {
+  color: color-mix(in srgb, var(--k) 70%, #fff);
+}
+.promo-pick .op {
+  color: var(--faint);
+}
+.promo-pick .agree {
+  margin-top: 0.55rem;
+  font: 500 0.8rem/1.45 var(--mono);
+}
+.promo-pick .agree.yes {
+  color: var(--ok);
+}
+.promo-pick .agree.no {
+  color: var(--refuse);
+}
+.promo-pick .reason {
+  margin-top: 0.55rem;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.promo-names {
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* ---------- .npy bytes ---------- */
+.r-magic {
+  --k: #c4a7ff;
+}
+.r-version {
+  --k: #f2884b;
+}
+.r-hlen {
+  --k: #fbbf24;
+}
+.r-dict {
+  --k: #5cc8f2;
+}
+.r-pad {
+  --k: #73849a;
+}
+.r-payload {
+  --k: #e6eef7;
+}
+.npy-legend li::before {
+  background: var(--k);
+}
+.npy-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.4rem;
+  font-size: 0.88rem;
+  color: var(--muted);
+}
+.npy-meta b {
+  font: 600 0.95rem var(--mono);
+  color: #fff;
+}
+.npy-meta .note {
+  flex-basis: 100%;
+  font-size: 0.84rem;
+  color: var(--faint);
+}
+.npy-dump {
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(2 6 11 / 0.8);
+}
+.npy-dump .dump {
+  display: grid;
+  gap: 0.15rem;
+  width: max-content;
+  font: 400 0.8rem/1.6 var(--mono);
+}
+.npy-dump .dump-row {
+  display: grid;
+  grid-template-columns: 3rem auto auto;
+  gap: 1.2rem;
+  align-items: baseline;
+}
+.npy-dump .dump-row .off {
+  color: var(--faint);
+}
+.npy-dump .dump-row .hex {
+  display: flex;
+  gap: 0.42em;
+}
+.npy-dump .dump-row .b {
+  width: 1.45em;
+  text-align: center;
+  color: color-mix(in srgb, var(--k) 85%, transparent);
+}
+.npy-dump .dump-row .b:nth-child(8n):not(:last-child) {
+  margin-right: 0.55em;
+}
+.npy-dump .dump-row .b.r-pad {
+  color: var(--faint);
+}
+.npy-dump .dump-row .asc {
+  white-space: pre;
+  letter-spacing: 0.02em;
+}
+.npy-dump .dump-row .asc span {
+  color: color-mix(in srgb, var(--k) 70%, transparent);
+}
+/* A differing byte: tinted, and underlined so the mark does not rest on colour alone. */
+.npy-dump .dump-row .diff {
+  border-radius: 2px;
+  background: rgb(251 113 133 / 0.35);
+  color: #fff;
+  text-decoration: underline wavy var(--refuse);
+  text-underline-offset: 3px;
+}
+.npy-header {
+  display: grid;
+  gap: 0.35rem;
+}
+.npy-header code {
+  font: 400 0.84rem/1.55 var(--mono);
+  color: #8fdcf8;
+  overflow-wrap: anywhere;
+  background: none;
+  padding: 0;
+}
+@media (max-width: 640px) {
+  .npy-dump .dump {
+    font-size: 0.74rem;
+  }
+  .npy-dump .dump-row {
+    grid-template-columns: 2.4rem auto auto;
+    gap: 0.7rem;
+  }
+  .npy-dump .dump-row .hex {
+    gap: 0.3em;
+  }
+}

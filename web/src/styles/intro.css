@@ -1,0 +1,786 @@
+/* ---------- What it is: the method, in four steps ---------- */
+.method {
+  position: relative;
+  display: grid;
+  gap: 0.8rem;
+  margin-top: clamp(2rem, 4vw, 2.8rem);
+  counter-reset: step;
+}
+@media (min-width: 900px) {
+  .method {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+  }
+  /* One rail through the four icons, as one loop. */
+  .method::before {
+    content: "";
+    position: absolute;
+    top: 1.35rem;
+    left: 1.35rem;
+    right: calc(25% - 1.35rem);
+    height: 1px;
+    background: linear-gradient(90deg, var(--accent), var(--ok) 40%, var(--proof, #c4a7ff) 75%, var(--warn));
+    opacity: 0.45;
+  }
+}
+.method li {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  gap: 0.15rem 0.9rem;
+  align-items: center;
+  padding-right: 1.2rem;
+}
+@media (min-width: 900px) {
+  .method li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+.m-icon {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 2.7rem;
+  height: 2.7rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.85rem;
+  background: var(--raise);
+  color: var(--accent);
+  box-shadow: 0 0 0 5px var(--ink);
+}
+.method li:nth-child(2) .m-icon {
+  color: var(--ok);
+}
+.method li:nth-child(3) .m-icon {
+  color: #c4a7ff;
+}
+.method li:nth-child(4) .m-icon {
+  color: var(--warn);
+}
+.m-icon svg {
+  width: 1.3rem;
+  height: 1.3rem;
+}
+.m-num {
+  display: none;
+}
+.method b {
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #fff;
+}
+.method p {
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+@media (min-width: 900px) {
+  .m-icon {
+    grid-row: auto;
+    margin-bottom: 1rem;
+  }
+  .method b {
+    margin-bottom: 0.3rem;
+  }
+  .method p {
+    max-width: 17rem;
+  }
+}
+
+/* ---------- What it is: six cards, one per chapter ---------- */
+.bento {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  margin-top: clamp(2.4rem, 5vw, 3.6rem);
+}
+/* Seven cards, the live one twice as wide: two columns, then three, then four, with no hole left
+   (dense flow moves a narrow card up into the gap a wide one leaves). */
+@media (min-width: 680px) {
+  .bento {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-flow: dense;
+  }
+  .bento > .wide {
+    grid-column: span 2;
+  }
+  .bento > .wide .bento-art {
+    aspect-ratio: 4.05 / 1;
+  }
+}
+@media (min-width: 1060px) {
+  .bento {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.2rem;
+  }
+}
+@media (min-width: 1060px) and (max-width: 1379px) {
+  .bento > .wide3 {
+    grid-column: span 2;
+  }
+  .bento > .wide3 .bento-art {
+    aspect-ratio: 4.05 / 1;
+  }
+}
+@media (min-width: 1380px) {
+  .bento {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+.bento > li {
+  --art: var(--accent);
+  min-width: 0;
+}
+.bento > li > a {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: clip;
+  border: 1px solid var(--line);
+  border-radius: 1.3rem;
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.028), transparent 46%), var(--raise);
+  color: inherit;
+  transition:
+    border-color 0.3s,
+    transform 0.5s var(--ease);
+}
+.bento > li > a:hover {
+  border-color: color-mix(in srgb, var(--art) 45%, transparent);
+}
+.bento > li > a:focus-visible {
+  outline: 2px solid var(--art);
+  outline-offset: 3px;
+}
+.bento .c-speed {
+  --art: #fbbf24;
+}
+.bento .c-exact {
+  --art: #4ade80;
+}
+.bento .c-hardened {
+  --art: #fb7185;
+}
+.bento .c-proof {
+  --art: #c4a7ff;
+}
+.bento .c-rust {
+  --art: #f2884b;
+}
+.bento .c-live {
+  --art: #e879f9;
+}
+.bento-art .a-lgrid {
+  fill: none;
+  stroke: rgb(232 121 249 / 0.16);
+  stroke-width: 1;
+}
+.bento-art .a-circle {
+  fill: none;
+  stroke: rgb(170 205 240 / 0.35);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+.bento-art .a-ellipse {
+  fill: rgb(232 121 249 / 0.12);
+  stroke: #e879f9;
+  stroke-width: 2;
+}
+.bento-art .a-vec {
+  stroke: #5cc8f2;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+.bento-art .a-vec.b {
+  stroke: #fbbf24;
+}
+.bento-art .a-tip {
+  fill: #5cc8f2;
+  stroke: #040910;
+  stroke-width: 2;
+}
+.bento-art .a-tip.b {
+  fill: #fbbf24;
+}
+.bento-art .a-live-t {
+  fill: #f5c2fb;
+}
+.bento-art .a-spec {
+  stroke: #e879f9;
+  stroke-width: 3;
+  stroke-linecap: round;
+  opacity: 0.85;
+}
+.bento-art .a-axis2 {
+  stroke: rgb(170 205 240 / 0.25);
+}
+.bento-art {
+  position: relative;
+  aspect-ratio: 2 / 1;
+  overflow: clip;
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(22rem 12rem at 50% 115%, color-mix(in srgb, var(--art) 15%, transparent), transparent 75%),
+    linear-gradient(rgb(170 205 240 / 0.035) 1px, transparent 1px) 0 0 / 100% 20px,
+    #040910;
+}
+/* Out of flow: in Safari an SVG's height would otherwise widen the column it sits in. */
+.bento-art svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transition: transform 0.8s var(--ease);
+}
+.bento > li > a:hover .bento-art svg {
+  transform: scale(1.03);
+}
+.bento-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: 1.3rem 1.45rem 1.4rem;
+}
+.bento-copy .micro {
+  color: var(--art);
+}
+.bento-copy h3 {
+  margin-top: 0.5rem;
+  font-size: 1.28rem;
+  font-weight: 750;
+  letter-spacing: -0.032em;
+  line-height: 1.18;
+  color: #fff;
+  text-wrap: balance;
+}
+.bento-copy > p:not(.micro, .tags) {
+  margin: 0.55rem 0 1.1rem;
+  font-size: 0.94rem;
+  line-height: 1.55;
+  color: var(--soft);
+  text-wrap: pretty;
+}
+.bento-copy .tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: auto;
+}
+.tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.75rem;
+  padding: 0.1rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.5rem;
+  font: 500 0.74rem/1.3 var(--mono);
+  color: var(--soft);
+}
+.bento-copy .go {
+  display: grid;
+  place-items: center;
+  width: 1.9rem;
+  height: 1.9rem;
+  margin-left: auto;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  color: var(--art);
+  transition:
+    transform 0.4s var(--ease),
+    border-color 0.3s;
+}
+.bento-copy .go svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.bento > li > a:hover .go {
+  transform: translateX(3px);
+  border-color: var(--art);
+}
+
+/* The pictures: drawn from the site's data in src/intro.ts. */
+.bento-art text {
+  font: 500 11px var(--mono);
+  fill: var(--faint);
+}
+.bento-art .a-soft {
+  fill: var(--soft);
+}
+.bento-art .a-accent {
+  fill: var(--art);
+  opacity: 0.85;
+}
+.bento-art .a-dim {
+  fill: rgb(143 161 184 / 0.32);
+}
+.bento-art .a-accent-t {
+  fill: var(--art);
+}
+.bento-art .a-bar {
+  fill: var(--art);
+  opacity: 0.88;
+}
+.bento-art .a-val {
+  font-weight: 700;
+  fill: #fff;
+}
+.bento-art .a-axis {
+  stroke: var(--numpy);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+.bento-art .a-hex {
+  font-size: 12.5px;
+  fill: #fff;
+  letter-spacing: 0.02em;
+}
+.bento-art .a-dim-t {
+  fill: var(--soft);
+}
+.bento-art .a-ok-t {
+  fill: var(--ok);
+}
+.bento-art .a-tick {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.bento-art .a-magic-t {
+  fill: #9ddff8;
+}
+.bento-art .a-hot {
+  fill: rgb(251 113 133 / 0.28);
+  stroke: rgb(251 113 133 / 0.75);
+}
+.bento-art .a-hot-t {
+  fill: #fff;
+}
+.bento-art .a-hot-t2 {
+  fill: #fda4af;
+}
+.bento-art .a-lead {
+  fill: none;
+  stroke: rgb(251 113 133 / 0.6);
+  stroke-width: 1.2;
+}
+.bento-art .a-pill {
+  fill: rgb(251 113 133 / 0.12);
+  stroke: rgb(251 113 133 / 0.55);
+}
+.bento-art .a-pill-t {
+  fill: #fecdd3;
+  font-weight: 600;
+}
+.bento-art .a-x {
+  stroke: #fb7185;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.bento-art .a-chain {
+  fill: none;
+  stroke: rgb(196 167 255 / 0.5);
+  stroke-width: 1.5;
+}
+.bento-art .a-node {
+  fill: #0d0b19;
+  stroke: rgb(196 167 255 / 0.75);
+  stroke-width: 1.4;
+}
+.bento-art .a-first {
+  fill: #2a2142;
+}
+.bento-art .a-side {
+  stroke-dasharray: 3 2;
+}
+.bento-art .a-node-t {
+  font-size: 10px;
+  font-weight: 700;
+  fill: #e9ddff;
+}
+.bento-art .a-layer {
+  fill: rgb(196 167 255 / 0.09);
+  stroke: rgb(196 167 255 / 0.35);
+}
+.bento-art .a-layer-t {
+  fill: #d8c8ff;
+}
+.bento-art .a-edge {
+  fill: none;
+  stroke: rgb(242 136 75 / 0.32);
+  stroke-width: 1.1;
+}
+.bento-art .a-crate {
+  fill: #140c07;
+  stroke: rgb(242 136 75 / 0.6);
+}
+.bento-art .a-boundary {
+  fill: rgb(242 136 75 / 0.2);
+  stroke: #f2884b;
+}
+.bento-art .a-crate-t {
+  fill: #ffd9c2;
+}
+
+/* ---------- What changes for you: the jobs ---------- */
+.jobs-sec {
+  background: radial-gradient(60rem 30rem at 85% 10%, rgb(92 200 242 / 0.05), transparent 70%);
+}
+.jobfig {
+  display: grid;
+  margin-top: clamp(2rem, 4vw, 2.8rem);
+}
+.jobfig::before,
+.jobfig::after {
+  content: none;
+}
+.job-rail {
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+}
+.job-list {
+  display: flex;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-3) transparent;
+}
+.job-list a {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  min-height: 2.75rem;
+  padding: 0.8rem 1rem;
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  color: var(--soft);
+  transition:
+    background-color 0.2s,
+    color 0.2s,
+    border-color 0.2s;
+}
+.job-list a:hover {
+  color: #fff;
+  background: rgb(255 255 255 / 0.025);
+}
+.job-list .num {
+  font-size: 0.74rem;
+  color: var(--faint);
+}
+.job-list b {
+  font-size: 0.9rem;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+.job-list small {
+  display: none;
+  font: 600 0.78rem var(--mono);
+  color: var(--accent);
+}
+.job-list [aria-current] {
+  border-bottom-color: var(--accent);
+  background: rgb(92 200 242 / 0.07);
+  color: #fff;
+}
+.job-list [aria-current] .num {
+  color: var(--accent);
+}
+.job-stage {
+  display: grid;
+  min-width: 0;
+  padding: clamp(1.3rem, 2.8vw, 2.4rem);
+}
+.job-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.8rem 2rem;
+}
+.job h3 {
+  max-width: 18em;
+  font-size: clamp(1.45rem, 2.5vw, 2.15rem);
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  text-wrap: balance;
+  color: #fff;
+}
+.job-big {
+  display: grid;
+  justify-items: end;
+  text-align: right;
+}
+.job-big b {
+  font-family: var(--sans);
+  font-size: clamp(2rem, 3.6vw, 3rem);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  background: linear-gradient(100deg, #9ee6ff, var(--accent) 50%, var(--accent-2));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.job-big span {
+  margin-top: 0.35rem;
+  font: 500 0.76rem/1.3 var(--mono);
+  color: var(--muted);
+}
+@media (max-width: 759px) {
+  /* On a phone the number sits under the title, not adrift at the right. */
+  .job-top {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .job-big {
+    justify-items: start;
+    text-align: left;
+  }
+}
+.ba {
+  display: grid;
+  gap: 0.8rem;
+  margin-top: 1.5rem;
+}
+@media (min-width: 760px) {
+  .ba {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.ba > div {
+  padding: 1.05rem 1.2rem 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(255 255 255 / 0.015);
+}
+.ba .after {
+  border-color: rgb(92 200 242 / 0.35);
+  background: linear-gradient(180deg, rgb(92 200 242 / 0.08), rgb(92 200 242 / 0.02));
+}
+.ba .micro {
+  color: var(--faint);
+}
+.ba .after .micro {
+  color: var(--accent);
+}
+.ba p:not(.micro) {
+  margin-top: 0.45rem;
+  font-size: 0.97rem;
+  line-height: 1.58;
+  color: var(--soft);
+  text-wrap: pretty;
+}
+.ba .after p:not(.micro) {
+  color: var(--text);
+}
+.job-show {
+  margin-top: 1.1rem;
+}
+/* Two timings on one linear scale: the short bar is the point. */
+.race {
+  display: grid;
+  gap: 0.55rem;
+  padding: 1rem 1.15rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.22);
+}
+.lane {
+  display: grid;
+  grid-template-columns: 7.5rem minmax(0, 1fr) 5rem;
+  align-items: center;
+  gap: 0.9rem;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.lane i {
+  display: block;
+  width: var(--w);
+  height: 0.85rem;
+  border-radius: 0.3rem;
+  background: repeating-linear-gradient(115deg, rgb(0 0 0 / 0.14) 0 2px, transparent 2px 9px), linear-gradient(90deg, #5b6a7d, var(--numpy));
+}
+.lane.fnp {
+  color: var(--text);
+}
+.lane.fnp i {
+  min-width: 4px;
+  background: linear-gradient(90deg, var(--accent), #9ee6ff);
+  box-shadow: 0 0 14px rgb(92 200 242 / 0.55);
+}
+.lane b {
+  font-size: 0.86rem;
+  font-weight: 600;
+  text-align: right;
+  color: var(--soft);
+}
+.lane.fnp b {
+  color: var(--accent);
+}
+@media (max-width: 560px) {
+  .lane {
+    grid-template-columns: 6rem minmax(0, 1fr) 4.4rem;
+    gap: 0.6rem;
+  }
+}
+pre.job-code {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.8rem;
+  line-height: 1.65;
+}
+pre.job-code .bad {
+  color: #fda4af;
+}
+pre.job-code .good {
+  color: #86efac;
+}
+.meter {
+  height: 0.7rem;
+  margin-top: 0.9rem;
+  border-radius: 99rem;
+  background: rgb(251 191 36 / 0.35);
+  overflow: hidden;
+}
+.meter i {
+  display: block;
+  width: var(--w);
+  height: 100%;
+  background: linear-gradient(90deg, var(--ok), #86efac);
+}
+.meter-cap {
+  margin-top: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.meter-cap b {
+  color: #fff;
+  font-weight: 600;
+}
+.ledger-bar {
+  display: flex;
+  gap: 3px;
+  height: 2.2rem;
+}
+.ledger-bar i {
+  display: grid;
+  place-items: center;
+  border-radius: 0.45rem;
+  font: 700 0.86rem var(--mono);
+  font-style: normal;
+  color: #0b0717;
+}
+.ledger-bar .lb-h,
+.ledger-key .lb-h {
+  --k: #fb7185;
+}
+.ledger-bar .lb-r,
+.ledger-key .lb-r {
+  --k: #c4a7ff;
+}
+.ledger-bar .lb-u,
+.ledger-key .lb-u {
+  --k: #fbbf24;
+}
+.ledger-bar i {
+  background: var(--k);
+}
+.ledger-key {
+  margin-top: 0.7rem;
+}
+.ledger-key li::before {
+  background: var(--k);
+}
+.job .more {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 1.2rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+.job .more svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.job-nav {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  margin-top: 1.6rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.job-nav svg {
+  width: 1rem;
+  height: 1rem;
+}
+html:not(.js) .job + .job {
+  margin-top: 2.6rem;
+  padding-top: 2.6rem;
+  border-top: 1px solid var(--line);
+}
+html:not(.js) .job-nav,
+html:not(.js) .job-rail {
+  display: none;
+}
+/* Only the open job takes room. */
+.js .job:not(.on) {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .job.on {
+    animation: job-in 0.45s var(--ease);
+  }
+}
+@keyframes job-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+@media (min-width: 1000px) {
+  .jobfig {
+    grid-template-columns: 22rem minmax(0, 1fr);
+  }
+  .job-rail {
+    border-bottom: 0;
+    border-right: 1px solid var(--line);
+  }
+  .job-list {
+    flex-direction: column;
+    height: 100%;
+  }
+  .job-list li {
+    flex: 1;
+  }
+  .job-list li + li {
+    border-top: 1px solid var(--line);
+  }
+  .job-list a {
+    height: 100%;
+    align-items: center;
+    border-bottom: 0;
+    border-left: 2px solid transparent;
+    white-space: normal;
+  }
+  .job-list b {
+    flex: 1;
+  }
+  .job-list small {
+    display: block;
+  }
+  .job-list [aria-current] {
+    border-left-color: var(--accent);
+  }
+  .job-stage {
+    grid-template-rows: 1fr auto;
+  }
+}

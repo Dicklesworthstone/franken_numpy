@@ -1,0 +1,120 @@
+import type { Urls } from "../build";
+import { oracle } from "../data";
+import { docHref } from "../docs";
+import { chapterClose, chapterOpen, embed, figure, grouped, section, select, seg, type Chapter } from "../parts";
+
+/** The methods the histogram figure offers, as the oracle captured them, with the call each stands for. */
+const DRAW_LABELS: Record<string, string> = {
+  standard_normal: "standard_normal()",
+  exponential: "exponential(1)",
+  gamma: "gamma(2, 1)",
+  beta: "beta(2, 5)",
+  standard_t: "standard_t(3)",
+  binomial: "binomial(10, 0.5)",
+  poisson: "poisson(4)",
+};
+const histN = oracle.hist[0]?.n ?? 1_000_000;
+
+export const live: Chapter = {
+  id: "live",
+  number: "02",
+  label: "Live",
+  short: "Live",
+  colour: "#e879f9",
+  title: "The real math, *running in this tab*.",
+  thesis:
+    "Each demo below runs FrankenNumPy’s own Rust crates, compiled to WebAssembly, on inputs you choose. Drag, pick and type: every number is computed as you watch, and NumPy’s answers sit beside them.",
+  sections: [
+    ["linalg", "Linear algebra", "SVD · eig · inv", "computed by fnp-linalg on every drag"],
+    ["spectrum", "Fourier transforms", "512 → 257", "samples to frequencies, by fnp-ufunc, as you move a slider"],
+    ["draws", "Random sampling", grouped(histN), "draws in your browser, binned exactly as NumPy bins them"],
+  ],
+};
+
+export function renderLive(urls: Urls) {
+  void urls;
+  const presets = oracle.linalg;
+  const signals = oracle.fft;
+  return (
+    chapterOpen(live) +
+    section({
+      id: "linalg",
+      eyebrow: "Linear algebra",
+      title: "Drag a matrix, *watch space bend*.",
+      kicker:
+        "The two arrows are the matrix’s columns. Drag their tips: fnp-linalg recomputes the determinant, inverse, singular values and eigenvalues in this tab, and the unit circle turns into the ellipse they describe.",
+      more: ["Linear algebra in fnp-linalg", docHref("algorithm-catalog")],
+      body: figure({
+        name: "linalg",
+        todo: "Drag an arrow tip, or start from a preset",
+        kind: "live",
+        source: ["linalg", "numpy"],
+        room: [980, 900, 860],
+        body: `<div class="controls">${seg(
+          "preset",
+          "Matrix",
+          presets.map((p, i) => [String(i), p.name] as [string, string]),
+          String(Math.max(0, presets.findIndex((p) => p.name === "Symmetric"))),
+        )}</div><div class="la" data-la><div class="la-stage"><canvas data-plane role="img" aria-label="The plane under the matrix"></canvas><p class="la-hint" aria-hidden="true">Drag the arrow tips</p></div><div class="la-side"><div class="la-matrix" role="group" aria-label="The matrix; edit any entry"><span class="br l" aria-hidden="true"></span>${["a", "b", "c", "d"]
+          .map((k) => `<label class="la-cell"><span class="sr">Entry ${k}</span><input data-m="${k}" inputmode="decimal" spellcheck="false" autocomplete="off"></label>`)
+          .join("")}<span class="br r" aria-hidden="true"></span></div><dl class="la-reads" data-reads></dl><p class="la-numpy" data-numpy aria-live="polite"></p><p class="la-ms" data-ms></p></div></div>${embed("linalg", presets)}`,
+        note: `NumPy’s answers for the presets were captured with \`numpy.linalg\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64). These are fnp-linalg’s own pure-Rust kernels, the ones fnp_python runs for \`solve\` and for stacks of matrices. They avoid fused multiply-add, so their results are the same bytes on every machine.`,
+      }),
+    }) +
+    section({
+      id: "spectrum",
+      eyebrow: "Fourier transforms",
+      title: "From a signal *to its spectrum*.",
+      kicker: "Pick a signal or shape your own. fnp-ufunc’s FFT turns 512 samples into 257 frequencies in this tab, fast enough to follow a slider.",
+      more: ["The algorithm catalog", docHref("algorithm-catalog")],
+      body: figure({
+        name: "spectrum",
+        todo: "Pick a signal, or move a slider to make your own",
+        kind: "live",
+        source: ["ufunc", "numpy"],
+        room: [900, 820, 780],
+        body: `<div class="controls">${seg(
+          "signal",
+          "Signal",
+          [...signals.map((s, i) => [String(i), s.name] as [string, string]), ["custom", "Your own"]],
+          "0",
+        )}</div><div class="sp" data-sp><div class="sp-knobs" data-knobs hidden>${[
+          ["f1", "Tone A", 1, 120, 10, "cycles"],
+          ["f2", "Tone B", 1, 120, 40, "cycles"],
+          ["a2", "Tone B level", 0, 100, 50, "%"],
+          ["noise", "Noise", 0, 100, 0, "%"],
+        ]
+          .map(
+            ([k, label, lo, hi, v, unit]) =>
+              `<label class="sp-knob"><span>${label}</span><input type="range" data-k="${k}" min="${lo}" max="${hi}" value="${v}" step="1"><output data-out="${k}">${v} ${unit}</output></label>`,
+          )
+          .join(
+            "",
+          )}</div><div class="sp-plots"><div class="sp-plot"><p class="micro">Signal, 512 samples</p><canvas data-time role="img" aria-label="The signal"></canvas></div><div class="sp-plot"><p class="micro">Spectrum, |rfft| over 257 frequencies</p><canvas data-freq role="img" aria-label="Its spectrum"></canvas></div></div><p class="sp-said" data-said aria-live="polite"></p></div>${embed("signals", signals)}`,
+        note: `The preset signals are built in Python and their bits stored with \`numpy.fft.rfft\` of each (NumPy ${oracle.captured_with.numpy}). The transform here is fnp-ufunc’s own, in Rust: Cooley–Tukey, with Bluestein’s algorithm for lengths that are not a power of two.`,
+      }),
+    }) +
+    section({
+      id: "draws",
+      eyebrow: "Random sampling",
+      title: `${grouped(histN)} draws, *in a blink*.`,
+      kicker: `fnp-random draws ${grouped(histN)} values in this tab and bins them. NumPy binned its own ${grouped(histN)} draws from the same seed, and every count matches.`,
+      more: ["Determinism guarantees", docHref("determinism-guarantees")],
+      body: figure({
+        name: "draws",
+        todo: "Pick a distribution",
+        kind: "live",
+        source: ["random", "numpy"],
+        room: [760, 700, 660],
+        body: `<div class="controls">${select(
+          "dist",
+          "Distribution",
+          oracle.hist.map((h) => [h.dist, DRAW_LABELS[h.dist] ?? h.dist] as [string, string]),
+          "standard_normal",
+        )}</div><div class="dr" data-dr><canvas data-hist role="img" aria-label="Histogram of the draws"></canvas><dl class="dr-reads" data-reads></dl><p class="dr-said" data-said aria-live="polite"></p></div>${embed("hist", oracle.hist)}`,
+        note: `Seed 12345 on PCG64DXSM. NumPy’s counts come from \`numpy.histogram\` of \`Generator(PCG64DXSM(12345)).<method>(${histN})\` on NumPy ${oracle.captured_with.numpy}.`,
+      }),
+    }) +
+    chapterClose
+  );
+}

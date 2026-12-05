@@ -1,0 +1,46 @@
+[package]
+name = "fnp-web"
+version = "0.0.1"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/franken_numpy"
+description = "The website's in-browser engine: FrankenNumPy's own crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. It exists to show the real code running in a browser."
+publish = false
+
+# A workspace of its own: the site's engine is not a member of the product
+# workspace, its gates or its release, and builds only for wasm32-wasip1.
+[workspace]
+
+[[bin]]
+name = "fnp-web"
+path = "src/main.rs"
+
+[dependencies]
+fnp-dtype = { path = "../../crates/fnp-dtype" }
+fnp-ndarray = { path = "../../crates/fnp-ndarray" }
+# Default features, although the page needs none of them: fnp-random 0.6.0 does
+# not compile with any of `ndarray`, `getrandom` or `rayon` turned off (its code
+# names all three crates outside their feature gates). Every seed the page sends
+# is explicit, so OS entropy is never drawn, and the draws it asks for are far
+# below the size where the rayon fills start.
+fnp-random = { path = "../../crates/fnp-random" }
+fnp-io = { path = "../../crates/fnp-io" }
+# The math demos: fnp-linalg's decompositions and fnp-ufunc's FFT, histogram, reductions
+# and sort, unchanged. Their rayon paths run on the calling thread here: rayon-core falls
+# back to a one-thread pool where threads cannot be spawned, as on wasm32-wasip1.
+fnp-linalg = { path = "../../crates/fnp-linalg" }
+fnp-ufunc = { path = "../../crates/fnp-ufunc" }
+serde_json = "1.0.154"
+# SHA-256 of a whole run of draws, so the page can compare a million draws with NumPy's in one line.
+sha2 = "0.10.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

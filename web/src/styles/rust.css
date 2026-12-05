@@ -1,0 +1,356 @@
+/* ---------- Rust: the crate map ---------- */
+.crates {
+  display: grid;
+  gap: 1.4rem;
+}
+@media (min-width: 1100px) {
+  .crates {
+    grid-template-columns: minmax(0, 1fr) 20rem;
+    align-items: start;
+  }
+}
+.crate-map {
+  position: relative;
+  display: grid;
+  gap: 2.2rem;
+}
+.crate-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.crate-lines path {
+  fill: none;
+  stroke: rgb(170 205 240 / 0.13);
+  stroke-width: 1.2;
+}
+.crate-lines path.uses {
+  stroke: var(--chapter);
+  stroke-width: 2;
+  opacity: 0.9;
+}
+.crate-lines path.usedby {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 4;
+  opacity: 0.85;
+}
+.crate-layer {
+  position: relative;
+  z-index: 1;
+}
+.crate-layer .micro {
+  display: table;
+  margin: 0 auto 0.6rem;
+  padding: 0.1rem 0.6rem;
+  border-radius: 0.4rem;
+  background: #050a12;
+  font-size: 0.68rem;
+  color: var(--faint);
+}
+.crate-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.7rem;
+}
+.crate-tile {
+  position: relative;
+  display: grid;
+  gap: 0.2rem;
+  min-width: 9.5rem;
+  padding: 0.7rem 0.95rem 0.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.95rem;
+  background: #07101b;
+  text-align: left;
+  color: inherit;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s,
+    opacity 0.2s,
+    transform 0.35s var(--ease);
+}
+.crate-tile b {
+  font: 600 0.9rem/1.2 var(--mono);
+  color: #fff;
+}
+.crate-tile .meta {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.crate-tile .meta .num {
+  color: var(--muted);
+}
+.crate-tile .rel {
+  font: 500 0.68rem/1.2 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--chapter);
+}
+.crate-tile .rel:empty {
+  display: none;
+}
+.crate-tile.boundary {
+  border-style: dashed;
+}
+.crate-tile:hover {
+  border-color: var(--line-3);
+  transform: translateY(-1px);
+}
+.crate-tile[data-state="on"] {
+  border-color: var(--chapter);
+  background: color-mix(in srgb, var(--chapter) 13%, #07101b);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--chapter) 40%, transparent), 0 10px 30px -12px var(--chapter);
+}
+.crate-tile[data-state="dep"] {
+  border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
+}
+.crate-tile[data-state="user"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.crate-tile[data-state="user"] .rel {
+  color: var(--accent);
+}
+.crate-card {
+  padding: 1.2rem 1.25rem 1.3rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.1rem;
+  background: rgb(0 0 0 / 0.25);
+}
+@media (min-width: 1100px) {
+  .crate-card {
+    position: sticky;
+    top: 6rem;
+  }
+}
+.crate-card .micro {
+  margin-bottom: 0.3rem;
+  font-size: 0.66rem;
+  color: var(--chapter);
+}
+.crate-card h4 {
+  font: 700 1.25rem/1.2 var(--mono);
+  letter-spacing: -0.02em;
+  color: #fff;
+}
+.crate-card .role {
+  margin: 0.5rem 0 0.9rem;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.crate-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin: 0 0 0.9rem;
+}
+.crate-stats div {
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+}
+.crate-stats dt {
+  font-size: 0.7rem;
+  color: var(--faint);
+}
+.crate-stats dd {
+  margin: 0;
+  font-size: 0.95rem;
+  color: #fff;
+}
+.links-to {
+  margin: 0.35rem 0;
+  font-size: 0.82rem;
+  line-height: 1.7;
+  color: var(--muted);
+}
+.links-to span {
+  display: inline-block;
+  min-width: 4.2rem;
+  color: var(--faint);
+}
+.links-to code {
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.crate-card .safety {
+  margin: 0.8rem 0 1rem;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.crate-card .install-chip {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.84rem;
+}
+.crate-links {
+  display: flex;
+  gap: 1rem;
+  margin-top: 0.8rem;
+  font-size: 0.86rem;
+}
+@media (max-width: 719px) {
+  .crate-map {
+    gap: 1.2rem;
+  }
+  .crate-layer .micro {
+    margin-left: 0;
+    padding-left: 0;
+  }
+  .crate-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-content: stretch;
+    gap: 0.45rem;
+  }
+  .crate-tile {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    width: 100%;
+  }
+  .crate-tile .meta {
+    grid-column: 1;
+  }
+  .crate-tile .rel {
+    grid-row: 1 / span 2;
+    grid-column: 2;
+  }
+}
+
+/* ---------- Rust: the code examples ---------- */
+.codetabs .seg {
+  margin-bottom: 1rem;
+}
+/* Without JavaScript all four panes show, one after another, and the switch has nothing to do. */
+html:not(.js) .codetabs .seg {
+  display: none;
+}
+html:not(.js) .codepane + .codepane {
+  margin-top: 1.4rem;
+}
+/* With it, the first pane stands alone until codetabs.ts mounts, so nothing jumps when it does. */
+.js .codetabs:not([data-ready]) .codepane ~ .codepane {
+  display: none;
+}
+.codepane .micro {
+  margin-bottom: 0.5rem;
+  color: var(--chapter);
+}
+.codepane pre.code {
+  font-size: 0.84rem;
+  line-height: 1.7;
+}
+.codepane pre.code:focus-visible {
+  outline-offset: 2px;
+}
+
+/* ---------- Rust: the crates, in this page ---------- */
+.engine-flow {
+  position: relative;
+  display: grid;
+  gap: 0.8rem;
+}
+@media (min-width: 1000px) {
+  .engine-flow {
+    grid-template-columns: 1.3fr 1.2fr 0.9fr 1.1fr;
+    gap: 1.2rem;
+  }
+}
+.engine-flow > li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 1.15rem 1.2rem 1.25rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1.1rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) 6%, transparent), transparent 70%), var(--raise);
+}
+/* An arrow from each stage into the next. */
+.engine-flow > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -0.62rem;
+  width: 0.55rem;
+  height: 0.55rem;
+  border: solid color-mix(in srgb, var(--chapter) 70%, transparent);
+  border-width: 1.5px 1.5px 0 0;
+  background: var(--ink);
+  transform: translateX(-50%) rotate(135deg);
+}
+@media (min-width: 1000px) {
+  .engine-flow > li:not(:last-child)::after {
+    left: auto;
+    right: -0.92rem;
+    bottom: auto;
+    top: 50%;
+    transform: translateY(-50%) rotate(45deg);
+  }
+}
+.engine-flow .micro {
+  color: var(--chapter);
+}
+.ef-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.ef-chips code,
+.ef-cmd code {
+  font-size: 0.82rem;
+}
+.ef-note {
+  margin-top: auto;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.ef-big {
+  border-color: color-mix(in srgb, var(--chapter) 50%, transparent) !important;
+  box-shadow: 0 18px 50px -24px color-mix(in srgb, var(--chapter) 55%, transparent);
+}
+.ef-size {
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--soft);
+}
+.ef-size b {
+  font-family: var(--sans);
+  font-size: clamp(2.6rem, 4.5vw, 3.4rem);
+  font-weight: 800;
+  letter-spacing: -0.05em;
+  line-height: 1;
+  background: linear-gradient(100deg, #ffd9c2, var(--chapter) 60%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.ef-uses {
+  display: grid;
+  gap: 0.3rem;
+}
+.ef-uses a {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--soft);
+}
+.ef-uses a::before {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+}
+.ef-uses a:hover {
+  color: #fff;
+}

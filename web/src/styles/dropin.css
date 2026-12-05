@@ -1,0 +1,446 @@
+/* ---------- The surface: every name in numpy.__all__ ---------- */
+.field.surface-filter {
+  flex: 1 1 16rem;
+  max-width: 24rem;
+}
+.surface-count {
+  margin-left: auto;
+  font: 500 0.82rem/1.4 var(--mono);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.surface-count::after {
+  content: " names";
+}
+.surface-grid {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 0.3rem;
+  height: 26rem;
+  padding: 0.6rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: rgb(0 0 0 / 0.25);
+  scrollbar-width: thin;
+}
+@media (max-width: 640px) {
+  .surface-grid {
+    height: 24rem;
+  }
+}
+.surface-grid.empty::after {
+  content: "No name matches. Try a shorter piece of it.";
+  padding: 0.6rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+.nm {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 100%;
+  min-height: 1.9rem;
+  padding: 0.15rem 0.55rem 0.15rem 0.3rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  font: 500 0.78rem/1.3 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    border-color 0.15s,
+    background-color 0.15s,
+    color 0.15s;
+}
+.nm i {
+  flex: none;
+  min-width: 1.85rem;
+  padding: 0.05rem 0.25rem;
+  border-radius: 0.3rem;
+  font: 600 0.62rem/1.4 var(--mono);
+  font-style: normal;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+.nm.fnp {
+  background: rgb(92 200 242 / 0.1);
+  color: #cdeffc;
+}
+.nm.fnp i {
+  background: rgb(92 200 242 / 0.2);
+  color: var(--accent);
+}
+.nm.numpy {
+  background: rgb(143 161 184 / 0.07);
+  color: var(--muted);
+}
+.nm.numpy i {
+  background: rgb(143 161 184 / 0.14);
+  color: var(--numpy);
+}
+.nm:hover,
+.nm.pinned {
+  border-color: var(--line-3);
+  color: #fff;
+}
+.nm.fnp:hover,
+.nm.fnp.pinned {
+  border-color: var(--accent);
+}
+.nm:focus-visible {
+  outline-offset: 1px;
+}
+.surface-detail {
+  min-height: 3.2em;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--soft);
+}
+.surface-detail .sep {
+  margin: 0 0.5rem;
+  color: var(--faint);
+}
+.surface-detail .who.fnp {
+  color: #bfe9fb;
+}
+.surface-legend .kinds::before {
+  display: none;
+}
+.surface-legend .kinds {
+  color: var(--faint);
+}
+.surface-legend .kinds b {
+  margin: 0 0.25rem 0 0.6rem;
+  font: 600 0.68rem var(--mono);
+  color: var(--soft);
+}
+.surface-legend .kinds b:first-child {
+  margin-left: 0;
+}
+
+/* ---------- NumPy's own tests, with the swap made ---------- */
+.suite-tally {
+  display: grid;
+  gap: 0.8rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+.suite-tally .read.big {
+  grid-column: span 2;
+}
+@media (max-width: 520px) {
+  .suite-tally {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .suite-tally .read {
+    padding: 0.7rem 0.8rem 0.8rem;
+  }
+  .suite-tally .read b {
+    font-size: 1.1rem;
+  }
+}
+.suite-tally .read.big b {
+  font-size: clamp(1.5rem, 3vw, 2rem);
+  color: var(--ok);
+}
+.suite-tally .read.big b span {
+  font-size: 0.6em;
+  color: var(--muted);
+}
+.suite-map {
+  position: relative;
+  min-height: 20rem;
+  border-radius: 0.9rem;
+  overflow: hidden;
+  background: rgb(0 0 0 / 0.3);
+}
+.suite-map .pkg {
+  position: absolute;
+  border: 1px solid var(--line-2);
+  border-radius: 0.4rem;
+  pointer-events: none;
+}
+.pkg-name {
+  position: absolute;
+  top: 1px;
+  left: 6px;
+  right: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 0.66rem/16px var(--mono);
+  letter-spacing: 0.06em;
+  color: var(--soft);
+}
+.st {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 0.1rem;
+  padding: 0.25rem 0.35rem;
+  border: 0;
+  border-radius: 0.25rem;
+  overflow: hidden;
+  text-align: left;
+  font: 500 0.7rem/1.2 var(--mono);
+  color: #052514;
+  transition: filter 0.15s;
+}
+.st {
+  background: color-mix(in srgb, var(--ok) 72%, #06140c);
+}
+/* Tests that differ: a band at the foot of the tile, striped as well as coloured so it reads without colour. */
+.st-diff {
+  position: absolute;
+  inset: auto 0 0;
+  background:
+    repeating-linear-gradient(135deg, rgb(0 0 0 / 0.28) 0 3px, transparent 3px 7px),
+    var(--warn);
+  box-shadow: 0 -1px 0 rgb(0 0 0 / 0.35);
+}
+.st:hover,
+.st:focus-visible {
+  filter: brightness(1.18);
+  outline: 2px solid #fff;
+  outline-offset: -2px;
+  z-index: 1;
+}
+.st-name {
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Dark on the tile's green, at full strength: 5.9:1 rather than the 3.7:1 a faded label gave. */
+.st-n {
+  color: #021309;
+  font-size: 0.68rem;
+  white-space: nowrap;
+}
+#fig-suite .legend .k-ok {
+  --k: color-mix(in srgb, var(--ok) 72%, #06140c);
+}
+#fig-suite .legend .k-warn::before {
+  background:
+    repeating-linear-gradient(135deg, rgb(0 0 0 / 0.3) 0 2px, transparent 2px 4px),
+    var(--warn);
+}
+
+/* ---------- How a call is answered: three lanes from one import ---------- */
+.route {
+  display: grid;
+  gap: 1.2rem;
+}
+.r-calls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.r-calls code {
+  background: none;
+  padding: 0;
+  font-size: 0.8rem;
+  color: inherit;
+}
+.r-map {
+  display: grid;
+  gap: 1.1rem;
+}
+.r-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem 0.9rem;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.9rem;
+  background: rgb(92 200 242 / 0.06);
+  font-size: 0.82rem;
+  color: var(--faint);
+}
+.r-entry code {
+  font-size: 0.9rem;
+}
+.r-lanes {
+  position: relative;
+  display: grid;
+  gap: 0.8rem;
+}
+@media (min-width: 900px) {
+  .r-lanes {
+    grid-template-columns: 1.7fr 1fr 1fr;
+  }
+}
+/* A short stem from the import into each lane. */
+.r-lane {
+  --lane: var(--accent);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  padding: 1.1rem 1.15rem 1.2rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: var(--raise);
+  transition:
+    opacity 0.3s,
+    border-color 0.3s;
+}
+.r-lane::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -1.1rem;
+  width: 1px;
+  height: 1.1rem;
+  background: var(--line-3);
+}
+.r-lane[data-lane="b"] {
+  --lane: #4ade80;
+}
+.r-lane[data-lane="c"] {
+  --lane: var(--numpy);
+}
+.r-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: #fff;
+}
+.r-head b {
+  font-family: var(--sans);
+  font-size: 1.7rem;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+  color: var(--lane);
+}
+.r-q {
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.r-leaves {
+  display: grid;
+  gap: 0.6rem;
+  margin-top: auto;
+}
+.r-lane[data-lane="a"] .r-leaves {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.r-leaf {
+  position: relative;
+  display: grid;
+  gap: 0.2rem;
+  padding: 0.75rem 0.85rem 0.8rem;
+  border: 1px dashed var(--line-2);
+  border-radius: 0.75rem;
+  transition:
+    border-color 0.3s,
+    background-color 0.3s,
+    box-shadow 0.3s;
+}
+.r-leaf b {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--soft);
+}
+.r-leaf small {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--faint);
+}
+.r-tag {
+  justify-self: start;
+  padding: 0.05rem 0.45rem;
+  border-radius: 99rem;
+  border: 1px solid var(--line-2);
+  font: 600 0.68rem/1.4 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+/* The chosen call: its lane stays bright, its leaf lights up, the rest steps back. */
+.route[data-on] .r-lane {
+  opacity: 0.6;
+}
+.route[data-on^="a"] .r-lane[data-lane="a"],
+.route[data-on^="b"] .r-lane[data-lane="b"],
+.route[data-on^="c"] .r-lane[data-lane="c"] {
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--lane) 55%, transparent);
+}
+.route[data-on="a-kernel"] [data-leaf="a-kernel"],
+.route[data-on="a-numpy"] [data-leaf="a-numpy"],
+.route[data-on="b-native"] [data-leaf="b-native"],
+.route[data-on="c-numpy"] [data-leaf="c-numpy"] {
+  border-style: solid;
+  border-color: var(--lane);
+  background: color-mix(in srgb, var(--lane) 12%, transparent);
+  box-shadow: 0 0 22px color-mix(in srgb, var(--lane) 22%, transparent);
+}
+.route[data-on="a-numpy"] [data-leaf="a-numpy"] {
+  --lane: var(--numpy);
+}
+.route[data-on="a-kernel"] [data-leaf="a-kernel"] b,
+.route[data-on="a-numpy"] [data-leaf="a-numpy"] b,
+.route[data-on="b-native"] [data-leaf="b-native"] b,
+.route[data-on="c-numpy"] [data-leaf="c-numpy"] b {
+  color: #fff;
+}
+.route[data-on="a-kernel"] [data-leaf="a-kernel"] small,
+.route[data-on="a-numpy"] [data-leaf="a-numpy"] small,
+.route[data-on="b-native"] [data-leaf="b-native"] small,
+.route[data-on="c-numpy"] [data-leaf="c-numpy"] small {
+  color: var(--soft);
+}
+.route[data-on="a-kernel"] [data-leaf="a-kernel"] .r-tag,
+.route[data-on="a-numpy"] [data-leaf="a-numpy"] .r-tag {
+  border-color: var(--lane);
+  color: var(--lane);
+}
+html:not(.js) .route[data-on] .r-lane {
+  opacity: 1;
+}
+.r-said {
+  min-height: 3.2rem;
+  padding: 0.8rem 1rem;
+  border-left: 2px solid var(--chapter);
+  font-size: 0.93rem;
+  line-height: 1.55;
+  color: var(--text);
+}
+.r-said code {
+  margin-right: 0.35rem;
+}
+html:not(.js) .r-said,
+html:not(.js) .r-calls {
+  display: none;
+}
+@media (max-width: 899px) {
+  /* On a phone: the calls in one strip that scrolls sideways, and the answer right under them,
+     before the lanes, so it is in view when a call is pressed. */
+  .r-calls {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 0.3rem;
+    scrollbar-width: thin;
+  }
+  .r-calls .preset {
+    flex: none;
+  }
+  .r-said {
+    order: 1;
+    min-height: 0;
+  }
+  .r-map {
+    order: 2;
+  }
+}
