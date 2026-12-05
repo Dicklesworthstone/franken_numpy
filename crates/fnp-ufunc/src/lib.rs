@@ -20331,6 +20331,16 @@ impl UFuncArray {
     ) -> Result<Self, UFuncError> {
         let operation = if product { "prod" } else { "sum" };
         let logical_shape = self.complex_logical_shape(operation)?;
+        if self.values.is_empty() {
+            // Empty lanes can have a representable logical count but exceed
+            // Vec's byte limit once each result needs two components. The
+            // joint plan checks this before allocating or computing strides.
+            let axes = axis.map_or_else(
+                || (0..logical_shape.len()).map(|axis| axis as isize).collect(),
+                |axis| vec![axis],
+            );
+            return self.reduce_arithmetic_axes_with_dtype(&axes, keepdims, dtype, product, false);
+        }
         if !dtype.is_complex() {
             // NumPy's explicit real accumulator drops the imaginary component;
             // its boolean cast instead tests both components for nonzero.
@@ -20494,6 +20504,18 @@ impl UFuncArray {
         dtype: Option<DType>,
     ) -> Result<Self, UFuncError> {
         let logical_shape = self.complex_logical_shape("var")?;
+        if self.values.is_empty() {
+            // An empty output has no deviations. Avoid evaluating strides of
+            // unused huge dimensions, and validate the intermediate mean.
+            let axes = axis.map_or_else(
+                || (0..logical_shape.len()).map(|axis| axis as isize).collect(),
+                |axis| vec![axis],
+            );
+            return match dtype {
+                Some(dtype) => self.reduce_var_axes_with_dtype(&axes, keepdims, ddof, dtype),
+                None => self.reduce_complex_var_axes(&axes, keepdims, ddof),
+            };
+        }
         let count = self.complex_statistical_reduction_count(axis)?;
         let mean = self.reduce_complex_mean(axis, true, dtype.unwrap_or(self.dtype))?;
         let deviation_dtype = promote(self.dtype, mean.dtype);
