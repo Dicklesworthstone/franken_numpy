@@ -516,7 +516,6 @@ fn complex_nan_tuple_empty_scalar_nonfinite_and_axis_errors_match_numpy() {
 
 #[test]
 fn complex_nan_tuple_reduction_order_and_conversion_buffers_match_numpy() {
-    let mut batch = OracleBatch::default();
     for (source, dtype) in [
         (DType::Complex64, DType::Complex64),
         (DType::Complex64, DType::Complex128),
@@ -524,6 +523,9 @@ fn complex_nan_tuple_reduction_order_and_conversion_buffers_match_numpy() {
         (DType::Complex128, DType::Complex64),
         (DType::Complex128, DType::F32),
     ] {
+        // Release the large conversion-boundary fixtures after each dtype
+        // pair. The NumPy subprocess parses the entire batch in memory.
+        let mut batch = OracleBatch::default();
         let large = if source == DType::Complex64 {
             1e8
         } else {
@@ -556,8 +558,8 @@ fn complex_nan_tuple_reduction_order_and_conversion_buffers_match_numpy() {
                 }
             }
         }
+        batch.assert_matches_numpy();
     }
-    batch.assert_matches_numpy();
 }
 
 #[test]
@@ -966,6 +968,11 @@ fn complex_tuple_rejects_unrepresentable_physical_output_capacity() {
         for keepdims in [false, true] {
             for dtype in [DType::Complex64, DType::Complex128] {
                 for result in [
+                    array.reduce_sum_with_dtype(Some(0), keepdims, dtype),
+                    array.reduce_prod_with_dtype(Some(0), keepdims, dtype),
+                    array.reduce_mean_with_dtype(Some(0), keepdims, dtype),
+                    array.reduce_var_with_dtype(Some(0), keepdims, 0, dtype),
+                    array.reduce_std_with_dtype(Some(0), keepdims, 0, dtype),
                     array.reduce_sum_axes_with_dtype(&[0], keepdims, dtype),
                     array.reduce_prod_axes_with_dtype(&[0], keepdims, dtype),
                     array.reduce_mean_axes_with_dtype(&[0], keepdims, dtype),
@@ -985,6 +992,18 @@ fn complex_tuple_rejects_unrepresentable_physical_output_capacity() {
             }
             // Default complex nanvar/nanstd have real results, but their
             // intermediate complex mean must also fit before counts allocate.
+            for result in [
+                array.reduce_sum(Some(0), keepdims),
+                array.reduce_prod(Some(0), keepdims),
+                array.reduce_mean(Some(0), keepdims),
+                array.reduce_var(Some(0), keepdims, 0),
+                array.reduce_std(Some(0), keepdims, 0),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(UFuncError::Shape(fnp_ndarray::ShapeError::Overflow))
+                ));
+            }
             for op in [
                 "sum", "prod", "mean", "var", "std", "nansum", "nanprod", "nanmean", "nanvar",
                 "nanstd",
@@ -1000,7 +1019,6 @@ fn complex_tuple_rejects_unrepresentable_physical_output_capacity() {
 
 #[test]
 fn complex_tuple_explicit_dtype_conversion_buffers_match_numpy() {
-    let mut batch = OracleBatch::default();
     for (source, dtype) in [
         (DType::Complex64, DType::Complex128),
         (DType::Complex128, DType::Complex64),
@@ -1008,6 +1026,7 @@ fn complex_tuple_explicit_dtype_conversion_buffers_match_numpy() {
         (DType::Complex128, DType::F32),
         (DType::Complex128, DType::F16),
     ] {
+        let mut batch = OracleBatch::default();
         let large = if dtype == DType::F16 {
             2048.0
         } else if matches!(dtype, DType::F32 | DType::Complex64) {
@@ -1034,8 +1053,8 @@ fn complex_tuple_explicit_dtype_conversion_buffers_match_numpy() {
                 }
             }
         }
+        batch.assert_matches_numpy();
     }
-    batch.assert_matches_numpy();
 }
 
 #[test]
