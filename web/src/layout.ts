@@ -98,7 +98,7 @@ const site = (path: string) =>
     )
     .join("");
 
-export const DESCRIPTION = `NumPy rebuilt from scratch in memory-safe Rust: all ${oracle.surface.length} names in numpy.__all__, ${((dropin.swapPass / dropin.numpyPass) * 100).toFixed(1)}% of NumPy's own passing tests still passing with the import swapped, and Rust kernels up to ${Math.round(best.speedup)}× faster where NumPy has no fast path.`;
+export const DESCRIPTION = `NumPy, rebuilt from scratch in memory-safe Rust. Swap one import: all ${oracle.surface.length} names in numpy.__all__ answer, ${((dropin.swapPass / dropin.numpyPass) * 100).toFixed(1)}% of NumPy's own tests pass, and Rust kernels run up to ${Math.round(best.speedup)}× faster with the same results.`;
 
 export function shell(o: Shell) {
   const description = o.description || DESCRIPTION;

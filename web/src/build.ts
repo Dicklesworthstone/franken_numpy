@@ -165,7 +165,7 @@ for (const d of docs) {
     body: d.html,
   });
 }
-page({ path: "/docs/", title: "Docs", description: "Every section of the FrankenNumPy README, as a book you can search.", share: share("docs", "The FrankenNumPy README, set as a book."), head: docsHead, solid: true, body: docsIndex });
+page({ path: "/docs/", title: "Docs", description: `The FrankenNumPy handbook: installation, architecture, guarantees and evidence, in ${docs.length} searchable pages.`, share: share("docs", "The FrankenNumPy README, set as a book."), head: docsHead, solid: true, body: docsIndex });
 page({ path: "/search/", title: "Search the docs", share: share("search", "Search the FrankenNumPy docs."), head: docsHead, solid: true, body: searchPage });
 emit("404.html", shell({ path: "/404/", title: "Page not found", share: share("home", HOME_ALT), head: docsHead, solid: true, body: missing, version: asset }));
 

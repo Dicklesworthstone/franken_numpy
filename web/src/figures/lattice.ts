@@ -25,7 +25,10 @@ export interface Result {
   count?: number;
   operands?: Operand[];
   error?: { kind: string; message: string };
+  /** The whole call, from the page's side: the worker, the instance and the engine together. */
   ms: number;
+  /** The engine's own time for the broadcast, as it timed it (a reply that broadcast carries one). */
+  kernelMs?: number;
 }
 
 const CAP = 6; // cells drawn per axis; larger axes are drawn as six with their length labelled
@@ -87,11 +90,15 @@ export function noteHtml(r: Result) {
       ? `A zero stride repeats a value without copying it: ${grouped(r.count!)} results are read from ${grouped(oa!.stored)} + ${grouped(ob!.stored)} stored values.`
       : "No axis is repeated: every result cell reads a different stored value from each operand.";
 }
-/** The line that says what ran and how long it took. */
+/**
+ * The line that says what ran and, for a result, how long the engine itself took. A browser's clock moves in steps of
+ * 0.1 ms or coarser (performance.now() without cross-origin isolation), so a time under 1 ms is said as that. A
+ * refusal carries no time of the engine's, and the round trip through the worker is not the engine's time.
+ */
 export const engineHtml = (r: Result) =>
   r.error?.kind === "engine"
     ? "Computed when you change an operand, by the crates compiled to WebAssembly."
-    : `<span class="on">●</span> fnp-ndarray + fnp-dtype · WebAssembly · ${r.ms < 0.1 ? "under 0.1 ms" : `${r.ms.toFixed(2)} ms`}`;
+    : `<span class="on">●</span> fnp-ndarray + fnp-dtype · WebAssembly${r.kernelMs === undefined ? "" : ` · ${r.kernelMs < 1 ? "under 1 ms" : `${r.kernelMs.toFixed(1)} ms`}`}`;
 
 interface Block {
   tone: Tone;

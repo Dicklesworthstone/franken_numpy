@@ -1,5 +1,5 @@
 import type { Urls } from "../build";
-import { oracle } from "../data";
+import { dtypeCount, oracle } from "../data";
 import { docHref } from "../docs";
 import { blob, escape } from "../layout";
 import { answer } from "../answers";
@@ -73,7 +73,7 @@ export function renderExact(urls: Urls) {
     section({
       id: "rng",
       eyebrow: "Random streams",
-      title: `${rng.draws} draws, *every bit compared*.`,
+      title: `${rng.bitgens.length} bit generators, ${methods.length} methods: *every bit matches*.`,
       kicker: `fnp-random, compiled to WebAssembly, draws in this tab; NumPy ${oracle.captured_with.numpy} drew the same ${rng.draws} when the page was built. Type your own seed to get the line of Python that checks it.`,
       more: ["Determinism guarantees", docHref("determinism-guarantees")],
       body: figure({
@@ -105,7 +105,7 @@ export function renderExact(urls: Urls) {
     section({
       id: "promotion",
       eyebrow: "Type promotion",
-      title: "196 dtype pairs, *one answer each*.",
+      title: `${oracle.promotion.dtypes.length ** 2} dtype pairs, *one answer each*.`,
       kicker:
         "fnp-dtype computes the table in this tab and checks it against `numpy.result_type`. `promote` has no fallback arm, so a new dtype without rules does not compile.",
       more: ["The dtype system", docHref("dtype-system-fnp-dtype")],
@@ -123,7 +123,7 @@ export function renderExact(urls: Urls) {
           "data-frame",
           true,
         )}</p></div></div>${embed("promotion", oracle.promotion)}`,
-        note: "Only the 14 numeric dtypes are shown. The table is symmetric, and `uint64` with any signed integer gives `float64`: NumPy has no integer type that holds both 2^64 − 1 and negative numbers.",
+        note: `The ${oracle.promotion.dtypes.length} numeric dtypes make ${oracle.promotion.dtypes.length ** 2} of the ${dtypeCount ** 2} pairs in fnp-dtype’s full table, which covers ${dtypeCount} dtypes. The table is symmetric, and \`uint64\` with any signed integer gives \`float64\`: NumPy has no integer type that holds both 2^64 − 1 and negative numbers.`,
       }),
     }) +
     section({

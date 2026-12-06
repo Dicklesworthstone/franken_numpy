@@ -1,5 +1,5 @@
 import type { Urls } from "../build";
-import { code, crateStats, fuzz, oracle, pyUnsafe } from "../data";
+import { code, crateStats, divergences, fuzz, hardenedError, oracle, pyUnsafe } from "../data";
 import { docHref } from "../docs";
 import { blob } from "../layout";
 import { answer } from "../answers";
@@ -30,31 +30,40 @@ const firstVerdict = verdictOf(files[opening]![0], firstFile, await answer("npy_
 const firstView = (perRow: number) =>
   `<div class="per-${perRow}">${fileHtml(files[opening]!, firstFile, perRow, numpyNameOf(oracle.captured_with.numpy), firstVerdict.html, firstVerdict.note)}</div>`;
 
-/** The four hardened guards, as docs/DIVERGENCES.md records their behavior in each mode. */
+/** The admission cap's default, in bytes, as the ledger row states it ("default 4 GiB"). */
+const capGiB = Number(divergences.find((d) => d.id === "DIV-HARDENED-ADMISSION-CAP")?.affected.match(/default (\d+) GiB/)?.[1]);
+if (!capGiB) throw Error("docs/DIVERGENCES.md no longer gives the admission cap's default in GiB");
+/** np.zeros(10**10) of float64: its size in bytes. */
+const zerosBytes = 10 ** 10 * 8;
+/** The reason fnp-io gives for a payload shorter than its header declares; the load row lists it. */
+const shortPayload = "io_read_payload_incomplete";
+if (!divergences.find((d) => d.id === "DIV-HARDENED-LOAD-BOUNDS")?.hardened.includes(shortPayload)) throw Error(`DIV-HARDENED-LOAD-BOUNDS no longer lists ${shortPayload}`);
+
+/** The four hardened guards, as docs/DIVERGENCES.md records their behavior in each mode, with each guard's own message. */
 const guards: [id: string, call: string, strict: string, hardened: string][] = [
   [
     "DIV-HARDENED-LINALG-NONFINITE",
     "np.linalg.solve(A, b)  # A holds a NaN",
     "NumPy’s answer, unchecked: a NaN-filled result with a RuntimeWarning.",
-    "LinAlgError: solve: array must not contain infs or NaNs (hardened mode)",
+    hardenedError("DIV-HARDENED-LINALG-NONFINITE", { OP: "solve" }),
   ],
   [
     "DIV-HARDENED-ADMISSION-CAP",
-    "np.zeros(10**10)  # 80 GB of float64",
+    `np.zeros(10**10)  # ${zerosBytes / 1e9} GB of float64`,
     "NumPy asks the OS for the memory. Under Linux overcommit it usually gets it, and the process dies later when the pages are touched.",
-    "MemoryError: zeros: requested array of 80000000000 bytes exceeds the hardened admission cap of 4294967296 bytes (FNP_HARDENED_MAX_ARRAY_BYTES)",
+    hardenedError("DIV-HARDENED-ADMISSION-CAP", { OP: "zeros", N: String(zerosBytes), M: String(capGiB * 2 ** 30) }),
   ],
   [
     "DIV-HARDENED-LOAD-BOUNDS",
     'np.load("crafted.npy")  # 2^40 elements declared, 16 bytes stored',
     "NumPy reads the header and allocates the declared array before reading the payload: an 8 TiB request.",
-    "ValueError: load: refused by the hardened fnp-io bounds (io_read_payload_incomplete): …",
+    hardenedError("DIV-HARDENED-LOAD-BOUNDS", { REASON: shortPayload, DETAIL: "…" }),
   ],
   [
     "DIV-HARDENED-SPAWN-BUDGET",
     "np.random.SeedSequence(0).spawn(10_000)",
     "10,000 child seed sequences, exactly as NumPy spawns them.",
-    "ValueError: SeedSequence.spawn(10000): more than 4096 children per call exceeds the hardened spawn budget (packet-007)",
+    hardenedError("DIV-HARDENED-SPAWN-BUDGET", { N: "10000" }),
   ],
 ];
 
@@ -70,7 +79,7 @@ export const hardened: Chapter = {
     // One of the files is the well-formed control.
     ["hostile", "Crafted files", String(files.length - 1), "files built to break a parser, read live in your browser"],
     ["modes", "Strict and hardened", String(guards.length), "guards hardened mode adds in front of NumPy’s behavior"],
-    ["unsafe", "Where unsafe lives", `${code.safeCrates} / ${code.crates}`, `crates forbid unsafe code; ${fuzz.targets} fuzz targets run against them`],
+    ["unsafe", "Memory safety", `${code.safeCrates} / ${code.crates}`, `crates forbid unsafe code; ${fuzz.targets} fuzz targets run against them`],
   ],
 };
 
@@ -136,8 +145,8 @@ export function renderHardened(urls: Urls) {
     section({
       id: "unsafe",
       eyebrow: "Memory safety",
-      title: "Unsafe code *lives in one crate*.",
-      kicker: `${code.safeCrates} of ${code.crates} crates forbid unsafe code. fnp-python, which reads NumPy’s buffers without copying, holds ${pyUnsafe.count} audited unsafe blocks and items, under a CI ceiling of ${pyUnsafe.ceiling}.`,
+      title: `*${code.safeCrates} of ${code.crates} crates* forbid unsafe code.`,
+      kicker: `The numeric core is safe Rust. fnp-python, the bridge that reads NumPy’s buffers without copying, holds the ${pyUnsafe.count} audited unsafe blocks and items, under a CI ceiling of ${pyUnsafe.ceiling}.`,
       more: ["The security model", docHref("security-model")],
       body: figure({
         name: "unsafe",

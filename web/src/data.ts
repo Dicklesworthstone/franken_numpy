@@ -49,8 +49,15 @@ export interface Crate {
   deps: string[];
   role: string;
 }
+/** The variants of fnp-dtype's `DType` enum; its promotion table pairs every one with every other. */
+export const dtypeCount = (() => {
+  const body = read("crates/fnp-dtype/src/lib.rs").match(/pub enum DType \{([^}]*)\}/)?.[1];
+  const n = body?.split("\n").filter((l) => /^\s*[A-Z]\w*,\s*$/.test(l)).length ?? 0;
+  if (!n) throw Error("crates/fnp-dtype/src/lib.rs has no `pub enum DType`");
+  return n;
+})();
 const ROLES: Record<string, string> = {
-  "fnp-dtype": "18 dtypes, the 324-pair promotion table and the five casting rules",
+  "fnp-dtype": `${dtypeCount} dtypes, the ${dtypeCount ** 2}-pair promotion table and the five casting rules`,
   "fnp-ndarray": "The Stride Calculus Engine: shapes, strides, broadcasting, reshape and views",
   "fnp-iter": "Transfer-loop selection, overlap-safe copies and the nditer state machine",
   "fnp-ufunc": "Elementwise ops, reductions, sorting, FFT, einsum, polynomials, strings, masked and datetime arrays",
@@ -218,6 +225,32 @@ export const perf = {
 };
 export const best = perf.cells.reduce((a, b) => (b.speedup > a.speedup ? b : a));
 
+/**
+ * The whole jobs of docs/PERF_RELEASE_READINESS_SCORECARD.md, from its table of current citable results: each
+ * workload as the table names it, its NumPy / FrankenNumPy ratio at each size (the bold figures before the
+ * conservative one) and the sizes, each as the table writes it ("2.2M", "4,096").
+ */
+export const wholeJobs = (() => {
+  const doc = "docs/PERF_RELEASE_READINESS_SCORECARD.md";
+  const section = read(doc)
+    .split(/^## /m)
+    .find((s) => s.startsWith("Current citable whole-job"));
+  if (!section) throw Error(`${doc} has no "Current citable whole-job" section`);
+  const date = section.match(/re-measured (\d{4}-\d{2}-\d{2})/)?.[1];
+  if (!date) throw Error(`${doc} does not say when its whole jobs were measured`);
+  const jobs = section
+    .split("\n")
+    .filter((l) => /^\| /.test(l) && !/^\| Workload |^\|-/.test(l))
+    .map((l) => {
+      const [workload, ratio, sizes] = l.split("|").slice(1, 4).map((c) => c.trim());
+      const ratios = (ratio ?? "").split("<br>")[0]!.replace(/\*/g, "").split("/").map((r) => Number(r.trim().replace(/x$/, "")));
+      const at = (sizes ?? "").split(" / ").map((s) => s.trim().split(" ")[0]!);
+      if (!workload || ratios.length < 2 || ratios.some((r) => !(r > 0)) || at.length !== ratios.length) throw Error(`${doc}: cannot read the row "${l}"`);
+      return { workload, ratios, sizes: at };
+    });
+  return { date, jobs };
+})();
+
 interface LossCell {
   name: string;
   n: number;
@@ -271,6 +304,23 @@ export const divergences: Divergence[] = (() => {
   return rows;
 })();
 export const ledgerDate = read("docs/DIVERGENCES.md").match(/\*\*Active rows: \d+\*\* \(as of ([\d-]+)\)/)?.[1] ?? "";
+
+/**
+ * The error a hardened guard raises, as its ledger row writes it (`raises Kind("message")`), with the row's
+ * placeholders (OP, N, M, REASON, DETAIL) filled in for one call: `MemoryError: zeros: requested array of …`.
+ * The build stops if the row is gone, has no such message, or names a placeholder `fill` leaves out.
+ */
+export function hardenedError(id: string, fill: Record<string, string>) {
+  const row = divergences.find((d) => d.id === id);
+  const said = row?.hardened.match(/raises (\w+)\("([^"]+)"\)/);
+  if (!said) throw Error(`docs/DIVERGENCES.md has no "raises Error(\"…\")" for ${id}`);
+  const message = said[2]!.replace(/\b(OP|N|M|REASON|DETAIL)\b/g, (key) => {
+    const value = fill[key];
+    if (value === undefined) throw Error(`${id}'s message needs a value for ${key}`);
+    return value;
+  });
+  return `${said[1]}: ${message}`;
+}
 
 /* ---------- NumPy's answers ---------- */
 export const oracle = JSON.parse(readFileSync(join(import.meta.dir, "oracle/numpy.json"), "utf8")) as {

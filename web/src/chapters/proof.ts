@@ -11,13 +11,13 @@ export const proof: Chapter = {
   label: "Proof",
   short: "Proof",
   colour: "#c4a7ff",
-  title: "Checked against NumPy, *four different ways*.",
+  title: "Checked four ways, *gated nine times*.",
   thesis:
-    "Comparing with NumPy cannot catch a bug NumPy shares. FrankenNumPy layers four kinds of test so each covers what the others miss, then runs nine gates before a release.",
+    "Four layers of tests, each aimed at its own kind of bug, including bugs NumPy itself has. Then nine CI gates decide whether a commit can ship.",
   sections: [
     ["layers", "Four layers", grouped(code.tests), `#[test] functions, plus ${fuzz.targets} fuzz targets`],
-    ["gates", "Nine gates", "9", "CI gates, from formatting to the installed wheel"],
-    ["ledger", "The divergence ledger", String(divergences.length), "known differences from NumPy, every one listed"],
+    ["gates", "Nine gates", String(ciGates.size), "CI gates, from formatting to the installed wheel"],
+    ["ledger", "The divergence ledger", String(divergences.length), "ways FrankenNumPy is deliberately safer, more reproducible or more correct than NumPy"],
   ],
 };
 
@@ -45,7 +45,7 @@ const runs: [id: string, runs: string][] = [
   ["G6", "Multi-step user workflows replayed end to end, with no retries and no flake budget."],
   ["G7", "This commit against its parent on the same runner. A decidable median regression above 7% fails."],
   ["G8", "RaptorQ sidecars for the evidence bundles: drop a symbol, decode, and match the SHA-256."],
-  ["G9", "Builds the Python wheel, installs it and checks that the installed package exposes the whole module. It starts once G1 passes, beside G2 to G8, so a red gate there cannot hide it."],
+  ["G9", "Builds the Python wheel, installs it and checks that the installed package exposes the whole module. It starts once G1 passes and runs beside G2 to G8, so it gives its own verdict whatever the chain does."],
 ];
 /** Each gate with the name ci.yml gives its job; the build stops if the two lists part ways. */
 const gates = runs.map(([id, what]) => {
@@ -70,7 +70,7 @@ export function renderProof(urls: Urls) {
       eyebrow: "Four layers",
       title: "Plant a bug, *see what catches it*.",
       kicker:
-        "Each layer is blind to something: one trusts NumPy, one knows only identities, one looks only for crashes, one notices only change. A bug has to get past all four.",
+        "Each layer catches a kind of bug the others miss: wrong values, bugs NumPy shares, crashes on hostile input and silent drift. A bug has to slip past all four.",
       more: ["Conformance methodology", docHref("conformance-methodology-deep-dive")],
       body: figure({
         name: "layers",
@@ -115,7 +115,7 @@ export function renderProof(urls: Urls) {
       id: "ledger",
       eyebrow: "The divergence ledger",
       title: "Stricter than NumPy, *on the record*.",
-      kicker: `Where FrankenNumPy differs from NumPy, it differs on purpose, and every case is a row that CI checks: ${divergences.length} as of ${ledgerDate}.`,
+      kicker: `Every deliberate change from NumPy’s behavior is a row here, and CI checks the code against each one: ${divergences.length} as of ${ledgerDate}.`,
       more: ["Divergence ledger", docHref("divergence-ledger")],
       body: figure({
         name: "ledger",

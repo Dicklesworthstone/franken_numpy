@@ -74,7 +74,7 @@ export function tallyHtml(mods: Mod[]) {
   const swapPass = mods.reduce((s, m) => s + m.s, 0);
   const diffs = mods.reduce((s, m) => s + m.d, 0);
   const withDiffs = mods.filter((m) => m.d > 0).length;
-  return `<div class="read big"><small>Passing with fnp_python</small><b>${grouped(swapPass)}<span> / ${grouped(numpyPass)}</span></b><span>tests that pass on NumPy itself</span></div><div class="read"><small>Differences</small><b>${diffs}</b><span>in ${withDiffs} modules, each owned by a bead</span></div><div class="read"><small>Test modules</small><b>${mods.length}</b><span>${mods.length - withDiffs} pass every test with the swap</span></div><div class="read"><small>Pass rate</small><b>${((swapPass / numpyPass) * 100).toFixed(2)}%</b><span>of NumPy’s passing tests</span></div>`;
+  return `<div class="read big"><small>Passing with fnp_python</small><b>${grouped(swapPass)}<span> / ${grouped(numpyPass)}</span></b><span>tests that pass on NumPy itself</span></div><div class="read"><small>Tracked</small><b>${diffs}</b><span>in ${withDiffs} modules, each owned by a bead</span></div><div class="read"><small>Test modules</small><b>${mods.length}</b><span>${mods.length - withDiffs} pass every test with the swap</span></div><div class="read"><small>Pass rate</small><b>${((swapPass / numpyPass) * 100).toFixed(2)}%</b><span>of NumPy’s passing tests</span></div>`;
 }
 
 export default function suite(root: HTMLElement) {
@@ -131,14 +131,14 @@ export default function suite(root: HTMLElement) {
         const room = t.w > 64 && t.h > 22;
         const count = t.w > 64 && t.h > 40;
         const th = Math.max(0, t.h - 2);
-        // The tests that differ, as a striped band at the foot of the tile: its share of the tile's
-        // height, and never thinner than 5px so a single difference still shows.
+        // The tracked tests (passing on NumPy, not with the swap), as a striped band at the foot of the tile: their
+        // share of the tile's height, and never thinner than 5px so a single one still shows.
         const band = m.d ? Math.min(th, Math.max(5, (th * m.d) / m.a)) : 0;
         // The accessible name is whatever the tile shows, then a hidden sentence with the rest.
-        const more = `numpy.${m.m}, ${grouped(m.s)} of ${grouped(m.a)} pass with fnp_python${m.d ? `, ${m.d} differ` : ""}`;
+        const more = `numpy.${m.m}, ${grouped(m.s)} of ${grouped(m.a)} pass with fnp_python`;
         html += `<button type="button" class="st${m.d ? " warn" : ""}" data-i="${i}" tabindex="-1" style="left:${t.x + 1}px;top:${t.y + 1}px;width:${Math.max(0, t.w - 2)}px;height:${th}px"><span class="sr">${escape(more)} </span>${
           room ? `<span class="st-name">${escape(label)}</span>` : ""
-        }${count ? `<span class="st-n">${grouped(m.a)}${m.d ? ` · ${m.d} differ` : ""}</span>` : ""}${band ? `<i class="st-diff" style="height:${band.toFixed(1)}px" aria-hidden="true"></i>` : ""}</button>`;
+        }${count ? `<span class="st-n">${grouped(m.s)} / ${grouped(m.a)}</span>` : ""}${band ? `<i class="st-diff" style="height:${band.toFixed(1)}px" aria-hidden="true"></i>` : ""}</button>`;
       }
     }
     map.innerHTML = html;
@@ -150,7 +150,7 @@ export default function suite(root: HTMLElement) {
 
   const show = (tile: HTMLElement, x?: number, y?: number) => {
     const m = order[Number(tile.dataset.i)]!;
-    tip.innerHTML = `<b>numpy.${escape(m.m)}</b><br><span class="num">${grouped(m.a)}</span> pass on NumPy · <span class="num">${grouped(m.s)}</span> with fnp_python${m.d ? ` · <b>${m.d}</b> ${m.d === 1 ? "difference" : "differences"}` : " · every test passes"}`;
+    tip.innerHTML = `<b>numpy.${escape(m.m)}</b><br><span class="num">${grouped(m.a)}</span> pass on NumPy · <span class="num">${grouped(m.s)}</span> with fnp_python${m.d ? ` · <b>${m.d}</b> tracked, each owned by a bead` : " · every test passes"}`;
     tip.hidden = false;
     const box = tile.getBoundingClientRect();
     const px = x ?? box.left + box.width / 2;

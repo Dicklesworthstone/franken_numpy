@@ -34,6 +34,9 @@ const passRate = ((suite.swapPass / suite.numpyPass) * 100).toFixed(1);
 const overflow = oracle.hostile.size_overflow;
 const overflowAsk = overflow?.numpy.message?.match(/allocate ([\d.]+ \w+)/)?.[1] ?? "96.0 GiB";
 const overflowBytes = (overflow?.hex.length ?? 288) / 2;
+/** The divergence ledger's rows by kind: hardened-mode guards, the other deliberate rows (rounding), and NumPy bugs fixed. */
+const hardenedOnly = divergences.filter((d) => d.id.startsWith("DIV-HARDENED-")).length;
+const deliberate = divergences.filter((d) => d.disposition === "intentional").length;
 
 /* ---------- The method, in four steps ---------- */
 const STEP_ICONS = {
@@ -46,7 +49,11 @@ const steps: [keyof typeof STEP_ICONS, string, string][] = [
   ["read", "Read NumPy for behavior", "Its C source is the specification. Nothing is translated line by line."],
   ["write", "Write it in safe Rust", `${code.safeCrates} of ${code.crates} crates forbid unsafe code; sizes are checked.`],
   ["compare", "Run NumPy as the oracle", "The same inputs go through both, compared bit for bit."],
-  ["ledger", "Write down what differs", `A difference is a fix, a test or a ledger row. ${divergences.length} rows today.`],
+  [
+    "ledger",
+    "Improve on it, on the record",
+    `${hardenedOnly} safety guards, ${deliberate - hardenedOnly} reproducible-rounding rules and ${divergences.length - deliberate} NumPy bugs fixed, each a ledger row CI checks.`,
+  ],
 ];
 const method = `<ol class="method reveal">${steps
   .map(
@@ -223,7 +230,7 @@ const cards: [cls: string, href: string, eyebrow: string, name: string, text: st
     "#dropin",
     `${dropin.number} · ${dropin.label}`,
     `Every name in numpy.__all__`,
-    `Change the import and all ${oracle.surface.length} names answer. ${grouped(suite.swapPass)} of the ${grouped(suite.numpyPass)} NumPy tests that pass on NumPy pass with the swap.`,
+    `Change the import and all ${oracle.surface.length} names answer, and ${passRate}% of NumPy’s ${grouped(suite.numpyPass)} passing tests pass with the swap.`,
     ["fnp_python", `${passRate}% of NumPy’s tests`],
     surfaceArt,
   ],
@@ -240,7 +247,7 @@ const cards: [cls: string, href: string, eyebrow: string, name: string, text: st
     "c-speed",
     "#speed",
     `${speed.number} · ${speed.label}`,
-    `Up to ${times(best.speedup)} where NumPy has no fast path`,
+    `Up to ${times(best.speedup)} faster, same answers`,
     "float16, integer matrix multiply, strings and set membership run Rust kernels, timed against NumPy with outputs checked equal.",
     ["fnp-ufunc", "fnp-linalg"],
     speedArt,
@@ -319,8 +326,6 @@ const drawn = (hex: string) => {
   return String(v.getFloat64(0));
 };
 const firstDraws = (oracle.rng.series["PCG64DXSM/12345"]?.standard_normal ?? []).slice(0, 3).map(drawn);
-const hardenedOnly = divergences.filter((d) => d.id.startsWith("DIV-HARDENED-")).length;
-const deliberate = divergences.filter((d) => d.disposition === "intentional").length;
 const ledgerBar = [
   ["Safety guards", hardenedOnly, "h"],
   ["Reproducible rounding", deliberate - hardenedOnly, "r"],
@@ -330,10 +335,10 @@ const jobs: Job[] = [
   {
     name: "Try it without porting anything",
     href: "#suite",
-    today: "Moving to another array library means rewriting code against a new API, then finding its behavior differences in production.",
+    today: "Moving to another array library means rewriting code against a new API, then learning its quirks in production.",
     after: `Change one import. All ${oracle.surface.length} names in \`numpy.__all__\` answer, and ${grouped(suite.swapPass)} of the ${grouped(suite.numpyPass)} NumPy tests that pass on NumPy pass with the swap made.`,
     big: `${passRate}%`,
-    small: "of NumPy’s passing tests still pass",
+    small: "of NumPy’s own tests pass with the swap",
     show: `${lines("The one-line change", "! - import numpy as np", "= + import fnp_python as np")}<div class="meter" role="img" aria-label="${grouped(suite.swapPass)} of ${grouped(suite.numpyPass)} tests pass"><i style="--w:${passRate}%"></i></div><p class="meter-cap"><b class="num">${grouped(suite.swapPass)}</b> of ${grouped(suite.numpyPass)} NumPy tests, across ${suite.modules} test modules</p>`,
   },
   {
@@ -375,7 +380,7 @@ const jobs: Job[] = [
   {
     name: "Reproduce a random stream anywhere",
     href: "#rng",
-    today: "A seeded NumPy stream can only be drawn again by NumPy. A Rust service, or a second implementation, draws different numbers.",
+    today: "A seeded NumPy stream can only be drawn again by NumPy. A Rust service, or a second implementation, draws other numbers.",
     after: `fnp-random draws NumPy’s streams bit for bit for all ${oracle.rng.bitgens.length} bit generators, from Python or from pure Rust.`,
     big: "64 / 64",
     small: "bits per draw, compared",
@@ -438,7 +443,7 @@ const jobs: Job[] = [
     name: "Get NumPy’s answers, minus its bugs",
     href: "#ledger",
     today: "A compatible library either copies the original’s bugs or drifts from it in ways you find out about later.",
-    after: `FrankenNumPy matches NumPy on purpose and differs on purpose: safety guards, bytes that reproduce on every machine, and NumPy bugs fixed. All ${divergences.length} cases are on record, and CI holds the code to them.`,
+    after: `Every deliberate change from NumPy’s behavior is a ledger row that CI checks: ${hardenedOnly} safety guards, ${deliberate - hardenedOnly} rules that give the same bytes on every machine, and ${divergences.length - deliberate} NumPy bugs fixed.`,
     big: String(divergences.length - deliberate),
     small: "NumPy bugs fixed, on the record",
     show: `<div class="ledger-bar" role="img" aria-label="${ledgerBar.map(([l, n]) => `${n} ${l}`).join(", ")}">${ledgerBar

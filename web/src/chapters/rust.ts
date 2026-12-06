@@ -15,7 +15,7 @@ export const rust: Chapter = {
   sections: [
     ["crates", "The crates", String(code.crates), `crates on crates.io, ${Math.round(code.lines / 1000)}k lines of Rust`],
     ["code", "In code", grouped(code.pubFns), "public functions, and four short examples to start from"],
-    ["engine", "In this page", `${Math.round(engine.bytes / 1024)} KB`, "of WebAssembly built from the same crates runs every live figure here"],
+    ["engine", "In this page", `${Math.round(engine.gzip / 1024)} KB`, "compressed: one download of the same crates runs every live figure here"],
   ],
 };
 
@@ -174,7 +174,7 @@ export function renderRust(urls: Urls) {
       body: `<ol class="engine-flow reveal">
 <li><p class="micro">The crates</p><p class="ef-chips">${engine.crates.map((c) => `<code>${c}</code>`).join("")}</p><p class="ef-note">The source the Python module and crates.io ship.</p></li>
 <li><p class="micro">Compiled</p><p class="ef-cmd"><code>cargo build --target wasm32-wasip1</code></p><p class="ef-note">The crates are built as they are; a small wrapper reads one request and writes one answer.</p></li>
-<li class="ef-big"><p class="micro">Downloaded once</p><p class="ef-size"><b class="num">${Math.round(engine.bytes / 1024)}</b> KB</p><p class="ef-note">${Math.round(engine.gzip / 1024)} KB compressed, cached for a year.</p></li>
+<li class="ef-big"><p class="micro">Downloaded once</p><p class="ef-size"><b class="num">${Math.round(engine.gzip / 1024)}</b> KB</p><p class="ef-note">Compressed, and cached for a year: ${grouped(Math.round(engine.bytes / 1024))} KB of WebAssembly once unpacked.</p></li>
 <li><p class="micro">Run here</p><ul class="ef-uses">${liveFigures.map(([label, href]) => `<li><a href="${href}">${label}</a></li>`).join("")}</ul></li>
 </ol>`,
     }) +

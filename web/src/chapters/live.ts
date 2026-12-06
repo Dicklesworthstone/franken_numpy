@@ -74,7 +74,7 @@ export function renderLive(urls: Urls) {
           "data-frame",
           true,
         )}</p><p class="la-ms" data-ms>${mark(msHtml(linalgFirst), "data-frame", true)}</p></div></div>${embed("linalg", presets)}`,
-        note: `NumPy’s answers for the presets were captured with \`numpy.linalg\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64). These are fnp-linalg’s own pure-Rust kernels, the ones fnp_python runs for \`solve\` and for stacks of matrices. They avoid fused multiply-add, so their results are the same bytes on every machine.`,
+        note: `NumPy’s answers for the presets were captured with \`numpy.linalg\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64). These are fnp-linalg’s own pure-Rust kernels, the ones a Rust program gets from the crate. They avoid fused multiply-add, so their results are the same bytes on every machine.`,
       }),
     }) +
     section({

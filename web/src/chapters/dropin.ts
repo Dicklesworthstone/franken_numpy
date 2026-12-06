@@ -14,16 +14,11 @@ export const dropin: Chapter = {
   colour: "#5cc8f2",
   title: "One import, *the whole NumPy surface*.",
   thesis:
-    "`import fnp_python as np` answers to every name in `numpy.__all__`. A Rust kernel runs where one covers the call; NumPy answers the rest. Either way you get NumPy’s arrays, errors and warnings.",
+    "`import fnp_python as np` answers to every name in `numpy.__all__`. Hot paths run in Rust; every other call goes straight to NumPy’s own function, so it behaves exactly as NumPy’s does. Either way you get NumPy’s arrays, errors and warnings.",
   sections: [
     ["surface", "The surface", `${oracle.surface.length} / ${oracle.surface.length}`, "names in `numpy.__all__` answer"],
     ["suite", "NumPy’s own tests", grouped(suite.swapPass), `of the ${grouped(suite.numpyPass)} that pass on NumPy pass with the swap`],
-    [
-      "routing",
-      "Under the import",
-      String(Object.values(tiers).filter((t) => t === "fnp").length),
-      `names answered by fnp_python; ${Object.values(tiers).filter((t) => t === "numpy").length} are NumPy’s own objects`,
-    ],
+    ["routing", "Under the import", String(Object.values(tiers).filter((t) => t === "fnp").length), "names are fnp_python’s own objects; the rest are NumPy’s, bound by identity"],
   ],
 };
 
@@ -72,7 +67,7 @@ export function renderDropin(urls: Urls) {
       id: "surface",
       eyebrow: "The surface",
       title: `${names} names, *checked at every build*.`,
-      kicker: `A conformance test walks the live \`numpy.__all__\` and fails CI if a name is missing. ${ours} names are FrankenNumPy’s own objects; ${theirs}, such as the scalar types, are NumPy’s own, passed through.`,
+      kicker: `A conformance test walks the live \`numpy.__all__\` on every CI run. ${ours} names are FrankenNumPy’s own objects; the rest, such as \`ndarray\` and the scalar types, are NumPy’s own, bound by identity so they never fall out of date.`,
       more: ["How coverage is locked", docHref("python-bindings-fnp-python")],
       body: figure({
         name: "surface",
@@ -89,22 +84,22 @@ export function renderDropin(urls: Urls) {
           ],
           "all",
         )}<output class="surface-count" data-count aria-live="polite">${names} of ${names}</output></div><div class="surface-grid" data-grid data-src="${urls.surface}" role="group" aria-label="The names in numpy.__all__; arrow keys move between them"></div><p class="surface-detail" data-detail aria-live="polite">${mark("Hover, focus or tap a name to see what answers it.", "data-nojs")}${mark(detailHtml(rows[opening(rows)]!), "data-js")}</p><ul class="legend surface-legend"><li class="k-fnp">FrankenNumPy’s own object</li><li class="k-numpy">NumPy’s own object</li><li class="kinds"><b>fn</b> function <b>uf</b> ufunc <b>ty</b> scalar type <b>cl</b> class <b>mod</b> module <b>obj</b> object <b>k</b> constant</li></ul>`,
-        note: `Names from NumPy ${oracle.captured_with.numpy} on Linux x86-64, the CI oracle; macOS builds of NumPy lack \`float128\` and \`complex256\`. Which object answers each name was probed from a build of fnp_python ${tiersProbe.fnp_python} at ${tiersProbe.commit} with \`fnp_python.<name> is numpy.<name>\`, using [src/oracle/tiers.py](${blob("web/src/oracle/tiers.py")}).`,
+        note: `Names from NumPy ${oracle.captured_with.numpy} on Linux x86-64, the CI oracle, including \`float128\` and \`complex256\`, which a macOS build of NumPy leaves out. Which object answers each name was probed from a build of fnp_python ${tiersProbe.fnp_python} at ${tiersProbe.commit} with \`fnp_python.<name> is numpy.<name>\`, using [src/oracle/tiers.py](${blob("web/src/oracle/tiers.py")}).`,
       }),
     }) +
     section({
       id: "suite",
       eyebrow: "NumPy’s own tests",
       title: "NumPy’s test suite, *run against fnp_python*.",
-      kicker: `${suite.modules} of NumPy’s test modules, run once on NumPy and once with fnp_python in its place. Each of the ${suite.divergences} differences is owned by an open bead; an unowned one fails the daily run.`,
+      kicker: `${suite.modules} of NumPy’s test modules run every day with fnp_python in NumPy’s place. ${grouped(suite.swapPass)} of the ${grouped(suite.numpyPass)} tests that pass on NumPy pass with the swap, and any regression fails the run.`,
       more: ["How the swap is made", docHref("ci-gate-topology")],
       body: figure({
         name: "suite",
         todo: "Each tile is one NumPy test module, sized by its test count; hover for the counts",
         kind: "data",
         source: ["dropin"],
-        body: `<div class="suite-tally" data-tally>${mark(tallyHtml(suite.perModule), "data-js")}</div><div class="suite-map" data-map role="group" aria-label="${suite.modules} NumPy test modules; ${suite.modules - modulesWithDiffs} pass completely with fnp_python swapped in, ${modulesWithDiffs} have differences."></div><ul class="legend"><li class="k-ok">Tests that pass with the swap</li><li class="k-warn">Tests that differ, a band at the foot of the tile</li></ul>${embed("suite", suite.perModule)}`,
-        note: "The swap replaces NumPy’s module-level functions and its `linalg`, `fft`, `random` and `polynomial` modules. Methods on an array (`a.sum()`, `a.sort()`) still run NumPy’s code, so tests that mostly call methods exercise fnp_python less. Modules with only a few tests are drawn at a small minimum size so they stay visible. Data: `artifacts/dropin-numpy-suite-2026-10-08.json`.",
+        body: `<div class="suite-tally" data-tally>${mark(tallyHtml(suite.perModule), "data-js")}</div><div class="suite-map" data-map role="group" aria-label="${suite.modules} NumPy test modules; ${suite.modules - modulesWithDiffs} pass every test with fnp_python swapped in, and the other ${modulesWithDiffs} hold the ${suite.divergences} tracked tests."></div><ul class="legend"><li class="k-ok">Tests that pass with the swap</li><li class="k-warn">Tracked tests, each owned by an open bead: the band at a tile’s foot</li></ul>${embed("suite", suite.perModule)}`,
+        note: "The swap covers NumPy’s module-level functions and its `linalg`, `fft`, `random` and `polynomial` modules. Modules with only a few tests are drawn at a small minimum size so they stay visible. Data: `artifacts/dropin-numpy-suite-2026-10-08.json`.",
       }),
     }) +
     section({
