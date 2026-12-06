@@ -11,6 +11,17 @@
 //! - `fft`: fnp-ufunc's FFT (`UFuncArray::fft` / `rfft`) and its sample frequencies
 //! - `sample`: fnp-random draws, then fnp-ufunc's histogram and reductions over all of them
 //! - `ufunc_bench`: one fnp-ufunc kernel (sort, cumsum or isin) on data fnp-random draws, timed
+//! - `batch`: many of the requests above in one run, each through the same dispatch
+//! - `fingerprint`: up to a million fnp-random draws, their SHA-256 and a small picture of them
+//! - `pca`: fnp-ufunc's mean, std, broadcasting and `cov`, then fnp-linalg's `eigh_nxn`, on a table
+//! - `stft`: fnp-ufunc's Hann window, broadcasting, `rfft` and complex `abs`, frame by frame
+//! - `binary`: one fnp-ufunc binary ufunc on two generated arrays, broadcast and promoted
+//! - `svd_image`: fnp-linalg's `svd_mxn_full` of a small grayscale picture, and fnp-ufunc's
+//!   matmul for its best rank-k approximations
+//!
+//! Some ops add glue around the crates: slicing frames and columns, ordering eigenvectors,
+//! scaling to bytes for a picture, base64. Each says which parts are glue and which are crate
+//! code; none of the glue computes a number that is compared with NumPy's.
 //!
 //! Floats travel as the hex of their IEEE-754 bits where the page compares them with
 //! NumPy's bit for bit; elsewhere as JSON numbers, whose shortest form still names the exact
@@ -23,12 +34,12 @@
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use fnp_dtype::{DType, promote};
+use fnp_dtype::{ArrayStorage, DType, promote};
 use fnp_io::{IOError, IOSupportedDType, LoadBytes, NpyHeader};
 use fnp_linalg::LinAlgError;
 use fnp_ndarray::{MemoryOrder, ShapeError, broadcast_shapes, broadcast_strides, contiguous_strides, element_count};
 use fnp_random::{BitGenerator, BitGeneratorKind, Generator, RandomError, SeedSequence};
-use fnp_ufunc::{UFuncArray, UFuncError};
+use fnp_ufunc::{BinaryOp, UFuncArray, UFuncError, take_float_error_events};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -47,32 +58,41 @@ fn main() {
     };
     let reply = match parsed {
         Err(message) => fail("request", &message),
-        Ok(req) => {
-            let mut req = req;
-            let op = req.get("op").and_then(Value::as_str).unwrap_or("").to_string();
-            let mut out = match op.as_str() {
-                "info" => info(),
-                "broadcast" => broadcast(&req),
-                "promote" => promote_table(),
-                "rng" => rng(&req),
-                "raw" => raw(&req),
-                "npy_save" => npy_save(&req),
-                "npy_load" => npy_load(&mut req),
-                "linalg" => linalg(&req),
-                "fft" => fft(&req),
-                "sample" => sample(&req),
-                "ufunc_bench" => ufunc_bench(&req),
-                other => fail("request", &format!("unknown op {other:?}")),
-            };
-            if let Value::Object(map) = &mut out {
-                map.insert("op".into(), Value::String(op.to_string()));
-            }
-            out
-        }
+        Ok(mut req) => dispatch(&mut req),
     };
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(reply.to_string().as_bytes());
     let _ = stdout.flush();
+}
+
+/// Runs one parsed request and names its op in the reply. `batch` runs each of its requests
+/// through here too.
+fn dispatch(req: &mut Value) -> Value {
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut out = match op.as_str() {
+        "info" => info(),
+        "broadcast" => broadcast(req),
+        "promote" => promote_table(),
+        "rng" => rng(req),
+        "raw" => raw(req),
+        "npy_save" => npy_save(req),
+        "npy_load" => npy_load(req),
+        "linalg" => linalg(req),
+        "fft" => fft(req),
+        "sample" => sample(req),
+        "ufunc_bench" => ufunc_bench(req),
+        "batch" => batch(req),
+        "fingerprint" => fingerprint(req),
+        "pca" => pca(req),
+        "stft" => stft(req),
+        "binary" => binary(req),
+        "svd_image" => svd_image(req),
+        other => fail("request", &format!("unknown op {other:?}")),
+    };
+    if let Value::Object(map) = &mut out {
+        map.insert("op".into(), Value::String(op));
+    }
+    out
 }
 
 fn fail(kind: &str, message: &str) -> Value {
@@ -228,7 +248,9 @@ fn shape_error(e: &ShapeError) -> Value {
 /// Broadcasts N operands the way a ufunc does: the output shape from
 /// `broadcast_shapes`, the output dtype by folding `promote`, and each operand's
 /// byte strides before and after broadcasting (0 on every axis it is repeated along).
+/// A successful reply also carries `ms`, the engine's own time for all of this.
 fn broadcast(req: &Value) -> Value {
+    let t = Instant::now();
     let Some(shapes) = req.get("shapes").and_then(Value::as_array) else {
         return fail("request", "shapes must be a list of lists of non-negative integers");
     };
@@ -302,6 +324,7 @@ fn broadcast(req: &Value) -> Value {
         "itemsize": result_dtype.item_size(),
         "count": count,
         "operands": operands,
+        "ms": ms_since(t),
     })
 }
 
@@ -619,7 +642,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
     // Hex digits only: `from_str_radix` alone would also take a leading sign.
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len())
@@ -729,7 +752,7 @@ fn file_bytes(req: &mut Value) -> Result<Vec<u8>, Value> {
 /// Standard base64 with `=` padding.
 fn unb64(s: &str) -> Option<Vec<u8>> {
     let s = s.as_bytes();
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return None;
     }
     let sextet = |c: u8| -> Option<u32> {
@@ -864,7 +887,7 @@ fn preview_npy(m: &mut Map<String, Value>, bytes: &[u8], npy: &fnp_io::NpyArrayB
     }
     if let Some(d) = ufunc_dtype(dtype)
         && let Ok(all) = UFuncArray::new(vec![values.len()], values, d)
-        && all.values().len() > 0
+        && !all.values().is_empty()
     {
         let scalar = |r: Result<UFuncArray, UFuncError>| r.ok().and_then(|a| a.values().first().copied());
         let t = Instant::now();
@@ -907,7 +930,8 @@ fn shown(values: &[f64], d: IOSupportedDType) -> Vec<Value> {
                 T::F16 | T::F16Be => py_f16(v),
                 T::F32 | T::F32Be => py_special(v).unwrap_or_else(|| numpy_float(&format!("{:e}", v as f32), v, 1e6)),
                 T::F64 | T::F64Be => py_f64(v),
-                T::U64 | T::U64Be if v >= 9.223_372_036_854_775_807e18 => format!("{}", v as u64),
+                // 2^63, the least float64 above i64::MAX.
+                T::U64 | T::U64Be if v >= 9.223_372_036_854_776e18 => format!("{}", v as u64),
                 _ if v.is_finite() => format!("{}", v as i64),
                 _ => py_f64(v),
             })
@@ -919,14 +943,13 @@ fn shown(values: &[f64], d: IOSupportedDType) -> Vec<Value> {
 /// round above 2^53.
 fn wide_ints(payload: &[u8], d: IOSupportedDType, k: usize) -> Option<Vec<Value>> {
     use IOSupportedDType as T;
-    let read = |c: &[u8]| -> [u8; 8] { [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]] };
-    let text = |c: &[u8]| match d {
-        T::I64 => i64::from_le_bytes(read(c)).to_string(),
-        T::I64Be => i64::from_be_bytes(read(c)).to_string(),
-        T::U64 => u64::from_le_bytes(read(c)).to_string(),
-        _ => u64::from_be_bytes(read(c)).to_string(),
+    let text = |c: [u8; 8]| match d {
+        T::I64 => i64::from_le_bytes(c).to_string(),
+        T::I64Be => i64::from_be_bytes(c).to_string(),
+        T::U64 => u64::from_le_bytes(c).to_string(),
+        _ => u64::from_be_bytes(c).to_string(),
     };
-    matches!(d, T::I64 | T::I64Be | T::U64 | T::U64Be).then(|| payload.chunks_exact(8).take(k).map(|c| Value::String(text(c))).collect())
+    matches!(d, T::I64 | T::I64Be | T::U64 | T::U64Be).then(|| payload.as_chunks::<8>().0.iter().take(k).map(|c| Value::String(text(*c))).collect())
 }
 
 fn py_special(x: f64) -> Option<String> {
@@ -1219,7 +1242,7 @@ fn linalg(req: &Value) -> Value {
     let mut m = Map::new();
     m.insert("ok".into(), json!(true));
     m.insert("n".into(), json!(n));
-    put(&mut m, "det", fnp_linalg::det_nxn(&a, n), |d| fnum(d));
+    put(&mut m, "det", fnp_linalg::det_nxn(&a, n), fnum);
     if let Ok(d) = fnp_linalg::det_nxn(&a, n) {
         m.insert("det_bits".into(), bits(d));
     }
@@ -1383,4 +1406,723 @@ fn try_bench(req: &Value) -> Result<Value, Value> {
 /// The kernel names were checked on entry; this arm only satisfies the match.
 fn unreachable_kernel() -> Result<UFuncArray, UFuncError> {
     Err(UFuncError::Msg("unknown kernel".into()))
+}
+
+/* ---------------- shared helpers for the ops below ---------------- */
+
+/// Standard base64 with `=` padding, for byte pictures.
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let word = (at(0) << 16) | (at(1) << 8) | at(2);
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(char::from(ALPHABET[((word >> (18 - 6 * k)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The first value of a reduction's result (fnp-ufunc returns a 0-d or 1-element array).
+fn first_value(r: Result<UFuncArray, UFuncError>) -> Result<f64, Value> {
+    r.map(|a| a.values().first().copied().unwrap_or(f64::NAN)).map_err(|e| ufunc_error(&e))
+}
+
+/// A .npy file sent as standard base64 under `npy`, at most `max` bytes, read by fnp-io's `load`:
+/// its shape, its values as float64 in C order, and its descriptor. The request's copy of the text
+/// is taken out of it and dropped once decoded.
+fn npy_input(req: &mut Value, max: usize) -> Result<(Vec<usize>, Vec<f64>, IOSupportedDType), Value> {
+    let Some(Value::String(text)) = req.get_mut("npy").map(Value::take) else {
+        return Err(fail("request", "npy must be a .npy file as standard base64"));
+    };
+    if text.len() / 4 * 3 > max + 3 {
+        return Err(fail("request", &format!("the .npy file is larger than {} KiB", max >> 10)));
+    }
+    let bytes = unb64(&text).ok_or_else(|| fail("request", "npy must be standard base64"))?;
+    if bytes.len() > max {
+        return Err(fail("request", &format!("the .npy file is larger than {} KiB", max >> 10)));
+    }
+    fnp_io::load(&bytes).map_err(|e| io_error(&e))
+}
+
+/// A float request field within `lo..=hi`, or the default when absent.
+fn field_float(req: &Value, key: &str, lo: f64, hi: f64, default: f64) -> Result<f64, Value> {
+    match req.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| (lo..=hi).contains(x))
+            .ok_or_else(|| fail("request", &format!("{key} must be a number from {lo} to {hi}"))),
+    }
+}
+
+/* ---------------- many requests in one run ---------------- */
+
+/// The most requests one `batch` runs.
+const MAX_BATCH: usize = 1024;
+/// The most reply text one `batch` collects. Once its replies pass this, the requests left
+/// are not run, so that a batch of large replies cannot exhaust the module's memory.
+const MAX_BATCH_REPLY: usize = 64 * 1024 * 1024;
+
+/// Counts the bytes serde_json writes, without keeping them.
+struct Counter(usize);
+
+impl Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs each request in `requests`, in order, through the same dispatch as a request of its
+/// own, and returns their replies in a list, so that a page can run hundreds of small checks
+/// in one WASI run. Each reply is exactly what its request alone would get, `op` included.
+/// A batch inside a batch is refused, as is anything that is not a JSON object.
+fn batch(req: &mut Value) -> Value {
+    let Some(Value::Array(list)) = req.get_mut("requests").map(Value::take) else {
+        return fail("request", "requests must be a list of request objects");
+    };
+    if list.len() > MAX_BATCH {
+        return fail("request", &format!("requests holds {} requests; the limit is {MAX_BATCH}", list.len()));
+    }
+    let t = Instant::now();
+    let mut size = 0usize;
+    let mut replies = Vec::with_capacity(list.len());
+    for mut one in list {
+        let op = one.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        let refusal = if !one.is_object() {
+            Some(fail("request", "each request must be a JSON object"))
+        } else if op == "batch" {
+            Some(fail("request", "a batch cannot hold another batch"))
+        } else if size > MAX_BATCH_REPLY {
+            Some(fail("request", &format!("the batch's replies passed {} MiB, so this request was not run", MAX_BATCH_REPLY >> 20)))
+        } else {
+            None
+        };
+        let reply = match refusal {
+            Some(mut r) => {
+                if let Value::Object(m) = &mut r {
+                    m.insert("op".into(), Value::String(op));
+                }
+                r
+            }
+            None => dispatch(&mut one),
+        };
+        let mut counter = Counter(0);
+        let _ = serde_json::to_writer(&mut counter, &reply);
+        size = size.saturating_add(counter.0);
+        replies.push(reply);
+    }
+    json!({ "ok": true, "n": replies.len(), "replies": replies, "ms": ms_since(t) })
+}
+
+/* ---------------- a million draws, one fingerprint ---------------- */
+
+/// Up to a million draws from `Generator(<bitgen>(seed)).<dist>(...)` (the same names, parameters
+/// and defaults as `rng`), fingerprinted two ways.
+///
+/// - `sha256`: of the draws' bytes as NumPy stores them, little-endian float64 or int64 (`kind`),
+///   which are the bytes `numpy.save` writes after its header. The draws are fnp-random's; the
+///   hash is the sha2 crate's.
+/// - `thumb`: a picture of them, defined so that NumPy can redraw it byte for byte
+///   (src/oracle/capture.py). `lo` and `hi`, the least and greatest draw, are fnp-ufunc's `min`
+///   and `max`; the rest is glue. The draws are laid out row by row on a `side` × `side` square,
+///   `side` = ⌈√n⌉, with unfilled cells 0; each draw's byte is `min(255, ⌊(x − lo) / (hi − lo) · 256⌋)`
+///   (0 when hi = lo); and pixel (r, c) of the `size` × `size` picture is the cell at
+///   (⌊r · side / size⌋, ⌊c · side / size⌋). The picture travels as standard base64, one byte per
+///   pixel, row by row, with its own SHA-256.
+fn fingerprint(req: &Value) -> Value {
+    match try_fingerprint(req) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn try_fingerprint(req: &Value) -> Result<Value, Value> {
+    let (kind, ss) = seeded(req)?;
+    let mut g = Generator::from_seed_sequence(kind, &ss).map_err(|e| fail("BitGeneratorError", &format!("{e:?}")))?;
+    let n = field_count(req, "n", 1, 1_000_000, 1_000_000)? as usize;
+    let size = field_count(req, "thumb", 1, 1000, 500)? as usize;
+    let dist = req.get("dist").and_then(Value::as_str).unwrap_or("standard_normal");
+    let start = Instant::now();
+    let drawn = draw(&mut g, req, dist, n)?;
+    let ms_draw = ms_since(start);
+    let t = Instant::now();
+    let sha256 = drawn.sha256();
+    let ms_hash = ms_since(t);
+    let first = drawn.head(12);
+    let kind_name = drawn.kind();
+    let count = drawn.len();
+
+    let t = Instant::now();
+    let all = UFuncArray::new(vec![count], drawn.into_floats(), DType::F64).map_err(|e| ufunc_error(&e))?;
+    let lo = first_value(all.reduce_min(None, false))?;
+    let hi = first_value(all.reduce_max(None, false))?;
+    let (side, pixels) = thumbnail(all.values(), lo, hi, size);
+    let ms_thumb = ms_since(t);
+    let thumb_sha: String = Sha256::digest(&pixels).iter().map(|b| format!("{b:02x}")).collect();
+    Ok(json!({
+        "ok": true,
+        "bitgen": req.get("bitgen").and_then(Value::as_str).unwrap_or("PCG64DXSM"),
+        "dist": dist,
+        "n": count,
+        "kind": kind_name,
+        "sha256": sha256,
+        "first": first,
+        "lo": fnum(lo),
+        "hi": fnum(hi),
+        "thumb": { "size": size, "side": side, "format": "u8, row-major, standard base64", "b64": b64(&pixels), "sha256": thumb_sha },
+        "ms_draw": ms_draw,
+        "ms_hash": ms_hash,
+        "ms_thumb": ms_thumb,
+        "ms": ms_since(start),
+    }))
+}
+
+/// Glue: the picture `fingerprint` describes, and the side of the square the draws fill.
+fn thumbnail(x: &[f64], lo: f64, hi: f64, size: usize) -> (usize, Vec<u8>) {
+    let side = if x.is_empty() { 0 } else { (x.len() - 1).isqrt() + 1 };
+    let span = hi - lo;
+    let level = |v: f64| if span > 0.0 { ((v - lo) / span * 256.0).floor().min(255.0) as u8 } else { 0 };
+    let mut out = Vec::with_capacity(size * size);
+    for r in 0..size {
+        let row = r * side / size;
+        for c in 0..size {
+            let col = c * side / size;
+            out.push(x.get(row * side + col).map_or(0, |v| level(*v)));
+        }
+    }
+    (side, out)
+}
+
+/* ---------------- principal components ---------------- */
+
+const MAX_PCA_ROWS: usize = 2000;
+const MAX_PCA_COLS: usize = 8;
+
+/// The table `pca` works on, n × k, row-major: `npy`, a base64 .npy file of a 2-D real array read
+/// by fnp-io, or `table`, a list of rows of numbers. Every value must be finite.
+fn pca_table(req: &mut Value) -> Result<(usize, usize, Vec<f64>), Value> {
+    let limits = format!("the table must have 2 to {MAX_PCA_ROWS} rows and 2 to {MAX_PCA_COLS} columns of finite numbers");
+    let (n, k, values) = if req.get("npy").is_some() {
+        let (shape, values, dtype) = npy_input(req, 1 << 20)?;
+        if ufunc_dtype(dtype).is_none() {
+            return Err(fail("request", "npy must hold a real numeric array"));
+        }
+        let &[n, k] = shape.as_slice() else {
+            return Err(fail("request", "npy must hold a 2-D array, rows × columns"));
+        };
+        (n, k, values)
+    } else {
+        let rows_in = req
+            .get("table")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fail("request", "send the table as npy (a base64 .npy file) or as table (a list of rows)"))?;
+        let k = rows_in.first().and_then(Value::as_array).map_or(0, Vec::len);
+        if rows_in.len() > MAX_PCA_ROWS || k > MAX_PCA_COLS {
+            return Err(fail("request", &limits));
+        }
+        let mut values = Vec::with_capacity(rows_in.len() * k);
+        for row in rows_in {
+            let row = row
+                .as_array()
+                .filter(|r| r.len() == k)
+                .ok_or_else(|| fail("request", "every row of table must hold the same number of values"))?;
+            for x in row {
+                values.push(x.as_f64().ok_or_else(|| fail("request", &limits))?);
+            }
+        }
+        (rows_in.len(), k, values)
+    };
+    if !(2..=MAX_PCA_ROWS).contains(&n) || !(2..=MAX_PCA_COLS).contains(&k) || values.iter().any(|x| !x.is_finite()) {
+        return Err(fail("request", &limits));
+    }
+    Ok((n, k, values))
+}
+
+/// Principal components of a table: the columns `mask` selects are standardized, their covariance
+/// formed and its eigendecomposition taken, all by FrankenNumPy's crates:
+///
+/// - fnp-ufunc: `mean(axis=0)` and `std(axis=0, ddof=1)`, then `(x - mean) / std` broadcast along the
+///   rows, then `numpy.cov` with the columns as variables (`z.T.cov()`, ddof 1). The covariance of
+///   standardized columns is their correlation matrix.
+/// - fnp-linalg: `eigh_nxn`, the symmetric eigensolver, as `numpy.linalg.eigh`.
+/// - fnp-ufunc: the points projected on the first two components, `z @ [v1 v2]`.
+///
+/// Glue: picking the columns; listing the components in descending order of eigenvalue (eigh's are
+/// ascending); fixing each eigenvector's sign so that its largest entry by magnitude (the first of
+/// equals) is positive, so the picture does not flip; and each eigenvalue's share of their sum.
+/// NumPy's `eigh` fixes no sign, so its eigenvectors equal these up to sign.
+fn pca(req: &mut Value) -> Value {
+    match try_pca(req) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn try_pca(req: &mut Value) -> Result<Value, Value> {
+    let (n, k, values) = pca_table(req)?;
+    let mask = match req.get("mask") {
+        None | Some(Value::Null) => vec![true; k],
+        Some(v) => v
+            .as_array()
+            .filter(|a| a.len() == k)
+            .and_then(|a| a.iter().map(Value::as_bool).collect::<Option<Vec<bool>>>())
+            .ok_or_else(|| fail("request", &format!("mask must be a list of {k} booleans, one per column")))?,
+    };
+    let features: Vec<usize> = (0..k).filter(|&j| mask[j]).collect();
+    let m = features.len();
+    if m < 2 {
+        return Err(fail("request", "mask must select at least two columns"));
+    }
+    let picked: Vec<f64> = (0..n).flat_map(|i| features.iter().map(move |&j| (i, j))).map(|(i, j)| values[i * k + j]).collect();
+    let ue = |e: UFuncError| ufunc_error(&e);
+
+    let start = Instant::now();
+    let x = UFuncArray::new(vec![n, m], picked, DType::F64).map_err(ue)?;
+    let mean = x.reduce_mean(Some(0), true).map_err(ue)?;
+    let std = x.reduce_std(Some(0), true, 1).map_err(ue)?;
+    if let Some(j) = std.values().iter().position(|s| !(s.is_finite() && *s > 0.0)) {
+        return Err(fail("request", &format!("column {} is constant, so it cannot be standardized", features[j])));
+    }
+    let z = x.elementwise_binary(&mean, BinaryOp::Sub).and_then(|d| d.elementwise_binary(&std, BinaryOp::Div)).map_err(ue)?;
+    let ms_standardize = ms_since(start);
+
+    let t = Instant::now();
+    let cov = z.transpose(None).and_then(|zt| zt.cov()).map_err(ue)?;
+    let ms_cov = ms_since(t);
+
+    let t = Instant::now();
+    let (w, v) = fnp_linalg::eigh_nxn(cov.values(), m).map_err(|e| json!({ "ok": false, "error": linalg_error(&e) }))?;
+    let ms_eigh = ms_since(t);
+
+    // Glue: descending order, and each eigenvector's sign fixed.
+    let order: Vec<usize> = (0..m).rev().collect();
+    let eigenvalues: Vec<f64> = order.iter().map(|&c| w[c]).collect();
+    let mut vectors: Vec<Vec<f64>> = order.iter().map(|&c| (0..m).map(|r| v[r * m + c]).collect()).collect();
+    for col in &mut vectors {
+        let lead = (0..m).fold(0, |best, i| if col[i].abs() > col[best].abs() { i } else { best });
+        if col[lead] < 0.0 {
+            col.iter_mut().for_each(|x| *x = -*x);
+        }
+    }
+
+    let t = Instant::now();
+    let basis: Vec<f64> = (0..m).flat_map(|r| [vectors[0][r], vectors[1][r]]).collect();
+    let basis = UFuncArray::new(vec![m, 2], basis, DType::F64).map_err(ue)?;
+    let points = z.matmul(&basis).map_err(ue)?;
+    let ms_project = ms_since(t);
+    let ms = ms_since(start);
+
+    let total: f64 = eigenvalues.iter().sum();
+    let explained: Vec<f64> = eigenvalues.iter().map(|x| x / total).collect();
+    let pts = points.values();
+    let pc1: Vec<f64> = pts.iter().step_by(2).copied().collect();
+    let pc2: Vec<f64> = pts.iter().skip(1).step_by(2).copied().collect();
+    Ok(json!({
+        "ok": true,
+        "n": n,
+        "k": k,
+        "features": features,
+        "mean": fnums(mean.values()),
+        "std": fnums(std.values()),
+        "cov": rows(cov.values(), m),
+        "values": fnums(&eigenvalues),
+        "values_bits": hex_f64(&eigenvalues),
+        "vectors": vectors.iter().map(|c| fnums(c)).collect::<Vec<_>>(),
+        "explained": fnums(&explained),
+        "pc1": fnums(&pc1),
+        "pc2": fnums(&pc2),
+        "ms_standardize": ms_standardize,
+        "ms_cov": ms_cov,
+        "ms_eigh": ms_eigh,
+        "ms_project": ms_project,
+        "ms": ms,
+    }))
+}
+
+/* ---------------- short-time Fourier transform ---------------- */
+
+const MAX_STFT_SAMPLES: usize = 65_536;
+/// The most magnitudes one `stft` returns (frames × bins).
+const MAX_STFT_CELLS: usize = 1 << 20;
+
+/// The signal `stft` works on: `npy`, a base64 .npy file of a 1-D int16 or float64 array read by
+/// fnp-io, or `signal`, a list of finite numbers. At most 65,536 samples either way.
+fn stft_signal(req: &mut Value) -> Result<Vec<f64>, Value> {
+    if req.get("npy").is_some() {
+        let (shape, values, dtype) = npy_input(req, MAX_STFT_SAMPLES * 8 + 4096)?;
+        use IOSupportedDType as T;
+        if !matches!(dtype, T::I16 | T::I16Be | T::F64 | T::F64Be) || shape.len() != 1 {
+            return Err(fail("request", "npy must hold a 1-D int16 or float64 array"));
+        }
+        if values.len() > MAX_STFT_SAMPLES || values.iter().any(|x| !x.is_finite()) {
+            return Err(fail("request", &format!("the signal must hold at most {MAX_STFT_SAMPLES} finite samples")));
+        }
+        return Ok(values);
+    }
+    finite_list(req.get("signal"), "signal", MAX_STFT_SAMPLES)
+}
+
+/// A short-time Fourier transform: the signal cut into frames of `window` samples (a power of two,
+/// 16 to 1,024), frame f starting at sample f · `hop`, with no padding, so samples after the last
+/// whole frame are left out. Each frame's spectrum is `numpy.abs(numpy.fft.rfft(frame *
+/// numpy.hanning(window)))`, window/2 + 1 magnitudes:
+///
+/// - fnp-ufunc: `UFuncArray::hanning` (numpy.hanning, the symmetric Hann window); the product of
+///   every frame with it, broadcast along the frames; then each frame's `rfft` and `abs_complex`.
+/// - Glue: cutting the frames, and the picture. The magnitudes travel as bytes, one per magnitude,
+///   frame by frame, as standard base64 (`format` "u8db"): 20·log10(mag) placed on a 0..255 scale
+///   whose top is the loudest magnitude in the whole transform (`db_max`) and whose bottom is
+///   `db_range` decibels below it (default 80), rounded and clamped; a magnitude of 0 is byte 0.
+///   That is an eighth of the size of the float64 values, and a fifth of their JSON text or less.
+/// - `frame`: one frame's exact float64 magnitudes as well, as numbers and as the hex of their
+///   bits, for the comparison with NumPy.
+fn stft(req: &mut Value) -> Value {
+    match try_stft(req) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn try_stft(req: &mut Value) -> Result<Value, Value> {
+    let window = field_count(req, "window", 16, 1024, 256)? as usize;
+    if !window.is_power_of_two() {
+        return Err(fail("request", "window must be a power of two from 16 to 1024"));
+    }
+    let hop = field_count(req, "hop", 1, window as u64, (window / 4) as u64)? as usize;
+    let db_range = field_float(req, "db_range", 1.0, 200.0, 80.0)?;
+    let x = stft_signal(req)?;
+    if x.len() < window {
+        return Err(fail("request", &format!("the signal holds {} samples, fewer than one window of {window}", x.len())));
+    }
+    let frames = (x.len() - window) / hop + 1;
+    let bins = window / 2 + 1;
+    if frames * bins > MAX_STFT_CELLS {
+        return Err(fail("request", &format!("{frames} frames × {bins} bins is more than {MAX_STFT_CELLS} magnitudes; use a larger hop")));
+    }
+    let frame = match req.get("frame") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(field_count(req, "frame", 0, (frames - 1) as u64, 0)? as usize),
+    };
+    let ue = |e: UFuncError| ufunc_error(&e);
+
+    let start = Instant::now();
+    let hann = UFuncArray::hanning(window);
+    let mut cut = Vec::with_capacity(frames * window);
+    for f in 0..frames {
+        cut.extend_from_slice(&x[f * hop..f * hop + window]);
+    }
+    let framed = UFuncArray::new(vec![frames, window], cut, DType::F64).map_err(ue)?;
+    let windowed = framed.elementwise_binary(&hann, BinaryOp::Mul).map_err(ue)?;
+    let mut mags = Vec::with_capacity(frames * bins);
+    for one in windowed.values().chunks_exact(window) {
+        let spectrum = UFuncArray::new(vec![window], one.to_vec(), DType::F64)
+            .and_then(|a| a.rfft(None))
+            .and_then(|s| s.abs_complex())
+            .map_err(ue)?;
+        mags.extend_from_slice(spectrum.values());
+    }
+    let ms_fft = ms_since(start);
+
+    // Glue: the byte picture.
+    let t = Instant::now();
+    let peak = mags.iter().copied().fold(0.0f64, f64::max);
+    let db_max = 20.0 * peak.log10();
+    let bottom = db_max - db_range;
+    let bytes: Vec<u8> = mags
+        .iter()
+        .map(|&a| if a > 0.0 && db_max.is_finite() { ((20.0 * a.log10() - bottom) / db_range * 255.0).round().clamp(0.0, 255.0) as u8 } else { 0 })
+        .collect();
+    let ms_quantize = ms_since(t);
+
+    let mut out = json!({
+        "ok": true,
+        "n": x.len(),
+        "window": window,
+        "hop": hop,
+        "frames": frames,
+        "bins": bins,
+        "format": "u8db",
+        "db_max": fnum(db_max),
+        "db_range": db_range,
+        "b64": b64(&bytes),
+        "ms_fft": ms_fft,
+        "ms_quantize": ms_quantize,
+        "ms": ms_since(start),
+    });
+    if let (Some(f), Value::Object(m)) = (frame, &mut out) {
+        let exact = &mags[f * bins..(f + 1) * bins];
+        m.insert("frame".into(), json!({ "index": f, "start": f * hop, "mags": fnums(exact), "bits": hex_f64(exact) }));
+    }
+    Ok(out)
+}
+
+/* ---------------- one binary ufunc ---------------- */
+
+/// The most elements an operand or the result of `binary` may hold.
+const MAX_BINARY: usize = 4096;
+
+/// The real numeric dtypes `binary` takes: bool, the eight integer types and the three floats.
+fn real_dtype(name: &str) -> Option<DType> {
+    DType::parse(name).filter(|d| NUMERIC[..12].contains(d))
+}
+
+/// `full`'s fill value: a finite number; for an integer dtype a whole number within its range (and
+/// within ±2^53, where a JSON number is exact); for bool 0, 1, false or true.
+fn fill_value(spec: &Value, key: &str, dtype: DType) -> Result<f64, Value> {
+    let v = match spec.get("value") {
+        Some(Value::Bool(b)) => Some(f64::from(u8::from(*b))),
+        Some(v) => v.as_f64(),
+        None => None,
+    }
+    .filter(|x| x.is_finite())
+    .ok_or_else(|| fail("request", &format!("{key}.value must be a finite number for the full generator")))?;
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let (lo, hi) = match dtype {
+        DType::Bool => (0.0, 1.0),
+        DType::I8 => (-128.0, 127.0),
+        DType::I16 => (-32_768.0, 32_767.0),
+        DType::I32 => (-2_147_483_648.0, 2_147_483_647.0),
+        DType::I64 => (-EXACT, EXACT),
+        DType::U8 => (0.0, 255.0),
+        DType::U16 => (0.0, 65_535.0),
+        DType::U32 => (0.0, 4_294_967_295.0),
+        DType::U64 => (0.0, EXACT),
+        _ => return Ok(v),
+    };
+    if v.fract() != 0.0 || v < lo || v > hi {
+        return Err(fail("request", &format!("{key}.value must be a whole number from {lo} to {hi} for {}", numpy_name(dtype))));
+    }
+    Ok(v)
+}
+
+/// The largest whole number `arange` may reach in each integer dtype; bool has no arange here.
+fn arange_limit(dtype: DType) -> Option<f64> {
+    Some(match dtype {
+        DType::Bool => return None,
+        DType::I8 => 127.0,
+        DType::U8 => 255.0,
+        DType::I16 => 32_767.0,
+        _ => f64::INFINITY,
+    })
+}
+
+/// One operand of `binary`: `{shape, dtype, generator, value}`, built the way NumPy would build it
+/// with `ones(shape, dtype)`, `zeros(shape, dtype)`, `full(shape, value, dtype)` or
+/// `arange(count, dtype=dtype).reshape(shape)`, by fnp-ufunc's own constructors.
+fn binary_operand(req: &Value, key: &str) -> Result<UFuncArray, Value> {
+    let spec = req
+        .get(key)
+        .filter(|v| v.is_object())
+        .ok_or_else(|| fail("request", &format!("{key} must be an object: {{shape, dtype, generator, value}}")))?;
+    let shape = match spec.get("shape") {
+        None => Vec::new(),
+        Some(v) => usize_list(v).ok_or_else(|| fail("request", &format!("{key}.shape must be a list of non-negative integers")))?,
+    };
+    if shape.len() > 8 {
+        return Err(fail("request", &format!("{key}.shape must have rank 8 or less")));
+    }
+    let count = element_count(&shape).map_err(|e| shape_error(&e))?;
+    if count > MAX_BINARY {
+        return Err(fail("request", &format!("{key} holds {count} elements; the limit is {MAX_BINARY}")));
+    }
+    let name = spec.get("dtype").and_then(Value::as_str).unwrap_or("float64");
+    let dtype = real_dtype(name).ok_or_else(|| fail("dtype", &format!("{key}.dtype must be bool, an integer or a float dtype, not {name:?}")))?;
+    let made = match spec.get("generator").and_then(Value::as_str).unwrap_or("ones") {
+        "ones" => UFuncArray::ones(shape, dtype),
+        "zeros" => UFuncArray::zeros(shape, dtype),
+        "full" => UFuncArray::full(shape, fill_value(spec, key, dtype)?, dtype),
+        "arange" => {
+            let reach = count.saturating_sub(1) as f64;
+            match arange_limit(dtype) {
+                Some(limit) if reach <= limit => {}
+                _ => return Err(fail("request", &format!("{key}: arange of {count} values does not fit in {}", numpy_name(dtype)))),
+            }
+            let dims = shape
+                .iter()
+                .map(|&d| isize::try_from(d).ok())
+                .collect::<Option<Vec<isize>>>()
+                .ok_or_else(|| fail("request", &format!("{key}.shape is too large")))?;
+            UFuncArray::arange(0.0, count as f64, 1.0, dtype).and_then(|a| a.reshape(&dims))
+        }
+        other => return Err(fail("request", &format!("{key}.generator must be ones, zeros, arange or full, not {other:?}"))),
+    };
+    made.map_err(|e| ufunc_error(&e))
+}
+
+/// One binary ufunc (`add`, `subtract`, `multiply`, or `true_divide`, also called `divide`) on two
+/// generated arrays. fnp-ndarray's `broadcast_shapes` sizes the result first, so an oversized one
+/// is refused before it is computed; then fnp-ufunc's `elementwise_binary` broadcasts, resolves
+/// the result's dtype by fnp-dtype's promotion (true division of integers gives float64, as in
+/// NumPy) and computes it; `to_storage` gives the values in that dtype, float16 and float32
+/// rounded and integers exact. The floating-point warnings NumPy would raise come back as
+/// `warnings`.
+///
+/// `values` are decimal strings for integers, true or false for bool, and for floats numbers
+/// (or "nan", "inf", "-inf"), with `bits`, the hex of each one's float64 bits. `text` is each
+/// element as NumPy prints it.
+fn binary(req: &Value) -> Value {
+    match try_binary(req) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn try_binary(req: &Value) -> Result<Value, Value> {
+    let name = req.get("ufunc").and_then(Value::as_str).unwrap_or("add");
+    let op = match name {
+        "add" => BinaryOp::Add,
+        "subtract" => BinaryOp::Sub,
+        "multiply" => BinaryOp::Mul,
+        "true_divide" | "divide" => BinaryOp::Div,
+        other => return Err(fail("request", &format!("ufunc must be add, subtract, multiply or true_divide, not {other:?}"))),
+    };
+    let a = binary_operand(req, "a")?;
+    let b = binary_operand(req, "b")?;
+    let out_shape = broadcast_shapes(&[a.shape(), b.shape()]).map_err(|e| shape_error(&e))?;
+    let count = element_count(&out_shape).map_err(|e| shape_error(&e))?;
+    if count > MAX_BINARY {
+        return Err(fail("request", &format!("the result would hold {count} elements; the limit is {MAX_BINARY}")));
+    }
+    let _ = take_float_error_events();
+    let t = Instant::now();
+    let out = a.elementwise_binary(&b, op).map_err(|e| ufunc_error(&e))?;
+    let storage = out.to_storage().map_err(|e| ufunc_error(&e))?;
+    let ms = ms_since(t);
+    let warnings: Vec<String> = take_float_error_events().into_iter().map(|e| e.message).collect();
+
+    let floats = |v: Vec<f64>, d: IOSupportedDType| (fnums(&v), Some(hex_f64(&v)), Value::Array(shown(&v, d)));
+    let (values, bits, text) = match storage {
+        ArrayStorage::Bool(v) => (json!(v), None, json!(v.iter().map(|b| if *b { "True" } else { "False" }).collect::<Vec<_>>())),
+        ArrayStorage::I8(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::I16(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::I32(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::I64(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::U8(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::U16(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::U32(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::U64(v) => (ints(&v), None, ints(&v)),
+        ArrayStorage::F16(v) => floats(v.iter().map(|x| x.to_f64()).collect(), IOSupportedDType::F16),
+        ArrayStorage::F32(v) => floats(v.iter().map(|x| f64::from(*x)).collect(), IOSupportedDType::F32),
+        ArrayStorage::F64(v) => floats(v, IOSupportedDType::F64),
+        _ => return Err(fail("UFuncError", &format!("unexpected result dtype {}", numpy_name(out.dtype())))),
+    };
+    let operand = |x: &UFuncArray| json!({ "shape": x.shape(), "dtype": numpy_name(x.dtype()) });
+    let mut reply = json!({
+        "ok": true,
+        "ufunc": name,
+        "shape": out.shape(),
+        "dtype": numpy_name(out.dtype()),
+        "count": count,
+        "values": values,
+        "text": text,
+        "warnings": warnings,
+        "operands": [operand(&a), operand(&b)],
+        "ms": ms,
+    });
+    if let (Some(bits), Value::Object(m)) = (bits, &mut reply) {
+        m.insert("bits".into(), bits);
+    }
+    Ok(reply)
+}
+
+/* ---------------- SVD of a picture ---------------- */
+
+/// The largest picture `svd_image` takes on either side.
+const MAX_SVD_SIDE: usize = 128;
+
+/// fnp-linalg's full SVD (`svd_mxn_full`) of a grayscale picture of up to 128 × 128, sent as `npy`
+/// (a base64 .npy file of a 2-D real array, read by fnp-io), and its best rank-k approximations for
+/// each k in `ranks` (at most 8, default 1, 4, 16 and 64, each at most the picture's shorter side).
+///
+/// - fnp-linalg: `svd_mxn_full`, as `numpy.linalg.svd`; `s` comes back in full.
+/// - fnp-ufunc: each approximation `(U[:, :k] * s[:k]) @ Vt[:k]`, the scaling broadcast along the
+///   rows, then `matmul`.
+/// - Glue: taking the first k columns and rows; `energy`, each rank's share of the sum of s²; and
+///   the bytes. Each approximation travels as standard base64, one byte per pixel, row by row:
+///   `round((v - lo) / (hi - lo) · 255)` clamped to 0..255, where lo..hi is 0..255 for a uint8
+///   picture and the picture's own range otherwise.
+fn svd_image(req: &mut Value) -> Value {
+    match try_svd_image(req) {
+        Ok(v) | Err(v) => v,
+    }
+}
+
+fn try_svd_image(req: &mut Value) -> Result<Value, Value> {
+    let (shape, pixels, dtype) = npy_input(req, MAX_SVD_SIDE * MAX_SVD_SIDE * 8 + 4096)?;
+    if ufunc_dtype(dtype).is_none() {
+        return Err(fail("request", "npy must hold a real numeric array"));
+    }
+    let &[m, n] = shape.as_slice() else {
+        return Err(fail("request", "npy must hold a 2-D array, rows × columns"));
+    };
+    if !(1..=MAX_SVD_SIDE).contains(&m) || !(1..=MAX_SVD_SIDE).contains(&n) || pixels.iter().any(|x| !x.is_finite()) {
+        return Err(fail("request", &format!("the picture must be 1 to {MAX_SVD_SIDE} pixels on each side, every value finite")));
+    }
+    let shorter = m.min(n);
+    let ranks: Vec<usize> = match req.get("ranks") {
+        None | Some(Value::Null) => [1, 4, 16, 64].into_iter().filter(|&k| k <= shorter).collect(),
+        Some(v) => v
+            .as_array()
+            .filter(|a| (1..=8).contains(&a.len()))
+            .and_then(|a| a.iter().map(|k| k.as_u64().and_then(|k| usize::try_from(k).ok()).filter(|k| (1..=shorter).contains(k))).collect::<Option<Vec<usize>>>())
+            .ok_or_else(|| fail("request", &format!("ranks must be a list of 1 to 8 whole numbers from 1 to {shorter}")))?,
+    };
+    let ue = |e: UFuncError| ufunc_error(&e);
+
+    let start = Instant::now();
+    let (u, s, vt) = fnp_linalg::svd_mxn_full(&pixels, m, n).map_err(|e| json!({ "ok": false, "error": linalg_error(&e) }))?;
+    let ms_svd = ms_since(start);
+
+    let (lo, hi) = if matches!(dtype, IOSupportedDType::U8) {
+        (0.0, 255.0)
+    } else {
+        pixels.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)))
+    };
+    let span = hi - lo;
+    let t = Instant::now();
+    let mut approximations = Vec::with_capacity(ranks.len());
+    for &k in &ranks {
+        let uk: Vec<f64> = (0..m).flat_map(|i| u[i * m..i * m + k].iter().copied()).collect();
+        let uk = UFuncArray::new(vec![m, k], uk, DType::F64).map_err(ue)?;
+        let sk = UFuncArray::new(vec![k], s[..k].to_vec(), DType::F64).map_err(ue)?;
+        let vk = UFuncArray::new(vec![k, n], vt[..k * n].to_vec(), DType::F64).map_err(ue)?;
+        let approx = uk.elementwise_binary(&sk, BinaryOp::Mul).and_then(|us| us.matmul(&vk)).map_err(ue)?;
+        let bytes: Vec<u8> = approx
+            .values()
+            .iter()
+            .map(|&v| if span > 0.0 { ((v - lo) / span * 255.0).round().clamp(0.0, 255.0) as u8 } else { 0 })
+            .collect();
+        approximations.push(json!({ "k": k, "b64": b64(&bytes) }));
+    }
+    let ms_approx = ms_since(t);
+
+    let squares: Vec<f64> = s.iter().map(|x| x * x).collect();
+    let total: f64 = squares.iter().sum();
+    let mut running = 0.0;
+    let energy: Vec<f64> = squares
+        .iter()
+        .map(|x| {
+            running += x;
+            if total > 0.0 { running / total } else { 0.0 }
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "rows": m,
+        "cols": n,
+        "s": fnums(&s),
+        "energy": fnums(&energy),
+        "format": "u8, row-major, standard base64",
+        "approximations": approximations,
+        "ms_svd": ms_svd,
+        "ms_approx": ms_approx,
+        "ms": ms_since(start),
+    }))
 }
