@@ -1,6 +1,6 @@
 /**
- * Random streams, bit for bit: fnp-random draws in the page, NumPy's draws for the same
- * generator, seed and method were captured on the CI oracle when the page was built.
+ * Random streams, bit for bit: fnp-random draws in the page, beside NumPy's draws for the same
+ * generator, seed and method, recorded by src/oracle/capture.py and shipped with the page.
  */
 import { call, fromHex, pyRepr, type Reply, warm } from "../client/engine";
 import { $, $$, escape, failure, pick, powers, quietUntilUsed, seg } from "./lib";
@@ -118,7 +118,7 @@ export function drawn(reply: Reply, theirs: string[] | undefined, numpy: string,
   const ms = `fnp-random in WebAssembly, ${took(reply.ms)}`;
   let tally: string;
   if (!theirs) {
-    tally = `NumPy’s values for seed ${escape(seed)} were not captured when this page was built. Run the line above in Python and compare. <span class="ms">${ms}</span>`;
+    tally = `This page carries NumPy’s values for the preset seeds; for seed ${escape(seed)}, run the line above in Python and compare. <span class="ms">${ms}</span>`;
   } else if (same === ours.length) {
     tally = `<b class="all">${same} of ${ours.length} draws bit-identical</b> <span class="ms">${ms}</span>`;
   } else {

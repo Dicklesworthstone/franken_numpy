@@ -4,7 +4,8 @@ import { docHref } from "../docs";
 import { blob } from "../layout";
 import { lanesHtml as raceLanes, saidHtml as raceSaid } from "../figures/race";
 import { bars } from "../figures/scorecard";
-import { chapterClose, chapterOpen, embed, figure, mark, section, seg, type Chapter } from "../parts";
+import { speedArt } from "../openers";
+import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, seg, type Chapter } from "../parts";
 
 /**
  * The three end-to-end jobs of docs/PERF_RELEASE_READINESS_SCORECARD.md: the name the page gives each, its chain of
@@ -41,6 +42,7 @@ export const speed: Chapter = {
     ["race", "In your tab", "1,048,576", "floats sorted twice, live: by fnp-ufunc and by your browser"],
     ["jobs", "Whole jobs", jobRange, `faster on ${jobs.length} end-to-end pipelines, byte for byte`],
   ],
+  art: speedArt(),
 };
 
 export function renderSpeed(urls: Urls) {
@@ -60,7 +62,8 @@ export function renderSpeed(urls: Urls) {
       more: ["Benchmark method", docHref("benchmark-methodology")],
       body: figure({
         name: "scorecard",
-        todo: "Pick a family; hover a bar for both timings",
+        result: `*${wins.length}* operations beat NumPy · best *${Math.round(best.speedup)}×*`,
+        hint: "Hover any bar for both stopwatches.",
         kind: "data",
         source: ["scorecard"],
         body: `<div class="controls">${seg(
@@ -69,7 +72,9 @@ export function renderSpeed(urls: Urls) {
           [["all", "All"], ...[...new Set(wins.map((c) => c.group))].map((g) => [g, g] as [string, string])],
           "all",
         )}</div><div class="scorecard" data-bars>${mark(bars(wins, "all"), "data-js")}</div>${embed("scorecard", wins)}`,
-        note: `${perf.rounds} interleaved rounds per cell${fewer}, the order reversed every other round, beside a NumPy-against-NumPy null. Speedup is the inverse of the median per-round ratio of FrankenNumPy’s time to NumPy’s, so it can sit slightly off the quotient of the two times in a bar’s tip. Host ${perf.host} (AMD Threadripper PRO 5975WX, 64 logical CPUs), NumPy ${perf.numpy}, fnp_python built with \`--profile release-perf\`, default thread pools, ${perf.date}. NumPy’s arm is asserted at run time to be NumPy’s own function. Data: [\`artifacts/perf-scorecard-2026-10-08.json\`](${blob("artifacts/perf-scorecard-2026-10-08.json")}), each row with a dated entry in the [measurement log](${blob("docs/NEGATIVE_EVIDENCE.md")}).`,
+        caption: "Same process, same operands, outputs checked equal before timing.",
+        chips: [`${perf.rounds} interleaved rounds`, "A/A null", `NumPy ${perf.numpy}`, perf.date],
+        how: `${perf.rounds} interleaved rounds per cell${fewer}, the order reversed every other round, beside a NumPy-against-NumPy null. Speedup is the inverse of the median per-round ratio of FrankenNumPy’s time to NumPy’s, so it can sit slightly off the quotient of the two times in a bar’s tip. Host ${perf.host} (AMD Threadripper PRO 5975WX, 64 logical CPUs), NumPy ${perf.numpy}, fnp_python built with \`--profile release-perf\`, default thread pools, ${perf.date}. NumPy’s arm is asserted at run time to be NumPy’s own function. Data: [\`artifacts/perf-scorecard-2026-10-08.json\`](${blob("artifacts/perf-scorecard-2026-10-08.json")}), each row with a dated entry in the [measurement log](${blob("docs/NEGATIVE_EVIDENCE.md")}).`,
       }),
     }) +
     section({
@@ -81,7 +86,8 @@ export function renderSpeed(urls: Urls) {
       more: ["Performance", docHref("performance")],
       body: figure({
         name: "race",
-        todo: "Pick a dtype, or run the race again",
+        result: `*${grouped(1 << 20)}* floats, sorted twice: Rust in WebAssembly vs *your browser*`,
+        hint: "Race your browser.",
         kind: "live",
         source: ["ufunc"],
         body: `<div class="controls">${seg(
@@ -97,7 +103,9 @@ export function renderSpeed(urls: Urls) {
           "data-frame",
           true,
         )}</p>`,
-        note: "Each lane sorts 1,048,576 standard-normal values and times the sort alone. The engine draws its values with fnp-random; the browser’s lane draws its own. The browser’s lane is `Float64Array.prototype.sort` or `Float16Array.prototype.sort`, native code in your browser’s JavaScript engine.",
+        caption: `Each lane sorts ${grouped(1 << 20)} standard-normal values; only the sort is timed.`,
+        chips: ["fnp-ufunc in WebAssembly", "your browser’s native sort", "timed in your tab"],
+        how: `Each lane sorts ${grouped(1 << 20)} standard-normal values and times the sort alone. The engine draws its values with fnp-random; the browser’s lane draws its own. The browser’s lane is \`Float64Array.prototype.sort\` or \`Float16Array.prototype.sort\`, native code in your browser’s JavaScript engine.`,
       }),
     }) +
     section({

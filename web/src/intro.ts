@@ -1,16 +1,15 @@
 /**
- * The two sections between the hero and the first chapter: what FrankenNumPy is, as four steps
- * and six cards drawn from the same data the chapters use, and the jobs it changes, each told as
- * how it goes today and how it goes with FrankenNumPy.
+ * The two sections between the hero and the first chapter: what FrankenNumPy is, as a strip of four steps and six
+ * cards drawn from the same data the chapters use, and the jobs it changes, each told as how it goes today and how
+ * it goes with FrankenNumPy.
  */
 import { dropin } from "./chapters/dropin";
 import { exact } from "./chapters/exact";
 import { hardened } from "./chapters/hardened";
 import { live } from "./chapters/live";
-import { proof } from "./chapters/proof";
 import { rust } from "./chapters/rust";
 import { speed } from "./chapters/speed";
-import { best, code, crateStats, divergences, dropin as suite, fuzz, oracle, perf, tiers } from "./data";
+import { best, code, crateStats, divergences, dropin as suite, oracle, perf, tiers } from "./data";
 import { escape } from "./layout";
 import { copy, grouped, icon, title } from "./parts";
 
@@ -38,53 +37,66 @@ const overflowBytes = (overflow?.hex.length ?? 288) / 2;
 const hardenedOnly = divergences.filter((d) => d.id.startsWith("DIV-HARDENED-")).length;
 const deliberate = divergences.filter((d) => d.disposition === "intentional").length;
 
-/* ---------- The method, in four steps ---------- */
+/* ---------- The method, as a strip of four steps ---------- */
 const STEP_ICONS = {
   read: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v15H5.5A1.5 1.5 0 0 1 4 17.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v15h5.5a1.5 1.5 0 0 0 1.5-1.5z"/><path d="M7 8h1.5M7 11h1.5M15.5 8H17M15.5 11H17"/>',
   write: '<path d="M12 3 4 6v5.5c0 4.6 3.3 8.4 8 9.5 4.7-1.1 8-4.9 8-9.5V6z"/><path d="m8.8 12 2.2 2.2 4.4-4.4"/>',
   compare: '<path d="M4 8h11m0 0-3-3m3 3-3 3"/><path d="M20 16H9m0 0 3-3m-3 3 3 3"/>',
   ledger: '<rect x="4.5" y="3.5" width="15" height="17" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
 };
-const steps: [keyof typeof STEP_ICONS, string, string][] = [
-  ["read", "Read NumPy for behavior", "Its C source is the specification. Nothing is translated line by line."],
-  ["write", "Write it in safe Rust", `${code.safeCrates} of ${code.crates} crates forbid unsafe code; sizes are checked.`],
-  ["compare", "Run NumPy as the oracle", "The same inputs go through both, compared bit for bit."],
+/** Each step in four words at most, a fact behind it for its tooltip, and the part of the page that shows it. */
+const steps: [keyof typeof STEP_ICONS, string, string, string][] = [
+  ["read", "Read NumPy’s behavior", "NumPy’s behavior is the specification; nothing is translated line by line.", "#surface"],
+  ["write", "Rebuild in safe Rust", `${code.safeCrates} of ${code.crates} crates forbid unsafe code.`, "#unsafe"],
+  ["compare", "Check every answer", "The same inputs go through both libraries, compared bit for bit.", "#layers"],
   [
     "ledger",
-    "Improve on it, on the record",
+    "Improve on the record",
     `${hardenedOnly} safety guards, ${deliberate - hardenedOnly} reproducible-rounding rules and ${divergences.length - deliberate} NumPy bugs fixed, each a ledger row CI checks.`,
+    "#ledger",
   ],
 ];
-const method = `<ol class="method reveal">${steps
+const strip = `<ol class="strip reveal">${steps
   .map(
-    ([k, name, line], i) =>
-      `<li><span class="m-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${STEP_ICONS[k]}</svg></span><span class="m-num">${String(i + 1).padStart(2, "0")}</span><b>${name}</b><p>${line}</p></li>`,
+    ([k, name, fact, href]) =>
+      `<li><a href="${href}" title="${escape(fact)}"><span class="m-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${STEP_ICONS[k]}</svg></span><b>${name}</b></a></li>`,
   )
   .join("")}</ol>`;
 
-/* ---------- Six cards, one per chapter, each with a picture of its own evidence ---------- */
+/* ---------- Six cards, one per part of the page that proves it, each with a picture of its own evidence ---------- */
 /** A card's picture. The card's own text says what it shows, so the picture is hidden from screen readers. */
 const SVG = (body: string, says: string) =>
   `<svg viewBox="0 0 400 200" aria-hidden="true" preserveAspectRatio="xMidYMid meet"><desc>${escape(says)}</desc>${body}</svg>`;
 const t = (x: number, y: number, s: string, cls = "", anchor = "start") =>
   `<text x="${x}" y="${y}" class="${cls}" text-anchor="${anchor}">${escape(s)}</text>`;
 
-/** Every name in numpy.__all__ as one square: who answers it. */
+/**
+ * Every name in numpy.__all__ as one square: who answers it, fnp_python's objects first. Each run of squares of one
+ * kind in a row is one rectangle filled with a pattern of squares, so 499 squares are a handful of elements.
+ */
 function surfaceArt() {
-  const order = [...oracle.surface].sort((a, b) => Number(tiers[b.name] === "fnp") - Number(tiers[a.name] === "fnp"));
+  const names = oracle.surface.length;
   const cols = 40;
   const pitch = 9.25;
   const left = (400 - cols * pitch + 2) / 2;
-  const top = 100 - (Math.ceil(order.length / cols) * pitch) / 2 - 10;
-  const paths = { fnp: "", numpy: "" };
-  order.forEach((s, i) => {
-    const x = (left + (i % cols) * pitch).toFixed(2);
-    const y = (top + Math.floor(i / cols) * pitch).toFixed(2);
-    paths[tiers[s.name] === "fnp" ? "fnp" : "numpy"] += `M${x} ${y}h7v7h-7z`;
-  });
+  const top = 100 - (Math.ceil(names / cols) * pitch) / 2 - 10;
+  const runs = { fnp: "", numpy: "" };
+  const run = (kind: "fnp" | "numpy", row: number, from: number, to: number) => {
+    if (to > from) runs[kind] += `<rect x="${(left + from * pitch).toFixed(2)}" y="${(top + row * pitch).toFixed(2)}" width="${((to - from) * pitch).toFixed(2)}" height="${pitch}" fill="url(#sq-${kind})"/>`;
+  };
+  for (let row = 0; row * cols < names; row++) {
+    const end = Math.min(cols, names - row * cols);
+    const split = Math.max(0, Math.min(end, owned - row * cols));
+    run("fnp", row, 0, split);
+    run("numpy", row, split, end);
+  }
+  const pattern = (kind: string, cls: string) =>
+    `<pattern id="sq-${kind}" width="${pitch}" height="${pitch}" patternUnits="userSpaceOnUse" x="${left}" y="${top.toFixed(2)}"><rect width="7" height="7" class="${cls}"/></pattern>`;
+  // Both kinds of answer are the import's own: fnp_python's objects in one of NumPy's blues, NumPy's objects, bound by
+  // identity, in the other.
   return SVG(
-    `<path class="a-accent" d="${paths.fnp}"/><path class="a-dim" d="${paths.numpy}"/>${t(left, 184, `${owned} answered by fnp_python`, "a-cap a-accent-t")}${t(400 - left, 184, `${oracle.surface.length - owned} NumPy’s own`, "a-cap", "end")}`,
-    `${oracle.surface.length} squares, one per name in numpy.__all__: ${owned} answered by fnp_python, ${oracle.surface.length - owned} bound to NumPy's own objects.`,
+    `${pattern("fnp", "a-accent")}${pattern("numpy", "a-own")}${runs.fnp}${runs.numpy}${t(left, 184, `${owned} fnp_python objects`, "a-cap a-accent-t")}${t(400 - left, 184, `${names - owned} NumPy’s, by identity`, "a-cap a-own-t", "end")}`,
+    `${oracle.surface.length} squares, one per name in numpy.__all__, all answered: ${owned} by fnp_python's objects, ${oracle.surface.length - owned} by NumPy's own objects, bound by identity.`,
   );
 }
 
@@ -126,17 +138,24 @@ function bitsArt() {
 function refusalArt() {
   const hex = oracle.hostile.header_bomb?.hex ?? "";
   const bytes = hex.match(/../g) ?? [];
+  // A row of the dump is one line of text: each run of bytes of one kind is a tspan, and every digit is placed by its
+  // own x, two to a byte, so the bytes keep their columns in any font.
+  const kind = (i: number) => (i >= 8 && i < 12 ? "a-hex a-hot-t" : i < 8 ? "a-hex a-magic-t" : "a-hex a-dim-t");
   const row = (r: number, y: number) => {
-    let out = t(14, y, (r * 16).toString(16).padStart(4, "0"), "a-cap");
+    let hot = "";
+    const runs: [cls: string, xs: string[], text: string][] = [];
     for (let c = 0; c < 16; c++) {
       const i = r * 16 + c;
       const b = bytes[i];
       if (!b) continue;
       const x = 58 + c * 21 + (c >= 8 ? 6 : 0);
-      if (i >= 8 && i < 12) out += `<rect x="${x - 2}" y="${y - 12}" width="19" height="16" rx="3" class="a-hot"/>`;
-      out += t(x, y, b, i >= 8 && i < 12 ? "a-hex a-hot-t" : i < 8 ? "a-hex a-magic-t" : "a-hex a-dim-t");
+      if (i === 8) hot = `<rect x="${x - 2}" y="${y - 12}" width="${3 * 21 + 19}" height="16" rx="3" class="a-hot"/>`;
+      const last = runs.at(-1);
+      const run = last && last[0] === kind(i) ? last : (runs.push([kind(i), [], ""]), runs.at(-1)!);
+      run[1].push(String(x), (x + 6.6).toFixed(1));
+      run[2] += b;
     }
-    return out;
+    return `${hot}<text y="${y}"><tspan x="14" class="a-cap">${(r * 16).toString(16).padStart(4, "0")}</tspan>${runs.map(([cls, xs, text]) => `<tspan class="${cls}" x="${xs.join(" ")}">${text}</tspan>`).join("")}</text>`;
   };
   // The length field is bytes 8 to 11 of the first row; its note sits right under it, before the next row.
   const said = Number(BigInt(`0x${(bytes.slice(8, 12).reverse().join("") || "0")}`));
@@ -144,22 +163,6 @@ function refusalArt() {
     `${row(0, 34)}<path d="M228 42 v6 h79 v-6" class="a-lead"/>${t(267, 62, `= ${grouped(said)} bytes`, "a-cap a-hot-t2", "middle")}${row(1, 88)}${row(2, 110)}<rect x="64" y="142" width="272" height="28" rx="14" class="a-pill"/><path d="M82 151l10 10m0-10-10 10" class="a-x"/>${t(101, 160, "fnp-io refuses before it reads", "a-cap a-pill-t")}${t(200, 190, `NumPy tries to read ${grouped(said)} bytes`, "a-cap", "middle")}`,
     "The first bytes of a crafted .npy file whose header-length field claims 200,000,000 bytes; fnp-io refuses it.",
   );
-}
-
-/** Nine CI gates: G2 to G8 in a chain after G1, G9 beside them. */
-function gatesArt() {
-  const y = 92;
-  let body = `<path d="M38 ${y} H362" class="a-chain"/><path d="M38 ${y} C38 150 80 156 112 156 H200" class="a-chain"/>`;
-  const xs = [38, 92, 137, 182, 227, 272, 317, 362];
-  xs.forEach((x, i) => {
-    body += `<circle cx="${x}" cy="${y}" r="${i ? 13 : 15}" class="a-node${i ? "" : " a-first"}"/>${t(x, y + 4, `G${i + 1}`, "a-node-t", "middle")}`;
-  });
-  body += `<circle cx="214" cy="156" r="14" class="a-node a-side"/>${t(214, 160, "G9", "a-node-t", "middle")}${t(236, 160, "wheel, beside the chain", "a-cap")}`;
-  const layers = ["differential", "metamorphic", "adversarial", "witness"];
-  layers.forEach((l, i) => {
-    body += `<rect x="${14 + i * 95}" y="16" width="88" height="24" rx="12" class="a-layer"/>${t(58 + i * 95, 32, l, "a-cap a-layer-t", "middle")}`;
-  });
-  return SVG(body, "Four test layers above nine CI gates: G1, then G2 to G8 in a chain, with G9 running beside them.");
 }
 
 /** The crate map: each crate below the ones that use it. */
@@ -179,8 +182,10 @@ function cratesArt() {
       const b = pos.get(d);
       if (!a || !b) continue;
       const m = (a[1] + b[1]) / 2;
-      edges += `<path d="M${a[0].toFixed(1)} ${a[1] + 10} C${a[0].toFixed(1)} ${m} ${b[0].toFixed(1)} ${m} ${b[0].toFixed(1)} ${b[1] - 10}" class="a-edge"/>`;
+      edges += `M${a[0].toFixed(1)} ${a[1] + 10}C${a[0].toFixed(1)} ${m} ${b[0].toFixed(1)} ${m} ${b[0].toFixed(1)} ${b[1] - 10}`;
     }
+  // Every edge in one path.
+  edges = `<path d="${edges}" class="a-edge"/>`;
   let nodes = "";
   for (const [n, [x, y]] of pos) {
     const label = n.replace(/^fnp-/, "");
@@ -190,13 +195,13 @@ function cratesArt() {
   return SVG(edges + nodes, `The ${code.crates} crates in four layers, with lines from each crate to the crates it depends on.`);
 }
 
-/** The live chapter, wide: a preset matrix bending the plane, beside the spectrum of a preset signal. */
+/** The live chapter: a preset matrix bending the plane, beside the spectrum of a preset signal. */
 function liveArt() {
   const shear = oracle.linalg.find((p) => p.name === "Shear")?.matrix ?? [[1, 1.2], [0, 1]];
   const [[a, b], [c, d]] = shear as [[number, number], [number, number]];
-  const ox = 190;
-  const oy = 104;
-  const k = 34;
+  const ox = 104;
+  const oy = 98;
+  const k = 30;
   const P = (x: number, y: number) => `${(ox + (a * x + b * y) * k).toFixed(1)} ${(oy - (c * x + d * y) * k).toFixed(1)}`;
   let grid = "";
   for (let i = -4; i <= 4; i++) grid += `M${P(i, -3)} L${P(i, 3)} M${P(-4, i)} L${P(4, i)} `;
@@ -214,14 +219,17 @@ function liveArt() {
     v.setBigUint64(0, BigInt(`0x${h}`));
     return v.getFloat64(0);
   };
-  const mags = (tones?.re ?? []).map((r, i) => Math.hypot(f64(r), f64(tones!.im[i]!))).slice(0, 72);
+  const mags = (tones?.re ?? []).map((r, i) => Math.hypot(f64(r), f64(tones!.im[i]!))).slice(0, 60);
   const top = Math.max(...mags, 1);
-  const bars = mags.map((m, i) => `M${(430 + i * 5.2).toFixed(1)} 176 v${(-(m / top) * 140).toFixed(1)}`).join("");
-  return `<svg viewBox="0 0 820 200" aria-hidden="true" preserveAspectRatio="xMidYMid meet"><desc>A sheared grid with the unit circle mapped to an ellipse, beside the spectrum of a two-tone signal.</desc>
-<path d="${grid}" class="a-lgrid"/><path d="${circle}" class="a-circle"/><path d="${image}" class="a-ellipse"/>
-<path d="M${ox} ${oy} L${P(1, 0)}" class="a-vec"/><path d="M${ox} ${oy} L${P(0, 1)}" class="a-vec b"/><circle cx="${P(1, 0).split(" ")[0]}" cy="${P(1, 0).split(" ")[1]}" r="5" class="a-tip"/><circle cx="${P(0, 1).split(" ")[0]}" cy="${P(0, 1).split(" ")[1]}" r="5" class="a-tip b"/>
-${t(24, 26, `[[${a}, ${b}], [${c}, ${d}]]`, "a-cap a-live-t")}
-<path d="${bars}" class="a-spec"/><line x1="426" y1="176" x2="806" y2="176" class="a-axis2"/>${t(430, 194, "|rfft| of two tones", "a-cap")}${t(806, 194, "frequency →", "a-cap", "end")}</svg>`;
+  const bars = mags.map((m, i) => `M${(224 + i * 2.75).toFixed(2)} 168 v${(-(m / top) * 126).toFixed(1)}`).join("");
+  // The bent grid stays in the left half; the spectrum has the right.
+  return SVG(
+    `<clipPath id="bento-plane"><rect width="204" height="200"/></clipPath><g clip-path="url(#bento-plane)"><path d="${grid}" class="a-lgrid"/><path d="${circle}" class="a-circle"/><path d="${image}" class="a-ellipse"/>
+<path d="M${ox} ${oy} L${P(1, 0)}" class="a-vec"/><path d="M${ox} ${oy} L${P(0, 1)}" class="a-vec b"/><circle cx="${P(1, 0).split(" ")[0]}" cy="${P(1, 0).split(" ")[1]}" r="4.5" class="a-tip"/><circle cx="${P(0, 1).split(" ")[0]}" cy="${P(0, 1).split(" ")[1]}" r="4.5" class="a-tip b"/></g>
+${t(16, 22, `[[${a}, ${b}], [${c}, ${d}]]`, "a-cap a-live-t")}
+<path d="M210 24V176" class="a-axis2"/><path d="${bars}" class="a-spec"/><line x1="220" y1="168" x2="390" y2="168" class="a-axis2"/>${t(222, 186, "|rfft|, two tones", "a-cap")}`,
+    "A sheared grid with the unit circle mapped to an ellipse, beside the spectrum of a two-tone signal.",
+  );
 }
 
 const cards: [cls: string, href: string, eyebrow: string, name: string, text: string, tags: string[], art: () => string][] = [
@@ -230,16 +238,16 @@ const cards: [cls: string, href: string, eyebrow: string, name: string, text: st
     "#dropin",
     `${dropin.number} · ${dropin.label}`,
     `Every name in numpy.__all__`,
-    `Change the import and all ${oracle.surface.length} names answer, and ${passRate}% of NumPy’s ${grouped(suite.numpyPass)} passing tests pass with the swap.`,
-    ["fnp_python", `${passRate}% of NumPy’s tests`],
+    `Change one import: all ${oracle.surface.length} names answer, and ${passRate}% of NumPy’s tests pass.`,
+    ["fnp_python", `${grouped(suite.swapPass)} / ${grouped(suite.numpyPass)} tests`],
     surfaceArt,
   ],
   [
-    "c-live wide",
+    "c-live",
     "#live",
     `${live.number} · ${live.label}`,
     "Linear algebra, FFTs and a million draws, in this tab",
-    "Drag a matrix and watch fnp-linalg bend the plane. Shape a signal and fnp-ufunc finds its spectrum. The real crates, compiled to WebAssembly, on inputs you choose.",
+    "The real crates, compiled to WebAssembly, on inputs you choose.",
     ["fnp-linalg", "fnp-ufunc", "fnp-random"],
     liveArt,
   ],
@@ -248,7 +256,7 @@ const cards: [cls: string, href: string, eyebrow: string, name: string, text: st
     "#speed",
     `${speed.number} · ${speed.label}`,
     `Up to ${times(best.speedup)} faster, same answers`,
-    "float16, integer matrix multiply, strings and set membership run Rust kernels, timed against NumPy with outputs checked equal.",
+    "float16, integer matmul, strings and sets run purpose-built Rust kernels.",
     ["fnp-ufunc", "fnp-linalg"],
     speedArt,
   ],
@@ -257,7 +265,7 @@ const cards: [cls: string, href: string, eyebrow: string, name: string, text: st
     "#exact",
     `${exact.number} · ${exact.label}`,
     "Same seed, same bits",
-    `Random streams, all ${oracle.promotion.dtypes.length ** 2} promotion pairs and numpy.save’s bytes match NumPy. Each check runs in your browser.`,
+    `Random streams, ${oracle.promotion.dtypes.length ** 2} promotion pairs and numpy.save’s bytes all match NumPy exactly.`,
     ["fnp-random", "fnp-dtype", "fnp-io"],
     bitsArt,
   ],
@@ -266,29 +274,22 @@ const cards: [cls: string, href: string, eyebrow: string, name: string, text: st
     "#hardened",
     `${hardened.number} · ${hardened.label}`,
     "Hostile files get a named refusal",
-    "fnp-io checks every size before it allocates. A file that lies about its header is refused, with a reason code.",
+    "fnp-io checks every size before it allocates, and names its reason.",
     ["fnp-io", "fnp-runtime"],
     refusalArt,
   ],
   [
-    "c-proof",
-    "#proof",
-    `${proof.number} · ${proof.label}`,
-    "Checked four ways, gated nine times",
-    `${grouped(code.tests)} tests, ${fuzz.targets} fuzz targets and nine CI gates stand between every commit and a release.`,
-    ["fnp-conformance"],
-    gatesArt,
-  ],
-  [
-    "c-rust wide3",
+    "c-rust",
     "#rust",
     `${rust.number} · ${rust.label}`,
     `${code.crates} crates on crates.io`,
-    "NumPy’s broadcasting, promotion, random streams and .npy format from Rust, with no Python and no C.",
+    "NumPy’s rules from pure Rust: no Python, no C.",
     ["cargo add fnp-random"],
     cratesArt,
   ],
 ];
+/** A card's line is a glance, not a paragraph. */
+for (const c of cards) if (c[4].split(/\s+/).length > 15) throw Error(`The "${c[3]}" card's line has more than 15 words`);
 
 const bento = `<ul class="bento">${cards
   .map(
@@ -469,9 +470,8 @@ const jobsFigure = `<div class="fig jobfig reveal" id="fig-jobs" data-fig="jobs"
 export const intro = () => `
 <section class="why" id="why" aria-labelledby="why-title"><div class="wrap">
 <div class="sec-head reveal"><p class="kick small"><span class="joint on" aria-hidden="true"></span>What it is</p>
-<h2 class="d2" id="why-title">${title("A rewrite you can *check against the original*.")}</h2>
-<p class="kicker">NumPy’s behavior is its specification. FrankenNumPy rebuilds that behavior in safe Rust and checks every answer against a real NumPy.</p></div>
-${method}${bento}</div></section>
+<h2 class="d2" id="why-title">${title("A rewrite you can *check against the original*.")}</h2></div>
+${strip}${bento}</div></section>
 <section class="why jobs-sec" id="for-you" aria-labelledby="for-you-title"><div class="wrap">
 <div class="sec-head reveal"><p class="kick small"><span class="joint on" aria-hidden="true"></span>What changes for you</p>
 <h2 class="d2" id="for-you-title">${title(`${["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"][jobs.length]} jobs it’s *built for*.`)}</h2>

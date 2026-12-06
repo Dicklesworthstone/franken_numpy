@@ -168,6 +168,14 @@ html.js {
     font-size: 0.78rem;
   }
 }
+@media (max-width: 380px) {
+  .pf-n {
+    font-size: 1.62rem;
+  }
+  .proof a {
+    padding-inline: 0.55rem;
+  }
+}
 /* Each digit is a column 0–9 that slides to its value once, on the compositor; the number beside it is for reading. */
 .odo {
   display: inline-flex;
@@ -473,13 +481,14 @@ html:not(.js) .chip.live {
     inset 0 1px 0 rgb(255 255 255 / 0.06),
     0 30px 80px -30px #000;
 }
+/* Not a scroller: a strip that can scroll sideways is also a box a vertical swipe can start in and stop at (pass 11).
+   On the narrowest phones the second tab takes a line of its own instead. */
 .tabs {
   display: flex;
-  gap: 0.2rem;
+  flex-wrap: wrap;
+  gap: 0 0.2rem;
   padding: 0.35rem calc(var(--inset) - 0.85rem) 0;
   border-bottom: 1px solid var(--line);
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 .tabs [role="tab"] {
   flex: none;
@@ -1118,26 +1127,37 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 }
 .opener > .wrap {
   position: relative;
-  padding-block: clamp(5rem, 11vw, 9rem) clamp(3rem, 6vw, 4.6rem);
+  padding-block: clamp(5rem, 10vw, 8.5rem) clamp(3rem, 6vw, 4.6rem);
   scroll-margin-top: 2rem;
 }
-/* The chapter's number, drawn large and hollow at the right. */
-.opener > .wrap::after {
-  content: attr(data-num);
-  position: absolute;
-  right: var(--gutter);
-  top: clamp(4rem, 9vw, 7rem);
-  font-size: clamp(7rem, 16vw, 15rem);
-  font-weight: 800;
-  line-height: 0.8;
-  letter-spacing: -0.06em;
-  color: transparent;
-  -webkit-text-stroke: 1.5px color-mix(in srgb, var(--chapter) 26%, transparent);
-  pointer-events: none;
+/* The copy, the picture and the tiles. From 1000 px the picture stands right of the copy and the tiles run under
+   both; below that the three stack: copy, tiles, picture. */
+.op-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: clamp(2rem, 4vw, 2.8rem);
 }
-@media (max-width: 899px) {
-  .opener > .wrap::after {
-    display: none;
+@media (min-width: 1000px) {
+  .op-grid {
+    grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+    grid-template-areas: "copy side" "facts facts";
+    column-gap: clamp(2.5rem, 5vw, 5rem);
+    align-items: center;
+  }
+  .op-copy {
+    grid-area: copy;
+  }
+  .op-side {
+    grid-area: side;
+  }
+  .op-grid > .opener-facts {
+    grid-area: facts;
+  }
+}
+@media (max-width: 999px) {
+  .op-side {
+    order: 3;
+    max-width: 38rem;
   }
 }
 .opener .d2 {
@@ -1146,6 +1166,682 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 .opener .lede {
   max-width: 44rem;
   margin-top: 1.5rem;
+}
+
+/* ---------- Openers: the picture, and the chapter's number behind it ---------- */
+/* The number stands large behind the picture's top edge, outlined and filled with the chapter's colour. From 1000 px
+   it rises into the opener's top padding, so the picture lines up with the copy; below that, the room it needs is
+   added above the picture. */
+.op-side {
+  --num: clamp(5.5rem, 12vw, 12rem);
+  --rise: calc(var(--num) * 0.6);
+  position: relative;
+  align-self: start;
+  padding-top: var(--rise);
+}
+@media (min-width: 1000px) {
+  .op-side {
+    margin-top: calc(-1 * var(--rise));
+  }
+}
+.op-side::before {
+  content: attr(data-num);
+  position: absolute;
+  top: 0;
+  right: 0.5rem;
+  font: 800 var(--num) / 0.8 var(--sans);
+  letter-spacing: -0.08em;
+  color: transparent;
+  -webkit-text-stroke: 1.5px color-mix(in srgb, var(--chapter) 45%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) 26%, transparent), transparent 70%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  pointer-events: none;
+}
+.op-vis {
+  position: relative;
+  container-type: inline-size;
+  padding: 0.8rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 24%, var(--line));
+  border-radius: 1.25rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--chapter) 7%, transparent), transparent 55%), rgb(5 10 18 / 0.95);
+  box-shadow: 0 34px 80px -46px color-mix(in srgb, var(--chapter) 55%, transparent);
+}
+.op-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.1rem 0.3rem 0.7rem;
+  font: 500 0.66rem/1.35 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--faint);
+}
+.op-head > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: color-mix(in srgb, var(--chapter) 70%, #fff);
+}
+.op-src {
+  flex: none;
+}
+/* The picture's box has a fixed shape, so its height is set by its width alone. */
+.op-art {
+  position: relative;
+  aspect-ratio: 2 / 1;
+  overflow: clip;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background:
+    radial-gradient(60% 70% at 50% 110%, color-mix(in srgb, var(--chapter) 14%, transparent), transparent 70%),
+    linear-gradient(rgb(170 205 240 / 0.03) 1px, transparent 1px) 0 0 / 100% 18px,
+    #040910;
+}
+.op-cap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.3rem 1rem;
+  padding: 0.75rem 0.3rem 0.15rem;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.op-k {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+.op-k::before {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 2px;
+  background: var(--k, var(--chapter));
+}
+.op-k b {
+  font-weight: 700;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.op-total {
+  margin-left: auto;
+  font: 500 0.72rem/1.4 var(--mono);
+  color: var(--faint);
+}
+.op-total b {
+  color: #fff;
+  font-weight: 650;
+}
+.op-k.fnp {
+  --k: #5cc8f2;
+}
+.op-k.own {
+  --k: #6f95ff;
+}
+.op-k.ok {
+  --k: var(--ok);
+}
+.op-k.no {
+  --k: var(--refuse);
+}
+.op-k.here {
+  --k: #86efac;
+}
+/* Motion: each picture's animations run only while it carries .on (figures/_opener.ts), and are declared only when
+   motion is welcome and JavaScript runs, so without either the picture stands in its finished state. */
+.js .op-vis:not(.on) .op-art *,
+.js .op-vis:not(.on) .op-art ::before {
+  animation-play-state: paused;
+}
+@keyframes op-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* 01 Drop-in: 499 squares. Each row is one element; its squares are a repeating background, a whole number of
+   pixels apart so every square is the same. */
+.op-dropin {
+  --p: 2.7cqi;
+  display: grid;
+  place-items: center;
+}
+@supports (width: round(down, 1px, 1px)) {
+  .op-dropin {
+    --p: round(down, 2.7cqi, 1px);
+  }
+}
+.op-dropin .dg {
+  display: grid;
+  gap: 2px;
+  width: calc(31 * var(--p));
+}
+/* A row: FrankenNumPy's squares in the first blue, NumPy's in the second, cut into squares by a repeating mask. */
+.op-dropin i {
+  width: calc(var(--n) * var(--p));
+  height: calc(var(--p) - 2px);
+  background: linear-gradient(90deg, #5cc8f2 calc(var(--f) * var(--p)), #6f95ff 0);
+  mask: linear-gradient(90deg, #000 calc(100% - 2px), transparent 0) 0 0 / var(--p) 100% repeat-x;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .op-dropin i {
+    transform-origin: left;
+    animation: dg-fill 0.6s var(--ease) calc(0.25s + var(--r) * 60ms) both;
+  }
+}
+@keyframes dg-fill {
+  from {
+    opacity: 0;
+    transform: scaleX(0.12);
+  }
+}
+
+/* 02 Live: the plane, bent by the matrix as a transform. The bent state is the picture's own; the loop unbends it. */
+.op-live svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.lv-plane {
+  transform-origin: 50% 50%;
+}
+.lv-axis {
+  stroke: rgb(170 205 240 / 0.2);
+  stroke-width: 0.03;
+}
+.lv-unit {
+  fill: none;
+  stroke: rgb(170 205 240 / 0.55);
+  stroke-width: 0.035;
+  stroke-dasharray: 0.12 0.09;
+}
+/* The bending stretches these strokes up to the larger singular value, so they start thin. */
+.lv-grid {
+  fill: none;
+  stroke: color-mix(in srgb, var(--chapter) 26%, transparent);
+  stroke-width: 0.022;
+}
+.lv-disc {
+  fill: color-mix(in srgb, var(--chapter) 20%, transparent);
+  stroke: var(--chapter);
+  stroke-width: 0.035;
+}
+.lv-e1,
+.lv-e2 {
+  stroke-width: 0.05;
+  stroke-linecap: round;
+}
+.lv-e1 {
+  stroke: #5cc8f2;
+}
+.lv-e2 {
+  stroke: #fbbf24;
+}
+.lv-t1 {
+  fill: #5cc8f2;
+}
+.lv-t2 {
+  fill: #fbbf24;
+}
+.lv-m {
+  position: absolute;
+  left: 0.75rem;
+  top: 0.55rem;
+  font: 500 0.72rem/1.3 var(--mono);
+  color: color-mix(in srgb, var(--chapter) 55%, #fff);
+}
+/* The loop's ends are the picture's own bent transform. The easing into the plain plane starts slowly and the easing
+   back settles slowly, so the bent plane lingers at both ends of each turn. */
+@media (prefers-reduced-motion: no-preference) {
+  .js .lv-plane {
+    animation: lv-bend 9s cubic-bezier(0.85, 0, 0.5, 1) infinite;
+  }
+}
+@keyframes lv-bend {
+  30% {
+    transform: none;
+  }
+  52% {
+    transform: none;
+    animation-timing-function: cubic-bezier(0.35, 0, 0.1, 1);
+  }
+}
+
+/* 03 Speed: two bars on one linear scale, grown at the same rate, then every win on a log strip. */
+.op-speed {
+  display: grid;
+  align-content: center;
+  gap: 0.55rem;
+  padding: 0 5cqi;
+}
+.sp-lanes {
+  display: grid;
+  gap: 0.45rem;
+}
+.sp-lane {
+  display: grid;
+  grid-template-columns: 6.4rem minmax(0, 1fr) 4rem;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.78rem;
+}
+.sp-who {
+  font-weight: 600;
+  color: var(--soft);
+}
+.sp-track {
+  height: 0.7rem;
+  border-radius: 99px;
+  background: rgb(170 205 240 / 0.07);
+  overflow: hidden;
+}
+.sp-track i {
+  display: block;
+  width: var(--w, 100%);
+  min-width: 3px;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--numpy);
+  transform-origin: left;
+}
+.sp-lane.fnp .sp-track i {
+  background: var(--chapter);
+  box-shadow: 0 0 10px var(--chapter);
+}
+.sp-lane b {
+  font: 600 0.74rem/1.3 var(--mono);
+  text-align: right;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+.sp-lane.fnp b {
+  color: var(--chapter);
+}
+.sp-x {
+  font-size: clamp(0.95rem, 3.6cqi, 1.35rem);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--soft);
+}
+.sp-x b {
+  font-size: 1.45em;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  color: #fff;
+}
+.sp-strip {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.sp-strip text {
+  font: 500 10px var(--mono);
+  fill: var(--faint);
+}
+.sp-axis,
+.sp-tick {
+  stroke: rgb(170 205 240 / 0.28);
+}
+.sp-dot {
+  fill: var(--chapter);
+  opacity: 0.6;
+}
+.sp-best {
+  fill: var(--chapter);
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+.sp-strip .sp-best-t {
+  font-weight: 650;
+  fill: #fff;
+}
+@container (max-width: 470px) {
+  .op-speed {
+    aspect-ratio: 16 / 11;
+  }
+  .sp-lane {
+    grid-template-columns: 5.6rem minmax(0, 1fr) 3.6rem;
+    font-size: 0.74rem;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .op-speed .sp-track i {
+    animation: sp-grow var(--t) linear 0.45s both;
+  }
+  .js .op-speed .np b {
+    animation: op-in 0.35s var(--ease) calc(0.45s + var(--np-t)) both;
+  }
+  .js .op-speed .fnp b {
+    animation: op-in 0.35s var(--ease) 0.5s both;
+  }
+  .js .op-speed .sp-x,
+  .js .op-speed .sp-strip {
+    animation: op-in 0.6s var(--ease) calc(0.55s + var(--np-t)) both;
+  }
+}
+@keyframes sp-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+/* 04 Exact: draws scrolling by, fnp-random's bits beside NumPy's. The lines are one block of monospace text in fixed
+   columns (openers.ts), coloured column by column: fnp-random's digits, the =, NumPy's digits, the tick, the
+   generator. Half the block is one whole turn. */
+.op-exact {
+  --cols: 48ch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 0.7rem;
+  font: 500 clamp(0.66rem, 2.3cqi, 0.8rem) / 1.25 var(--mono);
+}
+.ex-cols,
+.ex-win {
+  width: min(var(--cols), 100% - 6cqi);
+}
+.ex-cols {
+  display: flex;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--line);
+  white-space: pre;
+  color: var(--faint);
+}
+.ex-cols span:first-child {
+  width: 19ch;
+  color: #86efac;
+}
+.ex-win {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  mask-image: linear-gradient(transparent, #000 16%, #000 80%, transparent);
+}
+.ex-roll {
+  margin: 0;
+  font: inherit;
+  line-height: 2.05;
+  white-space: pre;
+  color: transparent;
+  background: linear-gradient(90deg, #bbf7d0 0 16ch, var(--faint) 16ch 19ch, var(--soft) 19ch 35ch, var(--ok) 35ch 37ch, var(--faint) 37ch);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .ex-roll {
+    animation: ex-roll calc(var(--n) * 1.7s) linear infinite;
+  }
+}
+@keyframes ex-roll {
+  to {
+    transform: translateY(-50%);
+  }
+}
+
+/* 05 Hardened: a counter that steps up as each crafted file arrives with fnp-io's reason code. */
+.op-hardened {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 5cqi;
+  padding: 0 5cqi;
+}
+.hd-count {
+  display: grid;
+  font-size: clamp(2.2rem, 10cqi, 4rem);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.04em;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.hd-of {
+  font-size: 0.42em;
+  letter-spacing: -0.01em;
+  color: var(--muted);
+}
+.hd-count small {
+  margin-top: 0.35rem;
+  font: 600 0.7rem/1.2 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--refuse);
+}
+.hd-n {
+  display: inline-block;
+  height: 1em;
+  overflow: hidden;
+}
+.hd-n::before {
+  content: "0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9";
+  display: block;
+  white-space: pre;
+  transform: translateY(calc(var(--d) * -1em));
+}
+.hd-rows {
+  display: grid;
+  gap: 0.3em;
+  font: 500 clamp(0.64rem, 2.2cqi, 0.78rem) / 1.3 var(--mono);
+}
+.hd-rows li {
+  display: grid;
+  grid-template-columns: 1.3em auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 0.7em;
+  white-space: nowrap;
+}
+/* Each row's mark: ✕ for a refusal, ✓ for a file fnp-io loads. */
+.hd-rows li::before {
+  content: "✕";
+  font-weight: 700;
+  color: var(--refuse);
+}
+.hd-rows li.ok::before {
+  content: "✓";
+  color: var(--ok);
+}
+.hd-rows code {
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: #fecdd3;
+}
+.hd-rows span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--faint);
+}
+@container (max-width: 470px) {
+  .op-hardened {
+    aspect-ratio: 4 / 3;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+    row-gap: 0.6rem;
+  }
+  .hd-count {
+    display: flex;
+    align-items: baseline;
+    gap: 0.4rem;
+    font-size: 1.7rem;
+  }
+  .hd-count small {
+    margin: 0 0 0 0.3rem;
+  }
+  .hd-rows span {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .hd-rows li {
+    animation: hd-in 0.45s var(--ease) calc(0.35s + var(--i) * 0.17s) both;
+  }
+  .js .hd-n::before {
+    animation: hd-count calc(var(--steps) * 0.17s) steps(var(--steps), end) 0.35s both;
+  }
+}
+@keyframes hd-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+}
+@keyframes hd-count {
+  from {
+    transform: translateY(0);
+  }
+}
+
+/* 06 Proof: the four layers as a funnel, each band narrower than the one above, then the gates. */
+.op-proof {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 2.4cqi;
+  padding: 0 5cqi;
+}
+.pf-funnel {
+  display: grid;
+  justify-items: center;
+  gap: 1.3cqi;
+  width: 100%;
+}
+.pf-funnel li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.8em;
+  width: calc(100% - var(--i) * 12%);
+  padding: 0.5em 1.6em;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 1.1em) 100%, 1.1em 100%);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--chapter) calc(34% - var(--i) * 5%), #071019), color-mix(in srgb, var(--chapter) 12%, #071019));
+  font-size: clamp(0.66rem, 2.4cqi, 0.86rem);
+  white-space: nowrap;
+}
+.pf-funnel b {
+  font-weight: 700;
+  color: #fff;
+}
+.pf-funnel span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--soft);
+}
+.pf-funnel em {
+  font-style: normal;
+  font-weight: 700;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.pf-gates {
+  font-size: clamp(0.7rem, 2.4cqi, 0.86rem);
+  color: var(--muted);
+}
+.pf-gates b {
+  color: var(--chapter);
+}
+@container (max-width: 470px) {
+  .op-proof {
+    aspect-ratio: 16 / 11;
+  }
+  .pf-funnel span {
+    font-size: 0;
+  }
+  .pf-funnel em {
+    font-size: clamp(0.66rem, 2.4cqi, 0.86rem);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .pf-funnel li,
+  .js .pf-gates {
+    animation: pf-drop 0.5s var(--ease) calc(0.3s + var(--i) * 0.15s) both;
+  }
+}
+@keyframes pf-drop {
+  from {
+    opacity: 0;
+    transform: translateY(-12px);
+  }
+}
+
+/* 07 Rust: the crates stacked in layers, each on the crates it uses; the bottom row lands first. */
+.op-rust {
+  display: grid;
+  align-content: center;
+  padding: 0 4cqi;
+}
+.rs-stack {
+  display: grid;
+  gap: 1.5cqi;
+}
+.rs-row {
+  display: flex;
+  gap: 1.5cqi;
+}
+/* A brick: the crate's name, and at its right its size in lines (data-k), after a green dot where the crate is
+   compiled into this page. */
+.rs-c {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0.55em 3.9em 0.55em 0.7em;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--chapter) 32%, transparent);
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--chapter) 9%, #071019);
+  font: 600 clamp(0.6rem, 2.05cqi, 0.76rem) / 1.2 var(--mono);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: #fff;
+}
+.rs-c.edge {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--chapter) 18%, #071019);
+}
+.rs-c::after {
+  content: attr(data-k);
+  position: absolute;
+  inset: 0 0.7em 0 auto;
+  display: flex;
+  align-items: center;
+  padding-left: 0.85em;
+  font-weight: 500;
+  font-size: 0.88em;
+  color: var(--muted);
+}
+.rs-c.here::after {
+  background: radial-gradient(circle at 0.25em 55%, #86efac 0.2em, transparent 0.25em);
+}
+@container (max-width: 470px) {
+  .op-rust {
+    aspect-ratio: 16 / 10;
+  }
+  .rs-c {
+    padding-right: 1.4em;
+  }
+  .rs-c::after {
+    content: "";
+    width: 0.5em;
+    height: 1.2em;
+    padding: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .rs-c {
+    animation: rs-drop 0.5s var(--ease) calc(0.25s + var(--i) * 70ms) both;
+  }
+}
+@keyframes rs-drop {
+  from {
+    opacity: 0;
+    transform: translateY(-16px);
+  }
 }
 .kick .num {
   color: var(--chapter);
@@ -1158,12 +1854,54 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 .chapter em.g {
   color: var(--chapter);
 }
-/* The chapter's three sections, each as the number it stands on. */
+/* The chapter's three sections, each as the number it stands on, which rolls up the first time the tiles are seen
+   (client/home.ts marks a revealed block .seen, once). */
 .opener-facts {
   display: grid;
   gap: 0.8rem;
-  max-width: 62rem;
-  margin-top: clamp(2rem, 4vw, 2.8rem);
+}
+/* The tiles' numbers: parts.ts `odo`, the hero's .odo in fewer bytes. Each digit is an <i> whose column of 0–9 slides
+   to the digit; the digits further right start a little later. */
+.odo-t {
+  display: inline-flex;
+}
+.odo-t i,
+.odo-t b {
+  display: inline-block;
+  height: 1em;
+  overflow: hidden;
+  font: inherit;
+  line-height: 1;
+  white-space: pre;
+}
+.odo-t i::before {
+  content: "0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9";
+  display: block;
+  white-space: pre;
+  transform: translateY(calc(var(--d) * -1em));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .odo-t i::before {
+    animation: odo 1.4s cubic-bezier(0.16, 0.84, 0.24, 1) 0.25s both;
+  }
+  .odo-t :nth-child(2)::before {
+    animation-delay: 0.33s;
+  }
+  .odo-t :nth-child(3)::before {
+    animation-delay: 0.41s;
+  }
+  .odo-t :nth-child(4)::before {
+    animation-delay: 0.49s;
+  }
+  .odo-t :nth-child(5)::before {
+    animation-delay: 0.57s;
+  }
+  .odo-t :nth-child(n + 6)::before {
+    animation-delay: 0.65s;
+  }
+  .js .opener-facts:not(.seen) .odo-t i::before {
+    animation-play-state: paused;
+  }
 }
 @media (min-width: 720px) {
   .opener-facts {
@@ -1207,7 +1945,8 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   transform: translateY(2px);
   opacity: 1;
 }
-.opener-facts b {
+.opener-facts a > b {
+  display: flex;
   margin-top: 0.7rem;
   font-size: clamp(1.9rem, 3.2vw, 2.5rem);
   font-weight: 750;
@@ -1238,7 +1977,7 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   .of-name {
     grid-column: 1 / -1;
   }
-  .opener-facts b {
+  .opener-facts a > b {
     margin-top: 0;
     font-size: 1.7rem;
   }
@@ -1251,6 +1990,14 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   position: relative;
   padding-block: clamp(3rem, 5.6vw, 5.2rem);
   border-top: 1px solid var(--line);
+}
+/* A change of rhythm in each chapter: its middle section sits on a full-bleed band of the chapter's colour. Only the
+   background changes, so nothing moves. */
+.chapter > .sec:nth-of-type(3) {
+  background:
+    linear-gradient(180deg, color-mix(in srgb, var(--chapter) 6%, transparent), transparent 22rem),
+    linear-gradient(0deg, color-mix(in srgb, var(--chapter) 3%, transparent), transparent 18rem),
+    rgb(255 255 255 / 0.012);
 }
 .sec-head.wide {
   display: flex;
@@ -1352,19 +2099,52 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   right: 0.65rem;
   transform: scaleX(-1);
 }
+/* The header, result first: what the figure shows, in numbers from its data, then what to do with it. */
 .fig-head {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: center;
-  gap: 0.7rem 1.4rem;
-  padding: clamp(1.2rem, 2.4vw, 1.9rem) var(--inset) 0;
+  align-items: flex-start;
+  gap: 0.75rem 1.4rem;
+  padding: clamp(1.2rem, 2.4vw, 1.8rem) var(--inset) 0;
 }
-.todo {
-  font-size: clamp(1rem, 1.3vw, 1.14rem);
-  font-weight: 650;
-  letter-spacing: -0.02em;
+.fig-lead {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+.result {
+  font-size: clamp(1.08rem, 1.5vw, 1.32rem);
+  font-weight: 750;
+  line-height: 1.25;
+  letter-spacing: -0.025em;
   color: #fff;
+  text-wrap: balance;
+}
+.result em.g {
+  font-variant-numeric: tabular-nums;
+}
+.result code {
+  font-size: 0.84em;
+  font-weight: 600;
+}
+/* The hint, after a pointer drawn once here rather than in every figure. */
+.hint {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.4rem;
+  font-size: 0.88rem;
+  font-weight: 550;
+  letter-spacing: -0.005em;
+  color: var(--muted);
+}
+.hint::before {
+  content: "";
+  flex: none;
+  width: 0.95rem;
+  height: 0.95rem;
+  background: var(--chapter);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M6 3.5 18.5 10l-5.6 1.7L10.6 17z'/%3E%3Cpath d='m13 11.8 5 5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 .fig-tags {
   display: flex;
@@ -1474,12 +2254,98 @@ html:not(.js) :is([data-js], [data-frame]),
 .js [data-frame] {
   visibility: hidden;
 }
+/* The foot: a caption of a few words, the method as chips, and the whole method in a disclosure that starts closed.
+   Opening it is a reader's click: the disclosure then takes the full row and the method opens under it. */
 .fig-foot {
-  padding: 0.95rem var(--inset) 1.05rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 1rem;
+  padding: 0.85rem var(--inset) 0.95rem;
   border-top: 1px solid var(--line);
   font-size: 0.86rem;
-  line-height: 1.55;
+  line-height: 1.5;
   color: var(--muted);
+}
+.fig-foot .cap {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--soft);
+}
+.fig-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.fig-chips li {
+  padding: 0.18rem 0.55rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 500 0.7rem/1.35 var(--mono);
+  white-space: nowrap;
+  color: var(--muted);
+}
+.fig-how {
+  margin-left: auto;
+}
+.fig-how summary {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: fit-content;
+  margin-left: auto;
+  padding: 0.28rem 0.7rem 0.28rem 0.8rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 34%, transparent);
+  border-radius: 99rem;
+  font-size: 0.78rem;
+  font-weight: 650;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--chapter) 55%, #fff);
+  list-style: none;
+  cursor: pointer;
+  transition:
+    border-color 0.2s,
+    background-color 0.2s;
+}
+.fig-how summary::-webkit-details-marker {
+  display: none;
+}
+.fig-how summary:hover {
+  border-color: var(--chapter);
+  background: color-mix(in srgb, var(--chapter) 10%, transparent);
+}
+/* Its chevron, drawn once here. */
+.fig-how summary::after {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  margin: -0.2rem 0.1rem 0 0.1rem;
+  border: solid currentColor;
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+  transition: transform 0.25s var(--ease);
+}
+.fig-how[open] {
+  flex: 1 1 100%;
+}
+.fig-how[open] summary::after {
+  margin-top: 0.2rem;
+  transform: rotate(-135deg);
+}
+.fig-how-body {
+  margin-top: 0.7rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(255 255 255 / 0.025);
+  font-size: 0.86rem;
+  line-height: 1.6;
+  color: var(--soft);
+}
+@media (max-width: 639px) {
+  .fig-foot .cap {
+    flex-basis: 100%;
+  }
 }
 .noscript {
   padding: 0.8rem 1rem;

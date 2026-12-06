@@ -3,6 +3,7 @@ import { ciGates, code, divergences, fuzz, g3Cases, ledgerDate } from "../data";
 import { docHref } from "../docs";
 import { escape } from "../layout";
 import { chip, noteHtml } from "../figures/layers";
+import { proofArt } from "../openers";
 import { chapterClose, chapterOpen, embed, figure, grouped, mark, powers, section, type Chapter } from "../parts";
 
 export const proof: Chapter = {
@@ -19,6 +20,7 @@ export const proof: Chapter = {
     ["gates", "Nine gates", String(ciGates.size), "CI gates, from formatting to the installed wheel"],
     ["ledger", "The divergence ledger", String(divergences.length), "ways FrankenNumPy is deliberately safer, more reproducible or more correct than NumPy"],
   ],
+  art: proofArt(ciGates.size),
 };
 
 /** README, Conformance Methodology: which layer catches which kind of bug. */
@@ -74,7 +76,8 @@ export function renderProof(urls: Urls) {
       more: ["Conformance methodology", docHref("conformance-methodology-deep-dive")],
       body: figure({
         name: "layers",
-        todo: "Choose a bug to plant",
+        result: `*${layers.length}* layers · *${grouped(code.tests)}* tests · *${fuzz.targets}* fuzz targets`,
+        hint: "Plant a bug; watch it get caught.",
         kind: "example",
         source: ["readme"],
         body: `<div class="layers" data-layers><div class="bugs" role="group" aria-label="Bugs to plant">${bugs
@@ -82,7 +85,9 @@ export function renderProof(urls: Urls) {
           .join("")}</div><ol class="layer-list">${layers
           .map(([id, name, how]) => `<li data-layer="${id}"><b>${name}</b><p>${escape(how)}</p><span class="verdict-chip" data-chip>${mark(chip(id === bugs[1]![3]), "data-js")}</span></li>`)
           .join("")}</ol><p class="bug-note" data-note aria-live="polite">${mark(noteHtml(bugs[1]!), "data-js")}</p></div>${embed("bugs", bugs)}`,
-        note: `The mapping is the README’s: a bug NumPy shares passes the differential layer and fails the metamorphic one; a plausible wrong value fails the differential layer; a crash fails the adversarial layer; a shifted random stream fails the witnesses. Behind them: ${code.tests.toLocaleString("en-US")} #[test] functions and ${fuzz.targets} fuzz targets.`,
+        caption: "Each layer catches a kind of bug the others miss.",
+        chips: ["the README’s methodology", "crates/*/tests"],
+        how: `The mapping is the README’s: a bug NumPy shares passes the differential layer and fails the metamorphic one; a plausible wrong value fails the differential layer; a crash fails the adversarial layer; a shifted random stream fails the witnesses. Behind them: ${code.tests.toLocaleString("en-US")} #[test] functions and ${fuzz.targets} fuzz targets.`,
       }),
     }) +
     section({
@@ -94,7 +99,8 @@ export function renderProof(urls: Urls) {
       more: ["CI gate topology", docHref("ci-gate-topology")],
       body: figure({
         name: "gates",
-        todo: "Pick a gate for what it runs",
+        result: `*${ciGates.size}* CI gates, from *formatting* to the *installed wheel*`,
+        hint: "Walk a commit through the gates.",
         kind: "repo",
         source: ["ci"],
         body: `<div class="pipe" data-pipe><ol class="pipe-nodes" role="list">${gates
@@ -108,7 +114,9 @@ export function renderProof(urls: Urls) {
               `<div class="gd${i ? "" : " on"}" data-panel="${i}"><p class="gd-id"><span class="num">${id}</span>${escape(name)}</p><p class="gd-runs">${escape(runs)}</p></div>`,
           )
           .join("")}</div></div>`,
-        note: "From `.github/workflows/ci.yml`. G1 to G8 also run locally in order with `scripts/e2e/run_ci_gate_topology.sh`. G3 checks the Rust engine against NumPy; the Python module is checked by the parity shards in G2 and by NumPy’s own test suite, which `scripts/release_gate.sh` also requires to pass through an fnp_python built from the release commit.",
+        caption: "G1–G8 in order, cheapest first; G9 builds the wheel beside them.",
+        chips: ["ci.yml", "run_ci_gate_topology.sh", "release_gate.sh"],
+        how: "From `.github/workflows/ci.yml`. G1 to G8 also run locally in order with `scripts/e2e/run_ci_gate_topology.sh`. G3 checks the Rust engine against NumPy; the Python module is checked by the parity shards in G2 and by NumPy’s own test suite, which `scripts/release_gate.sh` also requires to pass through an fnp_python built from the release commit.",
       }),
     }) +
     section({
@@ -119,7 +127,8 @@ export function renderProof(urls: Urls) {
       more: ["Divergence ledger", docHref("divergence-ledger")],
       body: figure({
         name: "ledger",
-        todo: "Open a row for what NumPy does, and what each mode does",
+        result: `*${hardenedOnly.length}* safety guards · *${rounding}* reproducible rules · *${upstream.length}* NumPy bugs fixed`,
+        hint: "Open any row.",
         kind: "repo",
         source: ["ledger"],
         body: `<div class="ledger-sum"><div class="ledger-bar" role="img" aria-label="${hardenedOnly.length} safety guards, ${rounding} reproducible-rounding rows, ${upstream.length} NumPy bugs fixed">${(
@@ -136,7 +145,9 @@ export function renderProof(urls: Urls) {
               `<details class="row ${d.disposition === "intentional" ? "own" : "up"}"><summary><code>${escape(d.id)}</code><span class="disp">${d.disposition !== "intentional" ? "NumPy bug, fixed" : d.id.startsWith("DIV-HARDENED-") ? "Safety guard" : "Reproducible"}</span><span class="what">${escape(trim(d.affected, d.surface))}</span></summary><dl><dt>Where</dt><dd>${cell(d.surface)}</dd><dt>NumPy</dt><dd>${cell(d.numpy)}</dd><dt>Strict mode</dt><dd>${cell(d.strict)}</dd><dt>Hardened mode</dt><dd>${cell(d.hardened)}</dd></dl></details>`,
           )
           .join("")}</div>`,
-        note: "Read from `docs/DIVERGENCES.md` when this page was built. `repository_markers_and_ledger_rows_agree` runs in CI G2: it fails when an ignored test or expected failure cites no live row, or when a row’s probe test no longer exists.",
+        caption: "Every deliberate improvement on NumPy, with what each mode does.",
+        chips: ["docs/DIVERGENCES.md", ...(ledgerDate ? [`as of ${ledgerDate}`] : []), "checked in CI G2"],
+        how: "Read from `docs/DIVERGENCES.md` when this page was built. `repository_markers_and_ledger_rows_agree` runs in CI G2: it fails when an ignored test or expected failure cites no live row, or when a row’s probe test no longer exists.",
       }),
     }) +
     chapterClose

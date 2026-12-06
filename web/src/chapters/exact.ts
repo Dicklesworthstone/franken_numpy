@@ -6,7 +6,9 @@ import { answer } from "../answers";
 import { gridHtml, opening as promoteOpening, pickHtml, tallyHtml as promoteTally } from "../figures/promotion";
 import { bytesOf, captured, drawn as npyDrawn, FIRST as NPY_FIRST, request as npyRequest, shell } from "../figures/npy";
 import { callHtml, drawn, FIRST as RNG_FIRST, request as rngAsk } from "../figures/rng";
-import { chapterClose, chapterOpen, embed, figure, mark, section, select, seg, type Chapter } from "../parts";
+import { exactArt } from "../openers";
+import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, select, seg, type Chapter } from "../parts";
+import { draws as drawsChecked, kinds as checked } from "../verified";
 
 /**
  * The methods the random-stream figure offers. von Mises and Laplace are left out: their
@@ -63,6 +65,7 @@ export const exact: Chapter = {
     ["promotion", "Type promotion", `${oracle.promotion.dtypes.length ** 2}`, "dtype pairs, each checked against `numpy.result_type`"],
     ["npy", ".npy bytes", String(oracle.npy_save.length), "files compared byte for byte with `numpy.save`"],
   ],
+  art: await exactArt(),
 };
 
 export function renderExact(urls: Urls) {
@@ -73,12 +76,13 @@ export function renderExact(urls: Urls) {
     section({
       id: "rng",
       eyebrow: "Random streams",
-      title: `${rng.bitgens.length} bit generators, ${methods.length} methods: *every bit matches*.`,
-      kicker: `fnp-random, compiled to WebAssembly, draws in this tab; NumPy ${oracle.captured_with.numpy} drew the same ${rng.draws} when the page was built. Type your own seed to get the line of Python that checks it.`,
+      title: `${grouped(drawsChecked.same)} draws, *all 64 bits NumPy’s*.`,
+      kicker: `fnp-random, compiled to WebAssembly, draws in this tab, beside the ${rng.draws} draws NumPy ${oracle.captured_with.numpy} recorded for the same stream. Type your own seed to get the line of Python that checks it.`,
       more: ["Determinism guarantees", docHref("determinism-guarantees")],
       body: figure({
         name: "rng",
-        todo: "Choose a generator, a seed and a distribution",
+        result: `*${checked.rng.same} / ${checked.rng.total}* streams bit-identical: ${rng.bitgens.length} generators, ${methods.length} methods, ${rng.seeds.length} seeds`,
+        hint: "Try to find a draw that differs.",
         kind: "live",
         source: ["random", "numpy"],
         body: `<div class="controls">${seg(
@@ -99,7 +103,9 @@ export function renderExact(urls: Urls) {
           "data-frame",
           true,
         )}</div><p class="draws-tally" data-tally aria-live="polite">${mark(rngFirst.tally, "data-frame", true)}</p>`,
-        note: `NumPy’s values were captured on Linux x86-64 with NumPy ${oracle.captured_with.numpy} by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), for every bit generator, preset seed and method shown.`,
+        caption: "Pick a generator, seed and method; compare all 64 bits.",
+        chips: ["all 64 bits", `${rng.draws} draws a stream`, `NumPy ${oracle.captured_with.numpy}`],
+        how: `NumPy’s values were recorded on Linux x86-64 with NumPy ${oracle.captured_with.numpy} by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), for every bit generator, preset seed and method shown, and ship with this page. The header counts the streams, ${rng.draws} draws each, that this page’s engine drew bit for bit when the page was built; the console at the top of the page draws them all again in your tab. Two methods sit out, von Mises and Laplace: in WebAssembly their \`cos\` and \`log\` come from a different math library.`,
       }),
     }) +
     section({
@@ -111,7 +117,8 @@ export function renderExact(urls: Urls) {
       more: ["The dtype system", docHref("dtype-system-fnp-dtype")],
       body: figure({
         name: "promotion",
-        todo: "Hover or tap a cell: the row’s dtype combined with the column’s",
+        result: `*${checked.promotion.same} / ${checked.promotion.total}* dtype pairs equal \`numpy.result_type\``,
+        hint: "Mix any two dtypes.",
         kind: "live",
         source: ["dtype", "numpy"],
         body: `<div class="promo" data-promo><div class="promo-table scroll-x" data-table>${mark(gridHtml(promoteFirst.table, oracle.promotion), "data-frame", true)}</div><div class="promo-side"><div class="promo-pick" data-pick-out aria-live="polite">${mark(
@@ -123,7 +130,9 @@ export function renderExact(urls: Urls) {
           "data-frame",
           true,
         )}</p></div></div>${embed("promotion", oracle.promotion)}`,
-        note: `The ${oracle.promotion.dtypes.length} numeric dtypes make ${oracle.promotion.dtypes.length ** 2} of the ${dtypeCount ** 2} pairs in fnp-dtype’s full table, which covers ${dtypeCount} dtypes. The table is symmetric, and \`uint64\` with any signed integer gives \`float64\`: NumPy has no integer type that holds both 2^64 − 1 and negative numbers.`,
+        caption: "Each cell: the row’s dtype combined with the column’s.",
+        chips: [`${oracle.promotion.dtypes.length} numeric dtypes`, "symmetric table", `NumPy ${oracle.captured_with.numpy}`],
+        how: `The ${oracle.promotion.dtypes.length} numeric dtypes make ${oracle.promotion.dtypes.length ** 2} of the ${dtypeCount ** 2} pairs in fnp-dtype’s full table, which covers ${dtypeCount} dtypes. The table is symmetric, and \`uint64\` with any signed integer gives \`float64\`: NumPy has no integer type that holds both 2^64 − 1 and negative numbers. NumPy’s answers were recorded with \`numpy.result_type\` by src/oracle/capture.py.`,
       }),
     }) +
     section({
@@ -135,7 +144,8 @@ export function renderExact(urls: Urls) {
       more: ["I/O formats", docHref("io-format-handling-fnp-io")],
       body: figure({
         name: "npy",
-        todo: "Pick a dtype, a shape and a memory order",
+        result: `*${checked.npy.same} / ${checked.npy.total}* files byte-identical to \`numpy.save\``,
+        hint: "Write a file; diff every byte.",
         kind: "live",
         source: ["io", "numpy"],
         body: `<div class="controls">${select(
@@ -171,7 +181,9 @@ export function renderExact(urls: Urls) {
           ),
           "data-js",
         )}</div>`,
-        note: `The ${oracle.npy_save.length} combinations here were saved with \`numpy.save\` on the oracle when this page was built. The array holds the values in the header’s \`descr\` type; a Fortran-ordered array is written column by column, as NumPy writes it.`,
+        caption: "fnp-io writes the file in your tab; numpy.save’s bytes beside it.",
+        chips: [`${npyDtypes.length} dtypes`, "C and Fortran order", `NumPy ${oracle.captured_with.numpy}`],
+        how: `The ${oracle.npy_save.length} combinations here were saved with \`numpy.save\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64) by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), and the files ship with this page. The array holds the values in the header’s \`descr\` type; a Fortran-ordered array is written column by column, as NumPy writes it.`,
       }),
     }) +
     chapterClose

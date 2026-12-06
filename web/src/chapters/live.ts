@@ -6,7 +6,9 @@ import { fromHex } from "../client/engine";
 import { compareHtml, msHtml, opening as openingPreset, readsHtml, request } from "../figures/linalg";
 import { readsHtml as drawsReads, request as drawsRequest, saidHtml as drawsSaid } from "../figures/draws";
 import { request as fftRequest, saidHtml as fftSaid } from "../figures/spectrum";
+import { liveArt } from "../openers";
 import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, select, seg, type Chapter } from "../parts";
+import { fft as fftAgreement, kinds as checked, leastDigits, linalg as linalgAgreement } from "../verified";
 
 /** The methods the histogram figure offers, as the oracle captured them, with the call each stands for. */
 const DRAW_LABELS: Record<string, string> = {
@@ -42,7 +44,20 @@ export const live: Chapter = {
     ["spectrum", "Fourier transforms", "512 → 257", "samples to frequencies, by fnp-ufunc, as you move a slider"],
     ["draws", "Random sampling", grouped(histN), "draws in your browser, binned exactly as NumPy bins them"],
   ],
+  art: liveArt(firstPreset),
 };
+
+/** The digits fnp-linalg shares with numpy.linalg across the presets, fewest to most (verified.ts): "11–15". */
+const linalgDigits = (() => {
+  const finite = linalgAgreement.map((p) => p.digits).filter(Number.isFinite);
+  if (!finite.length) return "";
+  const lo = Math.min(...finite);
+  const hi = Math.max(...finite);
+  return lo === hi ? String(lo) : `${lo}–${hi}`;
+})();
+/** How the figures' headers say the agreement: to so many digits, or bit for bit where every value is. */
+const agree = (n: number, what: string, digits: string) =>
+  digits ? `All *${n}* ${what} to *${digits} digits*` : `All *${n}* ${what} bit for bit`;
 
 export function renderLive(urls: Urls) {
   void urls;
@@ -59,7 +74,8 @@ export function renderLive(urls: Urls) {
       more: ["Linear algebra in fnp-linalg", docHref("algorithm-catalog")],
       body: figure({
         name: "linalg",
-        todo: "Drag an arrow tip, or start from a preset",
+        result: agree(presets.length, "presets agree with numpy.linalg", linalgDigits),
+        hint: "Bend space with a matrix.",
         kind: "live",
         source: ["linalg", "numpy"],
         body: `<div class="controls">${seg(
@@ -74,7 +90,9 @@ export function renderLive(urls: Urls) {
           "data-frame",
           true,
         )}</p><p class="la-ms" data-ms>${mark(msHtml(linalgFirst), "data-frame", true)}</p></div></div>${embed("linalg", presets)}`,
-        note: `NumPy’s answers for the presets were captured with \`numpy.linalg\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64). These are fnp-linalg’s own pure-Rust kernels, the ones a Rust program gets from the crate. They avoid fused multiply-add, so their results are the same bytes on every machine.`,
+        caption: "Determinant, SVD, eigenvalues and inverse, recomputed on every drag.",
+        chips: ["pure Rust", "no fused multiply-add", `NumPy ${oracle.captured_with.numpy}`],
+        how: `NumPy’s answers for the presets were recorded with \`numpy.linalg\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64) by src/oracle/capture.py. These are fnp-linalg’s own pure-Rust kernels, the ones a Rust program gets from the crate. They avoid fused multiply-add, so their results are the same bytes on every machine. The digits in the header are the fewest that the determinant, singular values, inverse, eigenvalues and solution of Ax = b share with NumPy’s on each preset, as this page’s engine computed them when the page was built: ${linalgAgreement.map((p) => `${p.name.toLowerCase()} ${Number.isFinite(p.digits) ? p.digits : "every bit"}`).join(", ")}.`,
       }),
     }) +
     section({
@@ -85,7 +103,8 @@ export function renderLive(urls: Urls) {
       more: ["The algorithm catalog", docHref("algorithm-catalog")],
       body: figure({
         name: "spectrum",
-        todo: "Pick a signal, or move a slider to make your own",
+        result: agree(signals.length, "signals match numpy.fft.rfft", Number.isFinite(leastDigits(fftAgreement)) ? String(leastDigits(fftAgreement)) : ""),
+        hint: "Play two tones at once.",
         kind: "live",
         source: ["ufunc", "numpy"],
         body: `<div class="controls">${seg(
@@ -106,7 +125,9 @@ export function renderLive(urls: Urls) {
           .join(
             "",
           )}</div><div class="sp-plots"><div class="sp-plot"><p class="micro">Signal, 512 samples</p><canvas data-time role="img" aria-label="The signal"></canvas></div><div class="sp-plot"><p class="micro">Spectrum, |rfft| over 257 frequencies</p><canvas data-freq role="img" aria-label="Its spectrum"></canvas></div></div><p class="sp-said" data-said aria-live="polite">${mark(fftSaid(fftFirst, signals[0]), "data-frame", true)}</p></div>${embed("signals", signals)}`,
-        note: `The preset signals are built in Python and their bits stored with \`numpy.fft.rfft\` of each (NumPy ${oracle.captured_with.numpy}). The transform here is fnp-ufunc’s own, in Rust: Cooley–Tukey, with Bluestein’s algorithm for lengths that are not a power of two.`,
+        caption: "512 samples in, 257 frequencies out, as fast as a slider moves.",
+        chips: ["Cooley–Tukey", "Bluestein", `NumPy ${oracle.captured_with.numpy}`],
+        how: `The preset signals are built in Python and their bits stored with \`numpy.fft.rfft\` of each (NumPy ${oracle.captured_with.numpy}). The transform here is fnp-ufunc’s own, in Rust: Cooley–Tukey, with Bluestein’s algorithm for lengths that are not a power of two. The digits in the header are the fewest any frequency shares with NumPy’s, relative to the spectrum’s peak, as this page’s engine computed them when the page was built.`,
       }),
     }) +
     section({
@@ -117,7 +138,8 @@ export function renderLive(urls: Urls) {
       more: ["Determinism guarantees", docHref("determinism-guarantees")],
       body: figure({
         name: "draws",
-        todo: "Pick a distribution",
+        result: `*${grouped(histN)}* draws · *${checked.hist.same} / ${checked.hist.total}* histograms equal NumPy’s, bin for bin`,
+        hint: "Summon a million draws.",
         kind: "live",
         source: ["random", "numpy"],
         body: `<div class="controls">${select(
@@ -130,7 +152,9 @@ export function renderLive(urls: Urls) {
           "data-frame",
           true,
         )}</p></div>${embed("hist", oracle.hist)}`,
-        note: `Seed 12345 on PCG64DXSM. NumPy’s counts come from \`numpy.histogram\` of \`Generator(PCG64DXSM(12345)).<method>(${histN})\` on NumPy ${oracle.captured_with.numpy}.`,
+        caption: "Drawn and binned in your tab, beside NumPy’s own counts.",
+        chips: ["seed 12345", "PCG64DXSM", `NumPy ${oracle.captured_with.numpy}`],
+        how: `Seed 12345 on PCG64DXSM. NumPy’s counts come from \`numpy.histogram\` of \`Generator(PCG64DXSM(12345)).<method>(${histN})\` on NumPy ${oracle.captured_with.numpy}. The header counts the distributions whose every bin, and the bits of whose mean and standard deviation, this page’s engine reproduced when the page was built.`,
       }),
     }) +
     chapterClose

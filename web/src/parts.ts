@@ -16,7 +16,7 @@ const SOURCE: Record<Source, [string, string]> = {
   io: ["fnp-io", "the NPY/NPZ reader and writer, unchanged, compiled to WebAssembly and run in this tab"],
   linalg: ["fnp-linalg", "the linear-algebra crate, unchanged, compiled to WebAssembly and run in this tab"],
   ufunc: ["fnp-ufunc", "the array-engine crate, unchanged, compiled to WebAssembly and run in this tab"],
-  numpy: ["NumPy 2.4.3", "NumPy's own answers, captured on Linux x86-64 (the CI oracle) when this page was built"],
+  numpy: ["NumPy 2.4.3", "NumPy's own answers, recorded from NumPy 2.4.3 on Linux x86-64 by src/oracle/capture.py and shipped with this page"],
   scorecard: ["perf scorecard", "artifacts/perf-scorecard-2026-10-08.json: both libraries timed in one process, with an A/A null"],
   lossmap: ["loss map", "artifacts/loss-map-2026-10-08-*.json: every function FrankenNumPy implements, timed against NumPy"],
   dropin: ["drop-in run", "artifacts/dropin-numpy-suite-2026-10-08.json: NumPy's own test suite with fnp_python swapped in"],
@@ -78,19 +78,42 @@ export interface Chapter {
   thesis: string;
   /** The chapter's sections, each with the number it stands on: the opener's three tiles link to them. */
   sections: [id: string, label: string, value: string, caption: string][];
+  /** The opener's picture of the chapter's evidence, drawn from data when the page is built (openers.ts). */
+  art?: string;
 }
 
+/**
+ * A number that rolls up to its value once, the hero's `.odo` in a shorter form for the opener tiles: each digit is an
+ * `<i>`, a column of 0–9 that CSS slides to the digit (home.css `.odo-t`), so only a transform moves and nothing is laid
+ * out again; each run of other characters is a `<b>`. The digits are drawn by CSS, so the text a reader copies or a
+ * screen reader reads is the plain number beside them. Spaces are no-break spaces, which a box keeps. A value with
+ * no digits, or with a raised power, keeps its plain form.
+ */
+export const odo = (text: string) =>
+  text.includes("^") || !/\d/.test(text)
+    ? powers(escape(text))
+    : `<span class="odo-t" aria-hidden="true">${text
+        .match(/\d|\D+/g)!
+        .map((p) => (/\d/.test(p) ? `<i style="--d:${p}"></i>` : `<b>${escape(p).replaceAll(" ", "&nbsp;")}</b>`))
+        .join("")}</span><span class="sr">${escape(text)}</span>`;
+
+/**
+ * A chapter's opener: its number, title and thesis, its picture (on the right from 1000 px, under the tiles below
+ * that), and three tiles, one per section, each the number that section stands on, rolling up the first time the
+ * tiles are seen (home.css). The chapter's number stands large behind the picture.
+ */
 export const chapterOpen = (c: Chapter) => `
 <div class="chapter" data-chapter="${c.id}" style="--chapter:${c.colour}">
-<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap" id="${c.id}" data-num="${c.number}"><div class="reveal">
-<p class="kick"><span class="joint on" aria-hidden="true"></span><span class="num">${c.number}</span>${escape(c.label)}</p>
-<h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p>
-<ul class="opener-facts">${c.sections
+<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap op-grid${c.art ? "" : " bare"}" id="${c.id}">
+<div class="op-copy reveal"><p class="kick"><span class="joint on" aria-hidden="true"></span><span class="num">${c.number}</span>${escape(c.label)}</p>
+<h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p></div>
+${c.art ? `<div class="op-side reveal" data-num="${c.number}">${c.art}</div>` : ""}
+<ul class="opener-facts reveal">${c.sections
   .map(
     ([id, label, value, caption]) =>
-      `<li><a href="#${id}"><span class="of-name">${escape(label)}${icon("down")}</span><b>${powers(escape(value))}</b><span class="of-cap">${copy(caption)}</span></a></li>`,
+      `<li><a href="#${id}"><span class="of-name">${escape(label)}${icon("down")}</span><b>${odo(value)}</b><span class="of-cap">${copy(caption)}</span></a></li>`,
   )
-  .join("")}</ul></div></div></section>`;
+  .join("")}</ul></div></section>`;
 export const chapterClose = "</div>";
 
 export function section(o: {
@@ -126,15 +149,43 @@ function oneTag(kind: Kind | undefined, source: Source[]) {
   return `<span class="tag-one${kind ? ` ${kind}` : ""}"${title ? ` title="${escape(title)}"` : ""}>${escape(text)}</span>`;
 }
 
-/** A figure: one line that says what to do with it, the thing itself, where its numbers come from, and a footnote where one helps. */
-export function figure(o: { name: string; todo: string; kind?: Kind; source?: Source[]; note?: string; body: string; className?: string }) {
+/** Words in a line of copy, as a reader counts them: markup and `code` and **bold** marks aside. */
+const wordCount = (s: string) => s.replace(/<[^>]*>|[`*]/g, " ").split(/\s+/).filter(Boolean).length;
+
+/**
+ * A figure, result first. Its header states what the figure shows, worked out from the data (`*24* operations beat
+ * NumPy · best *201×*`, the starred parts in the chapter's colour), with a hint of what to do with it in a few words,
+ * and where its numbers come from. Its foot is a caption of at most 12 words, the method as short chips, and the whole
+ * method in a "How we measured" disclosure that starts closed: the figure's height is final with it closed, and it
+ * opens only on a reader's click.
+ */
+export function figure(o: {
+  name: string;
+  /** What the figure shows, computed from the data the figure draws: never a typed number. */
+  result: string;
+  /** What to do with it, in a few playful words: "Race your browser." */
+  hint: string;
+  kind?: Kind;
+  source?: Source[];
+  /** The footnote: at most 12 words. */
+  caption?: string;
+  /** How the numbers were made, as a few short chips. */
+  chips?: string[];
+  /** The method in full, every fact the footnote used to carry: inside the closed disclosure. */
+  how?: string;
+  body: string;
+  className?: string;
+}) {
+  if (o.caption && wordCount(o.caption) > 12) throw Error(`The ${o.name} figure's caption has ${wordCount(o.caption)} words; a caption has at most 12`);
   const sources = (o.source ?? [])
     .map((s) => `<span class="src" title="${escape(SOURCE[s][1])}"><i></i>${escape(SOURCE[s][0])}</span>`)
     .join("");
+  const chips = o.chips?.length ? `<ul class="fig-chips" aria-label="Method">${o.chips.map((c) => `<li>${powers(escape(c))}</li>`).join("")}</ul>` : "";
+  const how = o.how ? `<details class="fig-how"><summary>How we measured</summary><p class="fig-how-body">${copy(o.how)}</p></details>` : "";
+  const foot = o.caption || chips || how ? `\n<figcaption class="fig-foot">${o.caption ? `<p class="cap">${copy(o.caption)}</p>` : ""}${chips}${how}</figcaption>` : "";
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
-<header class="fig-head"><p class="todo">${escape(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}${oneTag(o.kind, o.source ?? [])}</div></header>
-<div class="fig-body">${o.body}</div>${o.note ? `
-<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
+<header class="fig-head"><div class="fig-lead"><p class="result">${powers(title(o.result)).replace(/`(.+?)`/g, "<code>$1</code>")}</p><p class="hint">${escape(o.hint)}</p></div><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}${oneTag(o.kind, o.source ?? [])}</div></header>
+<div class="fig-body">${o.body}</div>${foot}</figure>`;
 }
 
 export const seg = (name: string, label: string, options: [value: string, text: string][], on: string) =>

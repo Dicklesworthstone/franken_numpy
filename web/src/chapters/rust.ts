@@ -2,6 +2,7 @@ import type { Urls } from "../build";
 import { code, crateStats, engine, toolchain } from "../data";
 import { docHref } from "../docs";
 import { cardHtml, FIRST, mapHtml } from "../figures/crates";
+import { rustArt } from "../openers";
 import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, seg, type Chapter } from "../parts";
 
 export const rust: Chapter = {
@@ -17,6 +18,7 @@ export const rust: Chapter = {
     ["code", "In code", grouped(code.pubFns), "public functions, and four short examples to start from"],
     ["engine", "In this page", `${Math.round(engine.gzip / 1024)} KB`, "compressed: one download of the same crates runs every live figure here"],
   ],
+  art: rustArt(),
 };
 
 /** Tiny syntax colouring for the four Rust examples: comments, strings, numbers, keywords, calls, types. */
@@ -135,14 +137,17 @@ export function renderRust(urls: Urls) {
       more: ["Workspace and crate map", docHref("workspace-and-crate-map")],
       body: figure({
         name: "crates",
-        todo: "Pick a crate for what it does and how to add it",
+        result: `*${code.crates}* crates · *${Math.round(code.lines / 1000)}k* lines of Rust · *${grouped(code.pubFns)}* public functions`,
+        hint: "Pick a crate; grab its cargo add.",
         kind: "repo",
         source: ["tree"],
         body: `<div class="crates" data-crates><div class="crate-map" data-map>${mark(mapHtml(crates, FIRST), "data-js")}</div><div class="crate-card" data-card aria-live="polite">${mark(cardHtml(crates, FIRST), "data-js")}</div></div>${embed(
           "crates",
           crates,
         )}`,
-        note: `Counted from the repository when this page was built: ${code.lines.toLocaleString("en-US")} lines of Rust in the crates’ \`src/\`, ${code.pubFns.toLocaleString("en-US")} public functions and ${code.tests.toLocaleString("en-US")} tests, edition 2024 on the pinned \`${toolchain}\` toolchain. Arrows are the fnp crates each manifest depends on. All ${code.crates} crates are published to crates.io with each tagged release.`,
+        caption: "Arrows run from each crate to the crates it uses.",
+        chips: ["edition 2024", toolchain, "crates.io"],
+        how: `Counted from the repository when this page was built: ${code.lines.toLocaleString("en-US")} lines of Rust in the crates’ \`src/\`, ${code.pubFns.toLocaleString("en-US")} public functions and ${code.tests.toLocaleString("en-US")} tests, edition 2024 on the pinned \`${toolchain}\` toolchain. Arrows are the fnp crates each manifest depends on. All ${code.crates} crates are published to crates.io with each tagged release.`,
       }),
     }) +
     section({

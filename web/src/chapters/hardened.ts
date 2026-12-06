@@ -5,7 +5,9 @@ import { blob } from "../layout";
 import { answer } from "../answers";
 import { fileHtml, numpyNameOf, request as hostileRequest, verdictOf } from "../figures/hostile";
 import { barList, HINT, ordered } from "../figures/unsafe";
+import { hardenedArt } from "../openers";
 import { chapterClose, chapterOpen, embed, figure, mark, section, seg, type Chapter } from "../parts";
+import { hostile as hostileVerdicts } from "../verified";
 
 /** The crafted files of src/oracle/capture.py, in the order the figure lists them. */
 const files: [id: string, label: string, what: string][] = [
@@ -81,7 +83,12 @@ export const hardened: Chapter = {
     ["modes", "Strict and hardened", String(guards.length), "guards hardened mode adds in front of NumPy’s behavior"],
     ["unsafe", "Memory safety", `${code.safeCrates} / ${code.crates}`, `crates forbid unsafe code; ${fuzz.targets} fuzz targets run against them`],
   ],
+  art: hardenedArt(files.map(([id, label]) => [id, label])),
 };
+
+/** The crafted files fnp-io refuses, as this page's engine read them when the page was built (verified.ts). */
+const crafted = hostileVerdicts.filter((h) => h.id !== "valid");
+const refused = crafted.filter((h) => h.refused);
 
 export function renderHardened(urls: Urls) {
   const python = crateStats.find((c) => c.name === "fnp-python")!;
@@ -97,7 +104,8 @@ export function renderHardened(urls: Urls) {
       more: ["The threat model", docHref("threat-model")],
       body: figure({
         name: "hostile",
-        todo: "Pick a file: the highlighted bytes are the ones each reader has to judge",
+        result: `*${refused.length} / ${crafted.length}* crafted files refused, each with *a named reason*`,
+        hint: "Throw a hostile file at it.",
         kind: "live",
         source: ["io", "numpy"],
         body: `<div class="hostile" data-hostile data-src="${urls.hostile}" data-numpy="${oracle.captured_with.numpy}"><ol class="files" role="list">${files
@@ -110,7 +118,9 @@ export function renderHardened(urls: Urls) {
           "data-frame",
           true,
         )}</div><p class="sr" data-said aria-live="polite"></p></div>${embed("files", files)}`,
-        note: `The files are built by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), which also records what \`numpy.load(..., allow_pickle=False)\` does with each one on NumPy ${oracle.captured_with.numpy}. fnp-io’s verdict comes from \`fnp_io::load_auto\`, compiled to a 32-bit WebAssembly target here; on a 64-bit machine the same checks run with 64-bit sizes.`,
+        caption: "Real bytes, read in your tab, beside NumPy’s recorded outcome.",
+        chips: ["fnp_io::load_auto", "allow_pickle=False", `NumPy ${oracle.captured_with.numpy}`],
+        how: `The files are built by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), which also records what \`numpy.load(..., allow_pickle=False)\` does with each one on NumPy ${oracle.captured_with.numpy}. fnp-io’s verdict comes from \`fnp_io::load_auto\`, compiled to a 32-bit WebAssembly target here; on a 64-bit machine the same checks run with 64-bit sizes. The header counts the files this page’s engine refused when the page was built; the highlighted bytes are the ones each reader has to judge.`,
       }),
     }) +
     section({
@@ -122,7 +132,8 @@ export function renderHardened(urls: Urls) {
       more: ["The dual-mode runtime", docHref("dual-mode-runtime-fnp-runtime")],
       body: figure({
         name: "modes",
-        todo: "Switch modes and compare what each call does",
+        result: `*${guards.length}* hardened guards, *one switch*, each a ledger row`,
+        hint: "Flip the switch to hardened.",
         kind: "example",
         source: ["ledger"],
         body: `<div class="controls">${seg(
@@ -139,7 +150,9 @@ export function renderHardened(urls: Urls) {
               `<li class="guard"><div class="guard-head"><code class="call">${call.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</code><span class="row-id">${id}</span></div><p class="out strict"><span class="mode-tag">Strict</span>${strict}</p><p class="out hardened" hidden><span class="mode-tag">Hardened</span><code>${hard.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</code></p></li>`,
           )
           .join("")}</ol>`,
-        note: "`FNP_RUNTIME_MODE=hardened` sets the mode for a whole process, and each decision is kept in a bounded ledger that `get_runtime_decisions()` returns. Outcomes and messages as `docs/DIVERGENCES.md` records them; the admission cap is 4 GiB unless `FNP_HARDENED_MAX_ARRAY_BYTES` sets another. An unknown value in `FNP_RUNTIME_MODE` fails the import rather than guessing.",
+        caption: `The same ${guards.length} calls, in strict mode and in hardened mode.`,
+        chips: ["FNP_RUNTIME_MODE", `cap ${capGiB} GiB`, "DIVERGENCES.md"],
+        how: `\`FNP_RUNTIME_MODE=hardened\` sets the mode for a whole process, and each decision is kept in a bounded ledger that \`get_runtime_decisions()\` returns. Outcomes and messages as \`docs/DIVERGENCES.md\` records them; the admission cap is ${capGiB} GiB unless \`FNP_HARDENED_MAX_ARRAY_BYTES\` sets another. An unknown value in \`FNP_RUNTIME_MODE\` fails the import rather than guessing.`,
       }),
     }) +
     section({
@@ -150,14 +163,17 @@ export function renderHardened(urls: Urls) {
       more: ["The security model", docHref("security-model")],
       body: figure({
         name: "unsafe",
-        todo: "Each bar is one crate, as long as its source; hover for its numbers",
+        result: `*${code.safeCrates} of ${code.crates}* crates forbid unsafe code · *${pyUnsafe.count}* audited blocks at the Python edge`,
+        hint: "Hunt for the unsafe code.",
         kind: "repo",
         source: ["tree", "readme"],
         body: `<div class="crate-bars" data-bars>${mark(barList(ordered(unsafeCrates)), "data-js")}</div><p class="cb-detail" data-detail aria-hidden="true">${mark(HINT, "data-js")}</p><div class="cb-foot"><ul class="legend"><li class="k-ok">#![forbid(unsafe_code)]</li><li class="k-rust">The PyO3 boundary: audited unsafe</li></ul><p class="cb-scale">Bar length is the square root of the line count, so the smallest crates stay visible.</p></div>${embed(
           "crates",
           unsafeCrates,
         )}`,
-        note: `Lines counted from each crate’s \`src/\`, and #[test] functions from its \`src/\` and \`tests/\`, when this page was built; ${python.name} has ${python.lines.toLocaleString("en-US")} lines. The ${pyUnsafe.count} unsafe blocks and items are counted as \`fnp_python_unsafe_blocks_are_encapsulated_and_documented\` in \`crates/fnp-conformance/tests/codebase_hygiene.rs\` counts them: lines of \`crates/fnp-python/src/\` that open an unsafe block, function, impl, trait or extern block.`,
+        caption: "Each bar is one crate, as long as its source.",
+        chips: ["#![forbid(unsafe_code)]", `CI ceiling ${pyUnsafe.ceiling}`, "codebase_hygiene.rs"],
+        how: `Lines counted from each crate’s \`src/\`, and #[test] functions from its \`src/\` and \`tests/\`, when this page was built; ${python.name} has ${python.lines.toLocaleString("en-US")} lines. The ${pyUnsafe.count} unsafe blocks and items are counted as \`fnp_python_unsafe_blocks_are_encapsulated_and_documented\` in \`crates/fnp-conformance/tests/codebase_hygiene.rs\` counts them: lines of \`crates/fnp-python/src/\` that open an unsafe block, function, impl, trait or extern block.`,
       }),
     }) +
     chapterClose

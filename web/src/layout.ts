@@ -107,5 +107,44 @@ export function shell(o: Shell) {
   const where = o.path === "/404/" ? '<meta name="robots" content="noindex">' : `<link rel="canonical" href="${origin + o.path}">`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#03070c"><title>${escape(full)}</title><meta name="description" content="${escape(description)}">${where}<meta property="og:type" content="website"><meta property="og:site_name" content="FrankenNumPy"><meta property="og:title" content="${escape(full)}"><meta property="og:description" content="${escape(description)}"><meta property="og:url" content="${host + o.path}"><meta property="og:image" content="${host + o.share.src}"><meta property="og:image:type" content="image/jpeg"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="${escape(o.share.alt)}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${escape(full)}"><meta name="twitter:description" content="${escape(description)}"><meta name="twitter:image" content="${host + (o.share.wide ?? o.share.src)}"><meta name="twitter:image:alt" content="${escape(o.share.alt)}"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png">${fonts(o.body, o.figureFaces)}<link rel="stylesheet" href="${o.version("/site.css")}">${o.head ?? ""}<script type="module" src="${o.version("/site.js")}"></script></head>
 <body${o.solid ? ' class="solid"' : ""}><a class="skip" href="#main">Skip to content</a><header class="top"><div class="bar"><a href="/" class="brand" aria-label="FrankenNumPy, home"><span class="cube">${mark}${lamps}</span><span>FrankenNumPy</span></a><nav class="chapters" aria-label="${o.nav ? "Chapters" : "Site"}">${o.nav ?? site(o.path)}</nav><div class="tools"><a class="find" href="/search/" data-palette aria-label="Search the docs">${icon("search")}<span>Search</span><kbd>/</kbd></a>${o.nav ? '<a class="btn sm docs-link" href="/docs/">Docs</a>' : ""}<a class="btn go sm" href="${repo}">GitHub${icon("out")}</a><details class="menu"><summary aria-label="Menu">${icon("menu")}</summary><nav aria-label="Menu">${o.nav ? o.nav + site("") : site(o.path)}<a class="btn go" href="${repo}">GitHub${icon("out")}</a></nav></details></div></div><span class="progress" aria-hidden="true"><i></i></span></header>
-<main id="main">${o.body}</main><footer class="end"><div class="wrap"><a href="/" class="brand">${mark}<span>FrankenNumPy</span></a><span>NumPy, rebuilt in Rust. MIT with an OpenAI/Anthropic rider. <span class="built">v${version}, built from <a href="${repo}/commit/${head}">${head}</a> (${headDate})</span></span><a href="/docs/">Docs</a><a href="${pypi}">PyPI</a><a href="${crates}">crates.io</a><a href="${repo}">GitHub</a></div></footer></body></html>`;
+<main id="main">${o.body}</main>${footer}</body></html>`;
 }
+
+/** The footer's columns: a heading and its links. */
+const columns: [heading: string, links: [label: string, href: string][]][] = [
+  [
+    "Start",
+    [
+      ["Installation", "/docs/installation/"],
+      ["Quick example", "/docs/quick-example/"],
+      ["Migrating from NumPy", "/docs/migrating-from-numpy/"],
+      ["Cookbook", "/docs/cookbook/"],
+    ],
+  ],
+  [
+    "Evidence",
+    [
+      ["Conformance method", "/docs/conformance-methodology-deep-dive/"],
+      ["Divergence ledger", "/docs/divergence-ledger/"],
+      ["Performance", "/docs/performance/"],
+      ["Security model", "/docs/security-model/"],
+    ],
+  ],
+  [
+    "Get it",
+    [
+      ["PyPI", pypi],
+      ["crates.io", crates],
+      ["GitHub", repo],
+      ["Changelog", blob("CHANGELOG.md")],
+    ],
+  ],
+];
+
+/**
+ * Every page's footer: the project in a line with its install command, three columns of links (where to start, the
+ * evidence, where to get it), and the license and the commit the page was built from.
+ */
+const footer = `<footer class="end"><div class="wrap"><div class="end-top"><div class="end-brand"><a href="/" class="brand">${mark}<span>FrankenNumPy</span></a><p>NumPy, rebuilt in Rust. Same answers, checked against NumPy itself.</p><p class="end-cmd"><code>pip install frankennumpy</code><code>cargo add fnp-random</code></p></div><nav class="end-cols" aria-label="Footer">${columns
+  .map(([h, links]) => `<div><h2 class="micro">${h}</h2><ul>${links.map(([label, href]) => `<li><a href="${href}">${label}</a></li>`).join("")}</ul></div>`)
+  .join("")}</nav></div><div class="end-base"><span>Open source · MIT with an OpenAI/Anthropic rider · <a href="/docs/license/">License</a></span><span class="built">v${version}, built from <a href="${repo}/commit/${head}">${head}</a> (${headDate})</span></div></div></footer>`;

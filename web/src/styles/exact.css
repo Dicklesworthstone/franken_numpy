@@ -44,6 +44,20 @@
   font: 500 0.76rem/1.4 var(--mono);
   color: var(--faint);
 }
+/* The random streams' run time gets a line of its own, a box no time it prints can change the height of: one line
+   wherever the longest ("fnp-random in WebAssembly, under 0.1 ms") fits, and two lines' room below 480 px, where it
+   may not. Inline after the verdict, it wrapped at 320 and 360 px by the time it printed. */
+.draws-tally .ms {
+  display: block;
+  margin: 0.2rem 0 0;
+  white-space: nowrap;
+}
+@media (max-width: 479px) {
+  .draws-tally .ms {
+    min-height: 2.8em;
+    white-space: normal;
+  }
+}
 
 /* ---------- Random streams ---------- */
 .seed-pick {

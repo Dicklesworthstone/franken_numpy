@@ -4,6 +4,7 @@ import { docHref } from "../docs";
 import { blob, escape } from "../layout";
 import { tallyHtml } from "../figures/suite";
 import { detailHtml, opening } from "../figures/surface";
+import { dropinArt } from "../openers";
 import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, seg, type Chapter } from "../parts";
 
 export const dropin: Chapter = {
@@ -20,6 +21,7 @@ export const dropin: Chapter = {
     ["suite", "NumPy’s own tests", grouped(suite.swapPass), `of the ${grouped(suite.numpyPass)} that pass on NumPy pass with the swap`],
     ["routing", "Under the import", String(Object.values(tiers).filter((t) => t === "fnp").length), "names are fnp_python’s own objects; the rest are NumPy’s, bound by identity"],
   ],
+  art: dropinArt(),
 };
 
 /** Example calls for the routing figure: the call, the leaf that answers it, and why. */
@@ -59,6 +61,10 @@ export function renderDropin(urls: Urls) {
   const ours = Object.values(tiers).filter((t) => t === "fnp").length;
   const theirs = names - ours;
   const modulesWithDiffs = suite.perModule.filter((m) => m.d > 0).length;
+  // The routing figure's three lanes, counted as routing() counts them.
+  const lane = (tier: "fnp" | "numpy", ...k: string[]) => oracle.surface.filter((s) => tiers[s.name] === tier && (!k.length || k.includes(s.kind))).length;
+  const fns = lane("fnp", "function", "ufunc");
+  const rest = lane("fnp", "module", "object", "class", "scalar", "constant");
   // The surface figure's names, as build.ts writes them to its data file.
   const rows = oracle.surface.map((s) => [s.name, s.kind, tiers[s.name]!] as [string, string, "fnp" | "numpy"]);
   return (
@@ -71,7 +77,8 @@ export function renderDropin(urls: Urls) {
       more: ["How coverage is locked", docHref("python-bindings-fnp-python")],
       body: figure({
         name: "surface",
-        todo: "Find a name, or show only one kind of answer",
+        result: `*${names} / ${names}* NumPy names answer · *${ours}* are fnp_python’s own`,
+        hint: "Look up your favourite function.",
         kind: "repo",
         source: ["numpy", "tree"],
         body: `<div class="controls"><label class="field filter surface-filter"><span class="sr">Find a name</span><input data-filter placeholder="Find a name: sort, linalg, float16…" spellcheck="false" autocomplete="off"></label>${seg(
@@ -84,7 +91,9 @@ export function renderDropin(urls: Urls) {
           ],
           "all",
         )}<output class="surface-count" data-count aria-live="polite">${names} of ${names}</output></div><div class="surface-grid" data-grid data-src="${urls.surface}" role="group" aria-label="The names in numpy.__all__; arrow keys move between them"></div><p class="surface-detail" data-detail aria-live="polite">${mark("Hover, focus or tap a name to see what answers it.", "data-nojs")}${mark(detailHtml(rows[opening(rows)]!), "data-js")}</p><ul class="legend surface-legend"><li class="k-fnp">FrankenNumPy’s own object</li><li class="k-numpy">NumPy’s own object</li><li class="kinds"><b>fn</b> function <b>uf</b> ufunc <b>ty</b> scalar type <b>cl</b> class <b>mod</b> module <b>obj</b> object <b>k</b> constant</li></ul>`,
-        note: `Names from NumPy ${oracle.captured_with.numpy} on Linux x86-64, the CI oracle, including \`float128\` and \`complex256\`, which a macOS build of NumPy leaves out. Which object answers each name was probed from a build of fnp_python ${tiersProbe.fnp_python} at ${tiersProbe.commit} with \`fnp_python.<name> is numpy.<name>\`, using [src/oracle/tiers.py](${blob("web/src/oracle/tiers.py")}).`,
+        caption: "Every name in `numpy.__all__`, by the object that answers it.",
+        chips: [`NumPy ${oracle.captured_with.numpy}`, `fnp_python ${tiersProbe.fnp_python}`, "identity probe"],
+        how: `Names from NumPy ${oracle.captured_with.numpy} on Linux x86-64, recorded by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), including \`float128\` and \`complex256\`, which a macOS build of NumPy leaves out. Which object answers each name was probed from a build of fnp_python ${tiersProbe.fnp_python} at ${tiersProbe.commit} with \`fnp_python.<name> is numpy.<name>\`, using [src/oracle/tiers.py](${blob("web/src/oracle/tiers.py")}).`,
       }),
     }) +
     section({
@@ -95,11 +104,14 @@ export function renderDropin(urls: Urls) {
       more: ["How the swap is made", docHref("ci-gate-topology")],
       body: figure({
         name: "suite",
-        todo: "Each tile is one NumPy test module, sized by its test count; hover for the counts",
+        result: `*${grouped(suite.swapPass)} of ${grouped(suite.numpyPass)}* NumPy tests pass · *${suite.modules - modulesWithDiffs} of ${suite.modules}* modules pass them all`,
+        hint: "Poke any module for its score.",
         kind: "data",
         source: ["dropin"],
         body: `<div class="suite-tally" data-tally>${mark(tallyHtml(suite.perModule), "data-js")}</div><div class="suite-map" data-map role="group" aria-label="${suite.modules} NumPy test modules; ${suite.modules - modulesWithDiffs} pass every test with fnp_python swapped in, and the other ${modulesWithDiffs} hold the ${suite.divergences} tracked tests."></div><ul class="legend"><li class="k-ok">Tests that pass with the swap</li><li class="k-warn">Tracked tests, each owned by an open bead: the band at a tile’s foot</li></ul>${embed("suite", suite.perModule)}`,
-        note: "The swap covers NumPy’s module-level functions and its `linalg`, `fft`, `random` and `polynomial` modules. Modules with only a few tests are drawn at a small minimum size so they stay visible. Data: `artifacts/dropin-numpy-suite-2026-10-08.json`.",
+        caption: "NumPy’s own test modules, each sized by its test count.",
+        chips: ["NumPy’s own suite", "fnp_python swapped in", suite.date],
+        how: `Each tile is one of NumPy’s ${suite.modules} test modules, run twice: once on NumPy, once with fnp_python in its place. ${grouped(suite.swapPass)} of the ${grouped(suite.numpyPass)} tests that pass on NumPy pass with the swap. The swap covers NumPy’s module-level functions and its \`linalg\`, \`fft\`, \`random\` and \`polynomial\` modules. Modules with only a few tests are drawn at a small minimum size so they stay visible. Data: \`artifacts/dropin-numpy-suite-2026-10-08.json\`.`,
       }),
     }) +
     section({
@@ -111,11 +123,14 @@ export function renderDropin(urls: Urls) {
       more: ["The resolution model", docHref("python-attribute-resolution-model")],
       body: figure({
         name: "routing",
-        todo: "Pick a call to see which lane answers it",
+        result: `Three lanes: *${fns}* functions, *${rest}* modules and objects, *${lane("numpy")}* NumPy’s own`,
+        hint: "Send a call down a lane.",
         kind: "example",
         source: ["tree"],
         body: routing(),
-        note: `Counts are of \`numpy.__all__\`, by what each name resolves to in fnp_python ${tiersProbe.fnp_python}. The examples follow fnp_python’s source: \`isin\` runs natively for matching real dtypes with the default keywords, and wrappers such as \`np.fft.fft\` call NumPy every time.`,
+        caption: "Which object answers each call, and why.",
+        chips: ["numpy.__all__", `fnp_python ${tiersProbe.fnp_python}`],
+        how: `Counts are of \`numpy.__all__\`, by what each name resolves to in fnp_python ${tiersProbe.fnp_python}. The examples follow fnp_python’s source: \`isin\` runs natively for matching real dtypes with the default keywords, and wrappers such as \`np.fft.fft\` call NumPy every time.`,
       }),
     }) +
     chapterClose

@@ -710,37 +710,87 @@ kbd {
 }
 
 /* ---------- Footer ---------- */
+/* The project and its install commands, three columns of links, then the license and the build. */
 footer.end {
   border-top: 1px solid var(--line);
-  padding: 2rem 0 calc(2.4rem + env(safe-area-inset-bottom));
+  padding: clamp(2.4rem, 5vw, 3.6rem) 0 calc(1.8rem + env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, rgb(92 200 242 / 0.035), transparent 60%);
   color: var(--faint);
-  font-size: 0.84rem;
+  font-size: 0.86rem;
 }
-.end .wrap {
+.end-top {
+  display: grid;
+  gap: 2rem clamp(2rem, 5vw, 4rem);
+}
+@media (min-width: 900px) {
+  .end-top {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr);
+  }
+}
+.end .brand {
+  font-size: 1rem;
+}
+.end-brand p {
+  max-width: 24rem;
+  margin-top: 0.8rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.end-cmd {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 0.7rem 1.6rem;
+  gap: 0.4rem;
+}
+.end-cmd code {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.5rem;
+  background: rgb(255 255 255 / 0.03);
+  font: 500 0.74rem/1.4 var(--mono);
+  color: var(--soft);
+}
+.end-cols {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.4rem;
+}
+@media (max-width: 479px) {
+  .end-cols {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.end-cols h2 {
+  margin-bottom: 0.75rem;
+  color: var(--soft);
+}
+.end-cols li + li {
+  margin-top: 0.45rem;
+}
+.end-cols a {
+  color: var(--muted);
+  transition: color 0.2s;
 }
 .end a:hover {
   color: #fff;
 }
-.end .brand {
-  font-size: 0.92rem;
+.end-base {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem 1.6rem;
+  margin-top: clamp(2rem, 4vw, 2.8rem);
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.8rem;
 }
-.end .brand + span {
-  margin-right: auto;
-}
-.end .built {
-  display: block;
-  margin-top: 0.15rem;
-  font: 500 0.74rem/1.4 var(--mono);
-  color: var(--faint);
-}
-.end .built a {
+.end-base a {
   text-decoration: underline;
   text-decoration-color: rgb(170 205 240 / 0.3);
   text-underline-offset: 0.2em;
+}
+.end .built {
+  font: 500 0.74rem/1.4 var(--mono);
+  color: var(--faint);
 }
 
 /* ---------- Search palette ---------- */

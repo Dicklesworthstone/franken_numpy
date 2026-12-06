@@ -6,7 +6,7 @@ import { live, renderLive } from "./chapters/live";
 import { proof, renderProof } from "./chapters/proof";
 import { renderRust, rust } from "./chapters/rust";
 import { renderSpeed, speed } from "./chapters/speed";
-import { best, code, divergences, dropin as suite, fuzz, oracle, perf, pyUnsafe, version } from "./data";
+import { best, code, divergences, dropin as suite, fuzz, oracle, perf, pyUnsafe, tiersProbe, version } from "./data";
 import { intro } from "./intro";
 import { crates, escape, pypi, repo } from "./layout";
 import { answer } from "./answers";
@@ -105,7 +105,7 @@ const svg = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="current
 const chips = () => {
   const names = oracle.surface.length;
   return `<ul class="chips" aria-label="Evidence">
-<li class="chip c1"><span class="cv"><b>${names}/${names}</b> names</span><span class="ev checked" title="Checked against live NumPy in CI">Checked</span></li>
+<li class="chip c1"><span class="cv"><b>${names}/${names}</b> names</span><span class="ev checked" title="Checked: every name in numpy.__all__ from NumPy ${escape(tiersProbe.numpy)}, looked up in fnp_python ${escape(tiersProbe.fnp_python)}">Checked</span></li>
 <li class="chip c2"><span class="cv"><b>${Math.round(best.speedup)}×</b> isin</span><span class="ev measured" title="Measured: the ${escape(perf.date)} perf scorecard">Measured</span></li>
 <li class="chip c3 live" data-chip="rng" data-state="pre"><span class="cv"><span class="swap2"><span class="pre"><b>${grouped(draws)}</b> NumPy draws, queued</span><span class="post"><b data-v>${grouped(draws)}</b> bit-identical draws</span></span></span><span class="ev live" title="Computed in this tab">Live</span></li>
 <li class="chip c4 live" data-chip="hostile" data-state="pre" title="A ${bomb}-byte .npy whose header makes NumPy ask for ${asked}; fnp-io reads it in this tab"><span class="cv"><b>${asked}</b> .npy bomb →&nbsp;<span class="swap2"><span class="pre">queued</span><span class="post" data-v>refused</span></span></span><span class="ev live" title="Computed in this tab">Live</span></li>
@@ -118,7 +118,7 @@ const tallyPanel = () => `<div class="panel tally-panel" role="tabpanel" aria-la
 <ul class="tally-keys">${ORDER.map((k) => `<li class="k-${k}"><span>${KINDS[k].name}</span> <b>${fixed(`k="${k}"`, tally.kinds[k])}/${grouped(tally.kinds[k])}</b></li>`).join("")}</ul>
 <p class="tally-state"><span data-state data-js>Queued: starts once the page has loaded.</span><span data-nojs>With JavaScript on, FrankenNumPy’s crates re-derive these ${grouped(tally.total)} answers here and compare each with NumPy’s, bit for bit.</span></p></div>
 <div class="tally-side"><button type="button" class="tally-ctl" data-ctl aria-label="Pause the check" data-js><span class="i-pause">${svg(PAUSE)}</span><span class="i-play">${svg(PLAY)}</span><span class="i-again">${icon("redo")}</span></button>
-<details class="how"><summary>How it’s checked</summary><div class="how-pop"><p>Each answer was recorded from NumPy ${escape(oracle.captured_with.numpy)} on Linux x86-64 when this page was built. Your browser asks FrankenNumPy’s crates, compiled to WebAssembly, the same questions, a few dozen at a time in a worker, and compares the replies exactly:</p><ul>
+<details class="how"><summary>How it’s checked</summary><div class="how-pop"><p>Each answer was recorded from NumPy ${escape(oracle.captured_with.numpy)} on Linux x86-64 by src/oracle/capture.py, and ships with this page. Your browser asks FrankenNumPy’s crates, compiled to WebAssembly, the same questions, a few dozen at a time in a worker, and compares the replies exactly:</p><ul>
 <li><b>${grouped(tally.kinds.rng)} random streams</b>: ${grouped(draws)} draws from ${oracle.rng.bitgens.length} bit generators, each draw’s 64 bits.</li>
 <li><b>${grouped(tally.kinds.promotion)} promotion pairs</b>: the dtype <code>numpy.result_type</code> gives every pair.</li>
 <li><b>${grouped(tally.kinds.npy)} .npy files</b>: every byte <code>numpy.save</code> writes.</li>
