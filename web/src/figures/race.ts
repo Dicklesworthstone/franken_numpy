@@ -55,6 +55,28 @@ function browserLane(lane: Lane): Promise<number> {
   });
 }
 
+const lane = (who: string, ms: number | null, top: number, cls: string) =>
+  `<div class="rl ${cls}"><span class="rl-who">${who}</span><span class="rl-track"><i style="--w:${ms === null ? 0 : Math.max(1.5, (ms / top) * 100).toFixed(1)}%"></i></span><b class="num">${ms === null ? "…" : `${ms.toFixed(1)} ms`}</b></div>`;
+
+/*
+ * What a finished race shows, from the milliseconds each lane took on dtype `d`. The build writes these for a typical
+ * float64 race into the page (speed.ts), unseen, so the figure has their height before the first race ends.
+ */
+/** The two lanes. */
+export function lanesHtml(fnp: number, js: number, d: string) {
+  const top = Math.max(fnp, js);
+  return lane("fnp-ufunc, WebAssembly", fnp, top, "fnp") + lane(`Your browser’s ${d === "float16" ? "Float16Array" : "Float64Array"}.sort`, js, top, "js");
+}
+/** The line under them. */
+export function saidHtml(fnp: number, js: number, d: string) {
+  const x = js / fnp;
+  return x >= 1.05
+    ? `<b class="win">${x.toFixed(1)}× faster</b> than your browser’s own sort, on ${N.toLocaleString("en-US")} ${d} values, in this tab.`
+    : x >= 0.95
+      ? `Level with your browser’s own sort on this run. Timings in a busy tab vary: run it again.`
+      : `Your browser’s sort took this run. Timings in a busy tab vary: run it again.`;
+}
+
 export default async function mount(root: HTMLElement) {
   warm();
   thread();
@@ -71,10 +93,8 @@ export default async function mount(root: HTMLElement) {
   // the browser's lane held the page's thread and the click waited for it.
   let picked = false;
 
-  const lane = (who: string, ms: number | null, top: number, cls: string) =>
-    `<div class="rl ${cls}"><span class="rl-who">${who}</span><span class="rl-track"><i style="--w:${ms === null ? 0 : Math.max(1.5, (ms / top) * 100).toFixed(1)}%"></i></span><b class="num">${ms === null ? "…" : `${ms.toFixed(1)} ms`}</b></div>`;
-
-  async function race() {
+  /** Runs a race. The first keeps quiet while it runs: the build has written what it ends on, unseen, to hold its room. */
+  async function race(first = false) {
     if (busy) {
       picked = true;
       return;
@@ -83,8 +103,10 @@ export default async function mount(root: HTMLElement) {
     run.disabled = true;
     // Both lanes sort this dtype, whatever is picked meanwhile.
     const d = dtype;
-    lanes.innerHTML = lane("fnp-ufunc, WebAssembly", null, 1, "fnp") + lane("Your browser’s sort", null, 1, "js");
-    said.textContent = `Sorting ${N.toLocaleString("en-US")} ${d} values, twice…`;
+    if (!first) {
+      lanes.innerHTML = lane("fnp-ufunc, WebAssembly", null, 1, "fnp") + lane("Your browser’s sort", null, 1, "js");
+      said.textContent = `Sorting ${N.toLocaleString("en-US")} ${d} values, twice…`;
+    }
     // Let the page paint the empty lanes before the work starts.
     await new Promise((r) => setTimeout(r, 30));
     const r = await call("ufunc_bench", { kernel: "sort", dtype: d, n: N, seed: Math.floor(Math.random() * 1e9), bitgen: "PCG64DXSM" });
@@ -95,15 +117,8 @@ export default async function mount(root: HTMLElement) {
     else {
       // The engine's own time for the sort, as the browser's lane times its sort: not the draw before it.
       const fnp = r.kernelMs ?? r.ms;
-      const top = Math.max(fnp, js);
-      lanes.innerHTML = lane("fnp-ufunc, WebAssembly", fnp, top, "fnp") + lane(`Your browser’s ${d === "float16" ? "Float16Array" : "Float64Array"}.sort`, js, top, "js");
-      const x = js / fnp;
-      said.innerHTML =
-        x >= 1.05
-          ? `<b class="win">${x.toFixed(1)}× faster</b> than your browser’s own sort, on ${N.toLocaleString("en-US")} ${d} values, in this tab.`
-          : x >= 0.95
-            ? `Level with your browser’s own sort on this run. Timings in a busy tab vary: run it again.`
-            : `Your browser’s sort took this run. Timings in a busy tab vary: run it again.`;
+      lanes.innerHTML = lanesHtml(fnp, js, d);
+      said.innerHTML = saidHtml(fnp, js, d);
     }
     if (picked) {
       picked = false;
@@ -116,5 +131,5 @@ export default async function mount(root: HTMLElement) {
     void race();
   });
   run.addEventListener("click", () => void race());
-  await race();
+  await race(true);
 }

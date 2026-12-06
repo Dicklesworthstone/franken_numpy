@@ -3,7 +3,7 @@
  * samples are NumPy's own bits, so their spectra are compared with numpy.fft.rfft; "Your own"
  * builds a signal from two tones and noise drawn by fnp-random, and follows the sliders.
  */
-import { call, fromHex, warm } from "../client/engine";
+import { call, fromHex, type Reply, warm } from "../client/engine";
 import { $, $$, embedded, failure, fit, quietUntilUsed, seg } from "./lib";
 
 interface Signal {
@@ -18,6 +18,54 @@ const bitsOf = (x: number) => {
   scratch.setFloat64(0, x);
   return scratch.getBigUint64(0).toString(16).padStart(16, "0");
 };
+
+/** |rfft|, bin by bin. */
+const magnitudes = (r: Reply) => Float64Array.from(r.re as number[], (v, i) => Math.hypot(v, (r.im as number[])[i]!));
+
+/** The bins that stand out: local maxima above a fifth of the tallest, largest first. */
+function peaksOf(mag: Float64Array) {
+  let top = 0;
+  for (const v of mag) top = Math.max(top, v);
+  const out: number[] = [];
+  for (let k = 1; k < mag.length - 1; k++) if (mag[k]! > top * 0.2 && mag[k]! >= mag[k - 1]! && mag[k]! >= mag[k + 1]!) out.push(k);
+  return out.sort((a, b) => mag[b]! - mag[a]!).slice(0, 4);
+}
+
+/**
+ * The line under the plots for an answer of fnp-ufunc: the peaks, and for a preset, how the spectrum compares with
+ * numpy.fft.rfft. The build writes it for the first preset into the page (live.ts), unseen, so the figure has its
+ * height before the engine answers.
+ */
+export function saidHtml(r: Reply, p: Signal | undefined) {
+  const ms = `<span class="on">●</span> fnp-ufunc · WebAssembly · ${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms`;
+  const found = peaksOf(magnitudes(r));
+  const where = found.length ? `Peaks at ${found.map((k) => `<b>${k}</b>`).join(", ")} cycles per 512 samples.` : "";
+  if (!p) return `${where} ${ms}`;
+  // Compare with numpy.fft.rfft of the same bits.
+  const re = r.re as number[];
+  const im = r.im as number[];
+  let same = 0;
+  let worst = 0;
+  let scale = 0;
+  for (let k = 0; k < p.re.length; k++) scale = Math.max(scale, Math.hypot(fromHex(p.re[k]!), fromHex(p.im[k]!)));
+  for (let k = 0; k < p.re.length; k++) {
+    for (const [ours, theirs] of [
+      [re[k]!, p.re[k]!],
+      [im[k]!, p.im[k]!],
+    ] as [number, string][]) {
+      if (bitsOf(ours) === theirs) same++;
+      else worst = Math.max(worst, Math.abs(ours - fromHex(theirs)));
+    }
+  }
+  const total = p.re.length * 2;
+  const rel = worst / (scale || 1);
+  return `${where} <span class="match">✓ Matches numpy.fft.rfft</span>${
+    same === total ? `: all ${total} values bit-identical` : ` to ${Math.max(1, Math.floor(-Math.log10(rel)))} digits, within ${rel.toExponential(0)} of the peak`
+  }. ${ms}`;
+}
+
+/** The request for a signal's spectrum. */
+export const request = (signal: ArrayLike<number>) => ({ signal: Array.from(signal), kind: "rfft" });
 
 export default async function mount(root: HTMLElement) {
   warm();
@@ -82,14 +130,7 @@ export default async function mount(root: HTMLElement) {
     }
     ctx.stroke();
   }
-  /** The bins that stand out: local maxima above a fifth of the tallest, largest first. */
-  const peaks = () => {
-    let top = 0;
-    for (const v of mag) top = Math.max(top, v);
-    const out: number[] = [];
-    for (let k = 1; k < mag.length - 1; k++) if (mag[k]! > top * 0.2 && mag[k]! >= mag[k - 1]! && mag[k]! >= mag[k + 1]!) out.push(k);
-    return out.sort((a, b) => mag[b]! - mag[a]!).slice(0, 4);
-  };
+  const peaks = () => peaksOf(mag);
   function plotFreq() {
     const { ctx, w, h } = fit(freqCanvas);
     ctx.clearRect(0, 0, w, h);
@@ -147,43 +188,15 @@ export default async function mount(root: HTMLElement) {
     if (mine !== revision) return;
     x = signal;
     plotTime();
-    const r = await call("fft", { signal: Array.from(signal), kind: "rfft" });
+    const r = await call("fft", request(signal));
     if (mine !== revision) return;
     if (!r.ok) {
       said.textContent = failure(r, "fnp-ufunc");
       return;
     }
-    const re = r.re as number[];
-    const im = r.im as number[];
-    mag = Float64Array.from(re, (v, i) => Math.hypot(v, im[i]!));
+    mag = magnitudes(r);
     plotFreq();
-    const ms = `<span class="on">●</span> fnp-ufunc · WebAssembly · ${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms`;
-    const found = peaks();
-    const where = found.length ? `Peaks at ${found.map((k) => `<b>${k}</b>`).join(", ")} cycles per 512 samples.` : "";
-    if (which === "custom") {
-      said.innerHTML = `${where} ${ms}`;
-      return;
-    }
-    // Compare with numpy.fft.rfft of the same bits.
-    const p = signals[which]!;
-    let same = 0;
-    let worst = 0;
-    let scale = 0;
-    for (let k = 0; k < p.re.length; k++) scale = Math.max(scale, Math.hypot(fromHex(p.re[k]!), fromHex(p.im[k]!)));
-    for (let k = 0; k < p.re.length; k++) {
-      for (const [ours, theirs] of [
-        [re[k]!, p.re[k]!],
-        [im[k]!, p.im[k]!],
-      ] as [number, string][]) {
-        if (bitsOf(ours) === theirs) same++;
-        else worst = Math.max(worst, Math.abs(ours - fromHex(theirs)));
-      }
-    }
-    const total = p.re.length * 2;
-    const rel = worst / (scale || 1);
-    said.innerHTML = `${where} <span class="match">✓ Matches numpy.fft.rfft</span>${
-      same === total ? `: all ${total} values bit-identical` : ` to ${Math.max(1, Math.floor(-Math.log10(rel)))} digits, within ${rel.toExponential(0)} of the peak`
-    }. ${ms}`;
+    said.innerHTML = saidHtml(r, which === "custom" ? undefined : signals[which]);
   }
 
   let timer = 0;

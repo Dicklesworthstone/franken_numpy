@@ -1,8 +1,12 @@
 import type { Urls } from "../build";
 import { oracle } from "../data";
 import { docHref } from "../docs";
-import { blob } from "../layout";
-import { chapterClose, chapterOpen, embed, figure, section, select, seg, type Chapter } from "../parts";
+import { blob, escape } from "../layout";
+import { answer } from "../answers";
+import { gridHtml, opening as promoteOpening, pickHtml, tallyHtml as promoteTally } from "../figures/promotion";
+import { bytesOf, captured, drawn as npyDrawn, FIRST as NPY_FIRST, request as npyRequest, shell } from "../figures/npy";
+import { callHtml, drawn, FIRST as RNG_FIRST, request as rngAsk } from "../figures/rng";
+import { chapterClose, chapterOpen, embed, figure, mark, section, select, seg, type Chapter } from "../parts";
 
 /**
  * The methods the random-stream figure offers. von Mises and Laplace are left out: their
@@ -28,6 +32,22 @@ const DIST_LABELS: Record<string, string> = {
   raw: "bit_generator.random_raw()",
 };
 const methods = Object.keys(DIST_LABELS).filter((d) => d === "raw" || d in oracle.rng.dists);
+
+// What the engine answers to the first request of each figure (answers.ts), with about the run times a reader's
+// browser shows.
+const promoteFirst = await answer("promote", {}, 0.2);
+const [rngOp, rngRequest] = rngAsk(RNG_FIRST, oracle.rng.draws);
+const rngFirst = drawn(
+  await answer(rngOp, rngRequest, 0.2),
+  oracle.rng.series[`${RNG_FIRST.bitgen}/${RNG_FIRST.seed}`]?.[RNG_FIRST.dist],
+  oracle.captured_with.numpy,
+  RNG_FIRST.seed,
+);
+if ((promoteFirst.dtypes as string[]).join() !== oracle.promotion.dtypes.join()) throw Error("fnp-dtype and the NumPy oracle list the dtypes in different orders");
+const npyCase = captured(oracle.npy_save, NPY_FIRST);
+if (!npyCase) throw Error("The oracle has no numpy.save file for the .npy figure's first choice");
+const npySaved = await answer("npy_save", npyRequest(npyCase), 0.3);
+const npyFirst = (per: number) => npyDrawn(bytesOf(npySaved.hex), bytesOf(npyCase.hex), npySaved.ms, per, NPY_FIRST.shape === "8");
 
 export const exact: Chapter = {
   id: "exact",
@@ -61,7 +81,6 @@ export function renderExact(urls: Urls) {
         todo: "Choose a generator, a seed and a distribution",
         kind: "live",
         source: ["random", "numpy"],
-        room: [1020, 860, 760],
         body: `<div class="controls">${seg(
           "bitgen",
           "Bit generator",
@@ -75,7 +94,11 @@ export function renderExact(urls: Urls) {
         )}<div class="pick seed-pick"><span id="seed-label">Seed</span><div class="seed-row" role="group" aria-labelledby="seed-label">${rng.seeds
           .map((s) => `<button type="button" class="preset" data-seed="${s}" aria-pressed="${s === 12345}">${s}</button>`)
           .join("")}<label class="field seed-field"><span class="sr">Your own seed</span><input data-seed-input inputmode="numeric" placeholder="your seed" spellcheck="false" autocomplete="off"></label></div></div></div>
-<pre class="code call" data-call></pre><div class="draws" data-draws data-src="${urls.rng}" data-numpy="${oracle.captured_with.numpy}"></div><p class="draws-tally" data-tally aria-live="polite"></p>`,
+<pre class="code call" data-call>${mark(callHtml(RNG_FIRST, rng.draws), "data-js")}</pre><div class="draws" data-draws data-src="${urls.rng}" data-numpy="${oracle.captured_with.numpy}">${mark(
+          rngFirst.rows,
+          "data-frame",
+          true,
+        )}</div><p class="draws-tally" data-tally aria-live="polite">${mark(rngFirst.tally, "data-frame", true)}</p>`,
         note: `NumPy’s values were captured on Linux x86-64 with NumPy ${oracle.captured_with.numpy} by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), for every bit generator, preset seed and method shown.`,
       }),
     }) +
@@ -91,8 +114,15 @@ export function renderExact(urls: Urls) {
         todo: "Hover or tap a cell: the row’s dtype combined with the column’s",
         kind: "live",
         source: ["dtype", "numpy"],
-        room: [760, 700, 640],
-        body: `<div class="promo" data-promo><div class="promo-table scroll-x" data-table></div><div class="promo-side"><div class="promo-pick" data-pick-out aria-live="polite"></div><ul class="legend promo-legend"><li class="k-b">bool</li><li class="k-i">signed</li><li class="k-u">unsigned</li><li class="k-f">float</li><li class="k-c">complex</li></ul><p class="promo-names">Names give bit widths, as in Rust: i8 is int8, u64 is uint64, c128 is complex128.</p><p class="promo-tally" data-tally aria-live="polite"></p></div></div>${embed("promotion", oracle.promotion)}`,
+        body: `<div class="promo" data-promo><div class="promo-table scroll-x" data-table>${mark(gridHtml(promoteFirst.table, oracle.promotion), "data-frame", true)}</div><div class="promo-side"><div class="promo-pick" data-pick-out aria-live="polite">${mark(
+          pickHtml(promoteFirst.table, oracle.promotion, ...promoteOpening(oracle.promotion.dtypes)),
+          "data-frame",
+          true,
+        )}</div><ul class="legend promo-legend"><li class="k-b">bool</li><li class="k-i">signed</li><li class="k-u">unsigned</li><li class="k-f">float</li><li class="k-c">complex</li></ul><p class="promo-names">Names give bit widths, as in Rust: i8 is int8, u64 is uint64, c128 is complex128.</p><p class="promo-tally" data-tally aria-live="polite">${mark(
+          promoteTally(promoteFirst.table, oracle.promotion, promoteFirst.ms),
+          "data-frame",
+          true,
+        )}</p></div></div>${embed("promotion", oracle.promotion)}`,
         note: "Only the 14 numeric dtypes are shown. The table is symmetric, and `uint64` with any signed integer gives `float64`: NumPy has no integer type that holds both 2^64 − 1 and negative numbers.",
       }),
     }) +
@@ -108,7 +138,6 @@ export function renderExact(urls: Urls) {
         todo: "Pick a dtype, a shape and a memory order",
         kind: "live",
         source: ["io", "numpy"],
-        room: [900, 760, 680],
         body: `<div class="controls">${select(
           "descr",
           "dtype",
@@ -131,7 +160,17 @@ export function renderExact(urls: Urls) {
             ["F", "Fortran order"],
           ],
           "C",
-        )}</div><div class="npy" data-npy data-src="${urls.npy}"></div>`,
+        )}</div><div class="npy" data-npy data-src="${urls.npy}">${mark(
+          shell(
+            mark(npyFirst(16).meta, "data-frame", true),
+            // The dump has 8 bytes a row on a narrow screen and 16 on a wider one: both are written, and exact.css
+            // shows the one for the screen.
+            mark(`<div class="per-16">${npyFirst(16).dump}</div><div class="per-8">${npyFirst(8).dump}</div>`, "data-frame", true),
+            mark(escape(npyFirst(16).dict), "data-frame", true),
+            mark(npyFirst(16).verdict, "data-frame", true),
+          ),
+          "data-js",
+        )}</div>`,
         note: `The ${oracle.npy_save.length} combinations here were saved with \`numpy.save\` on the oracle when this page was built. The array holds the values in the header’s \`descr\` type; a Fortran-ordered array is written column by column, as NumPy writes it.`,
       }),
     }) +

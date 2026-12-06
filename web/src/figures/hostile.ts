@@ -3,10 +3,10 @@
  * live in the page, and NumPy's outcome as recorded on the oracle when the page was built. The
  * reader can also open a file of their own: fnp-io reads it in the tab, and nothing is uploaded.
  */
-import { call, warm } from "../client/engine";
+import { call, type Reply, warm } from "../client/engine";
 import { $, $$, embedded, escape, failure, fmtShape, grouped, quietUntilUsed, reduced } from "./lib";
 
-interface Recorded {
+export interface Recorded {
   hex: string;
   /** A file the reader opened: its bytes as they are, and as base64 for the engine. */
   bytes?: Uint8Array;
@@ -14,6 +14,8 @@ interface Recorded {
   /** What NumPy did with the file on the oracle; none for a file the reader opened. */
   numpy?: { loaded: boolean; summary?: string; exception?: string; message?: string };
 }
+/** Below this width in pixels the dump shows 8 bytes a row instead of 16 (hardened.css picks the build's dump by it too). */
+const ROW_BREAK = 560;
 /** The largest file of their own a reader can open here (the engine takes up to 64 MiB). */
 const OWN_LIMIT = 32 * 1024 * 1024;
 /** A file's bytes as base64, by way of a data URL, which the browser builds without a string per byte. */
@@ -215,6 +217,83 @@ const NOTES: Record<string, (fnpRefused: boolean, numpyLoaded: boolean) => strin
     f && n ? "NumPy opened the archive and read the 160-byte member. fnp-io budgets an archive by its declared decoded size, 2 GiB at most, and refuses before it inflates anything." : null,
 };
 
+function numpyPanel(r: Recorded, numpyName: string) {
+  const n = r.numpy;
+  // The reader's own file has no recorded NumPy outcome: its panel shows what is inside instead.
+  if (!n) return `<div class="verdict-panel wait preview" data-preview><p class="who">Inside the file</p><p class="state">Reading…</p></div>`;
+  return n.loaded
+    ? `<div class="verdict-panel ok"><p class="who">${numpyName} <span>(recorded)</span></p><p class="state">${ICON_OK}Loaded</p><p class="detail">${escape(n.summary ?? "")}</p></div>`
+    : `<div class="verdict-panel refuse"><p class="who">${numpyName} <span>(recorded)</span></p><p class="state">${ICON_NO}Raised ${escape(n.exception ?? "an error")}</p><p class="detail"><code>${escape(n.message ?? "")}</code></p></div>`;
+}
+
+/** The figure's name for NumPy, with the version that recorded the outcomes. */
+export const numpyNameOf = (version: string) => `NumPy ${escape(version)}`.trim();
+
+/**
+ * What the figure shows for a file (`meta` is its id, name and line): its bytes at `perRow` a row, its header, NumPy's
+ * recorded outcome, and fnp-io's panel while it reads, or `fnp` once it has answered. `note` fills the line that sets
+ * the two outcomes side by side, or with null hides it. The build writes this for the first file into the page
+ * (hardened.ts), unseen, so the figure has its height before fnp-io answers.
+ */
+export function fileHtml(meta: [string, string, string], rec: Recorded, perRow: number, numpyName: string, fnp?: string, note?: string | null) {
+  const bytes = rec.bytes ?? bytesOf(rec.hex);
+  const spans = spansFor(meta[0], bytes);
+  const legend = [
+    ["magic", bytes[0] === 0x93 ? "Magic and version" : ""],
+    ["sig", bytes[0] === 0x93 ? "" : "ZIP signatures"],
+    ["len", spans.some((s) => s.role === "len") ? "Header length" : ""],
+    ["hot", "The bytes in question"],
+  ].filter(([, t]) => t);
+  const described = spans.filter((s) => s.role === "hot").map((s) => s.label);
+  return `<p class="what"><b>${escape(meta[1])}.</b> ${escape(meta[2])}</p>
+<div class="hx-box"><p class="sr">A hex dump of the file’s ${bytes.length} bytes. Highlighted: ${escape(described.join("; ") || "the magic string, version and header length")}.</p><div class="hexdump" aria-hidden="true">${dump(bytes, spans, perRow)}</div>
+<ul class="legend hx-legend" aria-hidden="true">${legend.map(([k, t]) => `<li class="hk-${k}">${t}</li>`).join("")}<li class="size">${grouped(bytes.length)} bytes</li></ul></div>
+${headerText(bytes, spans)}
+<div class="verdicts-2">${fnp ?? `<div class="verdict-panel wait" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">Reading…</p></div>`}${numpyPanel(rec, numpyName)}</div>
+<p class="contrast" data-compare${note === null ? " hidden" : ""}>${note ? escape(note) : ""}</p>`;
+}
+
+/**
+ * fnp-io's answer for a file, as its panel, the words the one-line verdict uses for it, and the note that sets it
+ * beside NumPy's recorded outcome, if there is one.
+ */
+export function verdictOf(id: string, rec: Recorded, r: Reply) {
+  let html: string;
+  let refused = true;
+  let fnpSaid: string;
+  // Browsers coarsen performance.now(), so a very fast run reads as zero.
+  const ms = !Number.isFinite(r.ms) ? "" : r.ms < 0.1 ? "under 0.1 ms" : r.ms < 1 ? `${r.ms.toFixed(2)} ms` : `${r.ms.toFixed(1)} ms`;
+  const foot = `<p class="ms">fnp_io::load_auto · WebAssembly${ms ? ` · ${ms}` : ""}</p>`;
+  if (r.ok) {
+    refused = false;
+    const what =
+      r.format === "npz"
+        ? `an .npz archive with ${r.members.length} member${r.members.length === 1 ? "" : "s"}${r.members.length ? `: ${r.members.map((m: any) => `${escape(m.name)} ${fmtShape(m.shape)} ${escape(m.descr)}`).join(", ")}` : ""}`
+        : `shape ${fmtShape(r.shape)}, dtype <code>${escape(r.descr)}</code>, ${grouped(r.payload_bytes)} payload bytes`;
+    // What fnp-io verified before it trusted the file enough to allocate for it.
+    const checks =
+      r.format === "npz"
+        ? ["End record and member count, at most 4,096", "Declared size, at most 2 GiB decoded", "Each member’s .npy header, as below"]
+        : ["Magic string and format version", "Header length, at most 64 KiB", "Header dictionary and dtype", "Rank, at most 32", "Element count, overflow-checked", "Payload length against the shape"];
+    html = `<div class="verdict-panel ok" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">${ICON_OK}Loaded</p><p class="detail">${what}</p><ul class="checks">${checks
+      .map((c) => `<li>${ICON_OK}${c}</li>`)
+      .join("")}</ul>${foot}</div>`;
+    fnpSaid = "fnp-io loaded it";
+  } else if (r.error?.kind === "engine") {
+    html = `<div class="verdict-panel wait" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">The engine did not run</p><p class="detail">${escape(failure(r, "fnp-io"))}</p></div>`;
+    fnpSaid = "the engine did not run";
+  } else {
+    const e = r.error ?? { kind: "unknown", message: "no reason given" };
+    html = `<div class="verdict-panel refuse" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">${ICON_NO}Refused</p><p class="detail"><code>${escape(e.kind).replace("::", "::<wbr>")}</code>${e.code ? ` <span class="code">${escape(e.code)}</span>` : ""}</p><p class="detail msg">${escape(e.message)}</p>${foot}</div>`;
+    fnpSaid = `fnp-io refused it${e.code ? ` with ${e.code}` : ""}`;
+  }
+  const note = rec.numpy ? NOTES[id]?.(refused, rec.numpy.loaded) : null;
+  return { html, fnpSaid, note: note ?? null };
+}
+
+/** The request that has fnp-io read a file. */
+export const request = (rec: Recorded) => (rec.b64 ? { b64: rec.b64, allow_pickle: false } : { hex: rec.hex, allow_pickle: false });
+
 export default async function hostile(root: HTMLElement) {
   warm();
   const box = $(root, "[data-hostile]");
@@ -222,7 +301,7 @@ export default async function hostile(root: HTMLElement) {
   // The dump is rebuilt on every choice; only this one-line verdict is announced.
   const said = $(box, "[data-said]");
   quietUntilUsed(root, said);
-  const numpyName = `NumPy ${escape(box.dataset.numpy ?? "")}`.trim();
+  const numpyName = numpyNameOf(box.dataset.numpy ?? "");
   const files = embedded<[string, string, string][]>(root, "files");
   const buttons = $$<HTMLButtonElement>(box, "[data-file]");
   const recorded: Record<string, Recorded> = await (await fetch(box.dataset.src!)).json();
@@ -232,37 +311,14 @@ export default async function hostile(root: HTMLElement) {
   let verdict = "";
   let lastWidth = 0;
 
-  const perRow = () => (out.clientWidth < 560 ? 8 : 16);
-
-  function numpyPanel(r: Recorded) {
-    const n = r.numpy;
-    // The reader's own file has no recorded NumPy outcome: its panel shows what is inside instead.
-    if (!n) return `<div class="verdict-panel wait preview" data-preview><p class="who">Inside the file</p><p class="state">Reading…</p></div>`;
-    return n.loaded
-      ? `<div class="verdict-panel ok"><p class="who">${numpyName} <span>(recorded)</span></p><p class="state">${ICON_OK}Loaded</p><p class="detail">${escape(n.summary ?? "")}</p></div>`
-      : `<div class="verdict-panel refuse"><p class="who">${numpyName} <span>(recorded)</span></p><p class="state">${ICON_NO}Raised ${escape(n.exception ?? "an error")}</p><p class="detail"><code>${escape(n.message ?? "")}</code></p></div>`;
-  }
+  const perRow = () => (out.clientWidth < ROW_BREAK ? 8 : 16);
 
   function render(id: string) {
     const rec = recorded[id];
     const meta = files.find((f) => f[0] === id);
     if (!rec || !meta) return;
-    const bytes = rec.bytes ?? bytesOf(rec.hex);
-    const spans = spansFor(id, bytes);
-    const legend = [
-      ["magic", bytes[0] === 0x93 ? "Magic and version" : ""],
-      ["sig", bytes[0] === 0x93 ? "" : "ZIP signatures"],
-      ["len", spans.some((s) => s.role === "len") ? "Header length" : ""],
-      ["hot", "The bytes in question"],
-    ].filter(([, t]) => t);
-    const described = spans.filter((s) => s.role === "hot").map((s) => s.label);
     lastWidth = out.clientWidth;
-    out.innerHTML = `<p class="what"><b>${escape(meta[1])}.</b> ${escape(meta[2])}</p>
-<div class="hx-box"><p class="sr">A hex dump of the file’s ${bytes.length} bytes. Highlighted: ${escape(described.join("; ") || "the magic string, version and header length")}.</p><div class="hexdump" aria-hidden="true">${dump(bytes, spans, perRow())}</div>
-<ul class="legend hx-legend" aria-hidden="true">${legend.map(([k, t]) => `<li class="hk-${k}">${t}</li>`).join("")}<li class="size">${grouped(bytes.length)} bytes</li></ul></div>
-${headerText(bytes, spans)}
-<div class="verdicts-2"><div class="verdict-panel wait" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">Reading…</p></div>${numpyPanel(rec)}</div>
-<p class="contrast" data-compare></p>`;
+    out.innerHTML = fileHtml(meta, rec, perRow(), numpyName);
     if (verdict) fill(id, verdict);
   }
 
@@ -281,50 +337,27 @@ ${headerText(bytes, spans)}
     strip.scrollTo({ left: strip.scrollLeft + b.left - s.left - 16, behavior: reduced() ? "auto" : "smooth" });
   }
 
-  async function select(id: string) {
+  /**
+   * Shows a file and has fnp-io read it. The first file's view, as it stands once fnp-io answers, is in the page
+   * already, unseen (hardened.ts): it is written once, when the answer comes, so the figure does not change height.
+   */
+  async function select(id: string, first = false) {
     current = id;
     verdict = "";
     for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.file === id));
     const chosen = buttons.find((b) => b.dataset.file === id);
     if (chosen) reveal(chosen);
-    render(id);
+    if (first) lastWidth = out.clientWidth;
+    else render(id);
     const mine = ++revision;
     const rec = recorded[id]!;
-    let html: string;
-    let refused = true;
-    let fnpSaid: string;
     // `call` never rejects: a missing or crashed engine comes back as an error of kind "engine".
-    const r = await call("npy_load", rec.b64 ? { b64: rec.b64, allow_pickle: false } : { hex: rec.hex, allow_pickle: false });
+    const r = await call("npy_load", request(rec));
     if (mine !== revision) return;
-    // Browsers coarsen performance.now(), so a very fast run reads as zero.
-    const ms = !Number.isFinite(r.ms) ? "" : r.ms < 0.1 ? "under 0.1 ms" : r.ms < 1 ? `${r.ms.toFixed(2)} ms` : `${r.ms.toFixed(1)} ms`;
-    const foot = `<p class="ms">fnp_io::load_auto · WebAssembly${ms ? ` · ${ms}` : ""}</p>`;
-    if (r.ok) {
-      refused = false;
-      const what =
-        r.format === "npz"
-          ? `an .npz archive with ${r.members.length} member${r.members.length === 1 ? "" : "s"}${r.members.length ? `: ${r.members.map((m: any) => `${escape(m.name)} ${fmtShape(m.shape)} ${escape(m.descr)}`).join(", ")}` : ""}`
-          : `shape ${fmtShape(r.shape)}, dtype <code>${escape(r.descr)}</code>, ${grouped(r.payload_bytes)} payload bytes`;
-      // What fnp-io verified before it trusted the file enough to allocate for it.
-      const checks =
-        r.format === "npz"
-          ? ["End record and member count, at most 4,096", "Declared size, at most 2 GiB decoded", "Each member’s .npy header, as below"]
-          : ["Magic string and format version", "Header length, at most 64 KiB", "Header dictionary and dtype", "Rank, at most 32", "Element count, overflow-checked", "Payload length against the shape"];
-      html = `<div class="verdict-panel ok" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">${ICON_OK}Loaded</p><p class="detail">${what}</p><ul class="checks">${checks
-        .map((c) => `<li>${ICON_OK}${c}</li>`)
-        .join("")}</ul>${foot}</div>`;
-      fnpSaid = "fnp-io loaded it";
-    } else if (r.error?.kind === "engine") {
-      html = `<div class="verdict-panel wait" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">The engine did not run</p><p class="detail">${escape(failure(r, "fnp-io"))}</p></div>`;
-      fnpSaid = "the engine did not run";
-    } else {
-      const e = r.error ?? { kind: "unknown", message: "no reason given" };
-      html = `<div class="verdict-panel refuse" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">${ICON_NO}Refused</p><p class="detail"><code>${escape(e.kind).replace("::", "::<wbr>")}</code>${e.code ? ` <span class="code">${escape(e.code)}</span>` : ""}</p><p class="detail msg">${escape(e.message)}</p>${foot}</div>`;
-      fnpSaid = `fnp-io refused it${e.code ? ` with ${e.code}` : ""}`;
-    }
+    const { html, fnpSaid, note } = verdictOf(id, rec, r);
     verdict = html;
-    fill(id, html);
-    const note = rec.numpy ? NOTES[id]?.(refused, rec.numpy.loaded) : null;
+    if (first) render(id);
+    else fill(id, html);
     const compare = out.querySelector<HTMLElement>("[data-compare]");
     if (compare) {
       compare.textContent = note ?? "";
@@ -452,7 +485,7 @@ ${headerText(bytes, spans)}
   new ResizeObserver(() => {
     clearTimeout(timer);
     timer = window.setTimeout(() => {
-      if ((out.clientWidth < 560) !== (lastWidth < 560)) {
+      if ((out.clientWidth < ROW_BREAK) !== (lastWidth < ROW_BREAK)) {
         const note = out.querySelector<HTMLElement>("[data-compare]")?.textContent ?? "";
         render(current);
         const compare = out.querySelector<HTMLElement>("[data-compare]");
@@ -464,5 +497,5 @@ ${headerText(bytes, spans)}
     }, 120);
   }).observe(out);
 
-  await select(current);
+  await select(current, true);
 }

@@ -1,7 +1,9 @@
 import type { Urls } from "../build";
 import { best, perf } from "../data";
 import { docHref } from "../docs";
-import { chapterClose, chapterOpen, embed, figure, section, seg, type Chapter } from "../parts";
+import { lanesHtml as raceLanes, saidHtml as raceSaid } from "../figures/race";
+import { bars } from "../figures/scorecard";
+import { chapterClose, chapterOpen, embed, figure, mark, section, seg, type Chapter } from "../parts";
 
 /** The three end-to-end jobs of docs/PERF_RELEASE_READINESS_SCORECARD.md, re-run 2026-10-08. */
 const jobs: [name: string, steps: string[], data: string, low: number, high: number][] = [
@@ -12,6 +14,8 @@ const jobs: [name: string, steps: string[], data: string, low: number, high: num
 const jobRange = `${Math.min(...jobs.map((j) => j[3]))}–${Math.max(...jobs.map((j) => j[4]))}×`;
 /** The scorecard's wins: operations at least 10% faster than NumPy's own function. */
 const wins = perf.cells.filter((c) => c.speedup >= 1.1);
+/** A float64 race as a reader's browser typically runs it, in milliseconds: fnp-ufunc's lane, then the browser's. */
+const typicalRace: [number, number, string] = [21.4, 66.2, "float64"];
 
 export const speed: Chapter = {
   id: "speed",
@@ -49,13 +53,12 @@ export function renderSpeed(urls: Urls) {
         todo: "Pick a family; hover a bar for both timings",
         kind: "data",
         source: ["scorecard"],
-        room: [1100, 880, 760],
         body: `<div class="controls">${seg(
           "group",
           "Family",
           [["all", "All"], ...[...new Set(wins.map((c) => c.group))].map((g) => [g, g] as [string, string])],
           "all",
-        )}</div><div class="scorecard" data-bars></div>${embed("scorecard", wins)}`,
+        )}</div><div class="scorecard" data-bars>${mark(bars(wins, "all"), "data-js")}</div>${embed("scorecard", wins)}`,
         note: `${perf.rounds} interleaved rounds per cell${fewer}, the order reversed every other round, beside a NumPy-against-NumPy null. Speedup is the inverse of the median, over the rounds, of FrankenNumPy’s time divided by NumPy’s, so it can differ a little from the quotient of the two times in a bar’s tip. Host ${perf.host} (AMD Threadripper PRO 5975WX, 64 logical CPUs), NumPy ${perf.numpy}, fnp_python built with \`--profile release-perf\`, default thread pools, ${perf.date}. The incumbent arm was asserted at run time to be NumPy’s own function. Data: \`artifacts/perf-scorecard-2026-10-08.json\`; every row has a matching entry in \`docs/NEGATIVE_EVIDENCE.md\`.`,
       }),
     }) +
@@ -71,7 +74,6 @@ export function renderSpeed(urls: Urls) {
         todo: "Pick a dtype, or run the race again",
         kind: "live",
         source: ["ufunc"],
-        room: [300, 300, 300],
         body: `<div class="controls">${seg(
           "dtype",
           "dtype",
@@ -80,7 +82,11 @@ export function renderSpeed(urls: Urls) {
             ["float16", "float16"],
           ],
           "float64",
-        )}<button type="button" class="btn sm" data-run>Run again</button></div><div class="race-lanes" data-lanes></div><p class="race-said" data-said aria-live="polite"></p>`,
+        )}<button type="button" class="btn sm" data-run>Run again</button></div><div class="race-lanes" data-lanes>${mark(raceLanes(...typicalRace), "data-frame", true)}</div><p class="race-said" data-said aria-live="polite">${mark(
+          raceSaid(...typicalRace),
+          "data-frame",
+          true,
+        )}</p>`,
         note: "Each lane sorts 1,048,576 standard-normal values and times the sort alone. The engine draws its values with fnp-random; the browser’s lane draws its own. The browser’s lane is `Float64Array.prototype.sort` or `Float16Array.prototype.sort`, native code in your browser’s JavaScript engine.",
       }),
     }) +

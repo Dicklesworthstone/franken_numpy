@@ -9,7 +9,9 @@ import { renderSpeed, speed } from "./chapters/speed";
 import { best, code, divergences, dropin as suite, fuzz, oracle, perf, version } from "./data";
 import { intro } from "./intro";
 import { crates, pypi, repo } from "./layout";
-import { embed, grouped, icon, title, type Chapter } from "./parts";
+import { answer } from "./answers";
+import { detailHtml, engineHtml, mainHtml, noteHtml, request, type Result } from "./figures/lattice";
+import { embed, grouped, icon, mark, title, type Chapter } from "./parts";
 
 /** The chapters in reading order, each with its renderer. */
 const parts: [Chapter, (u: Urls) => string][] = [
@@ -43,6 +45,11 @@ const presets: [id: string, label: string, a: number[], da: string, b: number[],
 
 const shapeText = (s: number[]) => s.join(", ") + (s.length === 1 ? "," : "");
 
+// What fnp-ndarray and fnp-dtype answer for the operands the console opens on (answers.ts), with about the run time a
+// reader's browser shows. Without JavaScript the console keeps the strides alone.
+const first = (await answer("broadcast", request([4, 1], [3], "float64", "float64"), 5)) as unknown as Result;
+if (!first.ok) throw Error("fnp-ndarray did not broadcast the console's first operands");
+
 const hero = (urls: Urls) => `
 <section class="hero" aria-labelledby="hero-title" id="fig-lattice" data-fig="lattice">
 <div class="hero-grid wrap">
@@ -61,10 +68,10 @@ const hero = (urls: Urls) => `
 <div class="presets" role="group" aria-label="Examples">${presets
   .map(([id, label]) => `<button type="button" class="preset" data-preset="${id}" aria-pressed="${id === "outer"}">${label}</button>`)
   .join("")}</div></div></div>
-<div class="verdict"><p class="micro">fnp-ndarray and fnp-dtype answer</p><p class="verdict-main" data-main aria-live="polite">(4, 3) <span class="dt">float64</span></p>
-<dl data-detail><dt>Elements</dt><dd>12</dd><dt>A strides</dt><dd>(8, <span class="z">0</span>) bytes</dd><dt>B strides</dt><dd>(<span class="z">0</span>, 8) bytes</dd></dl>
-<p class="numpy-says" data-numpy aria-live="polite" hidden></p>
-<p class="engine-line" data-engine>Computed when you change an operand, by the crates compiled to WebAssembly.</p></div>
+<div class="verdict"><p class="micro">fnp-ndarray and fnp-dtype answer</p><p class="verdict-main" data-main aria-live="polite">${mainHtml(first)}</p>
+<dl data-detail>${mark(`<dt>Elements</dt><dd>12</dd><dt>A strides</dt><dd>(8, <span class="z">0</span>) bytes</dd><dt>B strides</dt><dd>(<span class="z">0</span>, 8) bytes</dd>`, "data-nojs")}${mark(detailHtml(first), "data-js")}</dl>
+<p class="numpy-says note" data-numpy data-js aria-live="polite">${noteHtml(first)}</p>
+<p class="engine-line" data-engine>${mark("Computed when you change an operand, by the crates compiled to WebAssembly.", "data-nojs")}${mark(engineHtml(first), "data-frame", true)}</p></div>
 </div>${embed("presets", presets.map(([id, , a, da, b, db]) => ({ id, a: shapeText(a), da, b: shapeText(b), db })))}</div>
 </section>
 <div class="wrap"><ul class="stats">${stats()

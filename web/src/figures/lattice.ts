@@ -18,7 +18,7 @@ interface Operand {
   broadcast_strides: number[];
   stored: number;
 }
-interface Result {
+export interface Result {
   ok: boolean;
   shape?: number[];
   dtype?: string;
@@ -58,6 +58,40 @@ function view(shape: number[], rank: number) {
   while (last.length < 3) last.unshift(1);
   return last as [number, number, number]; // [layers, rows, cols]
 }
+
+/** The request for two shapes and dtypes. */
+export const request = (a: number[], b: number[], da: string, db: string) => ({ shapes: [a, b], dtypes: [da, db] });
+
+/*
+ * What the console says for a result that broadcast. The build writes these for the first operands into the page
+ * (home.ts), so the console has its height before the engine answers.
+ */
+/** The result's shape and dtype. */
+export const mainHtml = (r: Result) => `${escape(fmtShape(r.shape!))} <span class="dt">${escape(r.dtype!)}</span>`;
+/** Its element count, and each operand's strides. */
+export function detailHtml(r: Result) {
+  const strideText = (o: Operand) =>
+    o.broadcast_strides.length
+      ? `(${o.broadcast_strides.map((s) => (s === 0 ? '<span class="z">0</span>' : String(s))).join(", ")}${o.broadcast_strides.length === 1 ? "," : ""}) bytes`
+      : "() a scalar";
+  const [oa, ob] = r.operands!;
+  return `<dt>Elements</dt><dd>${grouped(r.count!)}</dd><dt>A strides</dt><dd>${strideText(oa!)} · stores ${grouped(oa!.stored)}</dd><dt>B strides</dt><dd>${strideText(ob!)} · stores ${grouped(ob!.stored)}</dd>`;
+}
+/** What the zero strides mean for it, in the slot that otherwise gives NumPy's error. */
+export function noteHtml(r: Result) {
+  const [oa, ob] = r.operands!;
+  const zeros = r.operands!.some((o) => o.broadcast_strides.includes(0));
+  return r.count === 0
+    ? "The result is empty: an axis of length 0 stays 0 when broadcast, so there is nothing to read. NumPy gives an empty array strides of 0 too."
+    : zeros
+      ? `A zero stride repeats a value without copying it: ${grouped(r.count!)} results are read from ${grouped(oa!.stored)} + ${grouped(ob!.stored)} stored values.`
+      : "No axis is repeated: every result cell reads a different stored value from each operand.";
+}
+/** The line that says what ran and how long it took. */
+export const engineHtml = (r: Result) =>
+  r.error?.kind === "engine"
+    ? "Computed when you change an operand, by the crates compiled to WebAssembly."
+    : `<span class="on">●</span> fnp-ndarray + fnp-dtype · WebAssembly · ${r.ms < 0.1 ? "under 0.1 ms" : `${r.ms.toFixed(2)} ms`}`;
 
 interface Block {
   tone: Tone;
@@ -310,37 +344,23 @@ export default async function lattice(root: HTMLElement) {
       return;
     }
     // `call` never rejects: an engine that did not load comes back as an error of kind "engine".
-    const r = (await call("broadcast", { shapes: [a, b], dtypes: [types.a.value, types.b.value] })) as Result;
+    const r = (await call("broadcast", request(a, b, types.a.value, types.b.value))) as Result;
     if (mine !== revision) return;
     show(a, b, r);
   }
   function show(a: number[], b: number[], r: Result) {
-    const ms = r.ms < 0.1 ? "under 0.1 ms" : `${r.ms.toFixed(2)} ms`;
-    engineLine.innerHTML =
-      r.error?.kind === "engine"
-        ? "Computed when you change an operand, by the crates compiled to WebAssembly."
-        : `<span class="on">●</span> fnp-ndarray + fnp-dtype · WebAssembly · ${ms}`;
+    engineLine.innerHTML = engineHtml(r);
     if (r.ok && r.shape && r.operands) {
       failed = false;
       const out = r.shape;
-      main.className = "verdict-main";
-      main.innerHTML = `${escape(fmtShape(out))} <span class="dt">${escape(r.dtype!)}</span>`;
-      const strideText = (o: Operand) =>
-        o.broadcast_strides.length
-          ? `(${o.broadcast_strides.map((s) => (s === 0 ? '<span class="z">0</span>' : String(s))).join(", ")}${o.broadcast_strides.length === 1 ? "," : ""}) bytes`
-          : "() a scalar";
       const [oa, ob] = r.operands;
-      detail.innerHTML = `<dt>Elements</dt><dd>${grouped(r.count!)}</dd><dt>A strides</dt><dd>${strideText(oa!)} · stores ${grouped(oa!.stored)}</dd><dt>B strides</dt><dd>${strideText(ob!)} · stores ${grouped(ob!.stored)}</dd>`;
+      main.className = "verdict-main";
+      main.innerHTML = mainHtml(r);
+      detail.innerHTML = detailHtml(r);
       detail.hidden = false;
-      const zeros = r.operands.some((o) => o.broadcast_strides.includes(0));
       numpySays.hidden = false;
       numpySays.classList.add("note");
-      numpySays.innerHTML =
-        r.count === 0
-          ? "The result is empty: an axis of length 0 stays 0 when broadcast, so there is nothing to read. NumPy gives an empty array strides of 0 too."
-          : zeros
-            ? `A zero stride repeats a value without copying it: ${grouped(r.count!)} results are read from ${grouped(oa!.stored)} + ${grouped(ob!.stored)} stored values.`
-            : "No axis is repeated: every result cell reads a different stored value from each operand.";
+      numpySays.innerHTML = noteHtml(r);
       canvas.setAttribute(
         "aria-label",
         `Operand A, shape ${fmtShape(a)}, and operand B, shape ${fmtShape(b)}, each drawn stretched to the result's shape ${fmtShape(out)}. Cells an operand stores are solid; cells its zero strides repeat are hollow.`,

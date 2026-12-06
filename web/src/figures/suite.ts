@@ -68,16 +68,19 @@ function split(m: string) {
   return { pkg, file };
 }
 
-export default function suite(root: HTMLElement) {
-  const mods = embedded<Mod[]>(root, "suite");
-  const map = $(root, "[data-map]");
-  const tally = $(root, "[data-tally]");
-
+/** The four numbers over the map. The build writes them into the page (dropin.ts), so the figure has its height before this script runs. */
+export function tallyHtml(mods: Mod[]) {
   const numpyPass = mods.reduce((s, m) => s + m.a, 0);
   const swapPass = mods.reduce((s, m) => s + m.s, 0);
   const diffs = mods.reduce((s, m) => s + m.d, 0);
   const withDiffs = mods.filter((m) => m.d > 0).length;
-  const tallyHtml = `<div class="read big"><small>Passing with fnp_python</small><b>${grouped(swapPass)}<span> / ${grouped(numpyPass)}</span></b><span>tests that pass on NumPy itself</span></div><div class="read"><small>Differences</small><b>${diffs}</b><span>in ${withDiffs} modules, each owned by a bead</span></div><div class="read"><small>Test modules</small><b>${mods.length}</b><span>${mods.length - withDiffs} pass every test with the swap</span></div><div class="read"><small>Pass rate</small><b>${((swapPass / numpyPass) * 100).toFixed(2)}%</b><span>of NumPy’s passing tests</span></div>`;
+  return `<div class="read big"><small>Passing with fnp_python</small><b>${grouped(swapPass)}<span> / ${grouped(numpyPass)}</span></b><span>tests that pass on NumPy itself</span></div><div class="read"><small>Differences</small><b>${diffs}</b><span>in ${withDiffs} modules, each owned by a bead</span></div><div class="read"><small>Test modules</small><b>${mods.length}</b><span>${mods.length - withDiffs} pass every test with the swap</span></div><div class="read"><small>Pass rate</small><b>${((swapPass / numpyPass) * 100).toFixed(2)}%</b><span>of NumPy’s passing tests</span></div>`;
+}
+
+export default function suite(root: HTMLElement) {
+  const mods = embedded<Mod[]>(root, "suite");
+  const map = $(root, "[data-map]");
+  const numpyPass = mods.reduce((s, m) => s + m.a, 0);
 
   // Packages, largest first; inside each, its modules.
   const packages = new Map<string, Mod[]>();
@@ -103,6 +106,7 @@ export default function suite(root: HTMLElement) {
     const w = map.clientWidth;
     if (!w || w === width) return;
     width = w;
+    // dropin.css gives the map the same height before this runs: a change here goes there too.
     const h = w < 600 ? Math.round(w * 1.25) : Math.round(Math.min(460, Math.max(340, w * 0.36)));
     map.style.height = `${h}px`;
     const head = 18;
@@ -191,9 +195,8 @@ export default function suite(root: HTMLElement) {
   });
   addEventListener("scroll", hide, { passive: true });
 
-  // The map is measured before the tally is written: written first, the tally's new text would make the
-  // map's width a forced layout of its own, and building the figure would cost two layouts instead of one.
+  // The tally is already in the page, written by the build, and the map already has the height drawn here (see
+  // .suite-map in dropin.css), so drawing it moves nothing.
   draw();
-  tally.innerHTML = tallyHtml;
   new ResizeObserver(() => draw()).observe(map);
 }

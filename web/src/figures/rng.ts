@@ -2,7 +2,7 @@
  * Random streams, bit for bit: fnp-random draws in the page, NumPy's draws for the same
  * generator, seed and method were captured on the CI oracle when the page was built.
  */
-import { call, fromHex, pyRepr, warm } from "../client/engine";
+import { call, fromHex, pyRepr, type Reply, warm } from "../client/engine";
 import { $, $$, escape, failure, pick, powers, quietUntilUsed, seg } from "./lib";
 
 interface Oracle {
@@ -63,6 +63,72 @@ function ulps(a: string, b: string) {
 /** The engine run time as the tally prints it. */
 const took = (ms: number) => (ms < 0.1 ? "under 0.1 ms" : `${ms.toFixed(1)} ms`);
 
+interface Choice {
+  bitgen: string;
+  dist: string;
+  seed: string;
+}
+/** What the figure opens on. */
+export const FIRST: Choice = { bitgen: "PCG64DXSM", dist: "standard_normal", seed: "12345" };
+
+function pythonLine({ bitgen, dist, seed }: Choice, n: number) {
+  if (dist === "raw") return `numpy.random.${bitgen}(${seed}).random_raw(${n})`;
+  const args = dist === "permutation" ? String(n) : `${ARGS[dist] ?? ""}${n}`;
+  return `numpy.random.Generator(numpy.random.${bitgen}(${seed})).${dist}(${args})`;
+}
+/** The line of Python that draws NumPy's side. */
+export const callHtml = (c: Choice, n: number) => `<span class="c"># NumPy’s side, in Python</span>\n${escape(pythonLine(c, n))}`;
+/** The engine's op and request for a choice. */
+export const request = ({ bitgen, dist, seed }: Choice, n: number): [string, Record<string, unknown>] =>
+  dist === "raw" ? ["raw", { bitgen, seed, n }] : ["rng", { bitgen, seed, dist, n }];
+
+/**
+ * What the figure writes from an answer of fnp-random: the rows of draws beside NumPy's (`theirs`, if NumPy's were
+ * captured), and the tally under them. The build writes these for the first choice into the page (exact.ts),
+ * unseen, so the figure has their height before the engine answers.
+ */
+export function drawn(reply: Reply, theirs: string[] | undefined, numpy: string, seed: string) {
+  const kind: string = reply.kind;
+  const ours: string[] = reply.values;
+  const head = `<div class="draw-row draw-head" role="row"><span role="columnheader">#</span><span role="columnheader">FrankenNumPy <small>in this tab</small></span>${
+    theirs ? `<span role="columnheader">NumPy ${escape(numpy)} <small>Linux x86-64</small></span><span role="columnheader" class="sr">Match</span>` : ""
+  }</div>`;
+  let same = 0;
+  let worst = 0n;
+  const rows = ours
+    .map((v, i) => {
+      const a = bitsOf(kind, v);
+      const want = theirs?.[i];
+      const b = want === undefined ? undefined : bitsOf(kind, want);
+      const ok = b !== undefined && a === b;
+      if (ok) same++;
+      else if (b !== undefined && kind === "float64") {
+        const d = ulps(a, b);
+        if (d > worst) worst = d;
+      }
+      const cell = (value: string, bits: string, other?: string, who = "") =>
+        `<span role="cell" class="val ${who === "fnp" ? "ours" : "theirs"}"><span class="who" aria-hidden="true">${who}</span><b>${escape(shown(kind, value))}</b><code class="bits" aria-label="bits ${bits}">${nibbles(bits, other)}</code></span>`;
+      return `<div class="draw-row${b === undefined ? "" : ok ? " ok" : " off"}" role="row"><span role="cell" class="idx">${i}</span>${cell(v, a, b, "fnp")}${
+        want === undefined || b === undefined
+          ? ""
+          : `${cell(want, b, a, "NumPy")}<span role="cell" class="mark" aria-label="${ok ? "bit-identical" : "differs"}">${ok ? "✓" : "≠"}</span>`
+      }</div>`;
+    })
+    .join("");
+  const ms = `fnp-random in WebAssembly, ${took(reply.ms)}`;
+  let tally: string;
+  if (!theirs) {
+    tally = `NumPy’s values for seed ${escape(seed)} were not captured when this page was built. Run the line above in Python and compare. <span class="ms">${ms}</span>`;
+  } else if (same === ours.length) {
+    tally = `<b class="all">${same} of ${ours.length} draws bit-identical</b> <span class="ms">${ms}</span>`;
+  } else {
+    const off = ours.length - same;
+    const by = worst > 0n ? `, the largest gap ${worst} unit${worst === 1n ? "" : "s"} in the last place` : "";
+    tally = `<b class="some">${same} of ${ours.length} draws bit-identical</b>; ${off} differ${off === 1 ? "s" : ""} in the last bits${by}. This method calls the math library; see the note below. <span class="ms">${ms}</span>`;
+  }
+  return { rows: head + rows, tally };
+}
+
 export default async function mount(root: HTMLElement) {
   warm();
   const board = $(root, "[data-draws]");
@@ -73,7 +139,7 @@ export default async function mount(root: HTMLElement) {
   const seedButtons = $$<HTMLButtonElement>(root, "[data-seed]");
   const oracle: Oracle = await (await fetch(board.dataset.src!)).json();
 
-  const state = { bitgen: "PCG64DXSM", dist: "standard_normal", seed: "12345" };
+  const state = { ...FIRST };
   /** The last preset pressed: where an emptied seed field goes back to. */
   let preset = "12345";
   let revision = 0;
@@ -88,70 +154,24 @@ export default async function mount(root: HTMLElement) {
     for (const b of seedButtons) b.setAttribute("aria-pressed", String(b.dataset.seed === seed));
   };
 
-  function pythonLine() {
-    const { bitgen, dist, seed } = state;
-    const n = oracle.draws;
-    if (dist === "raw") return `numpy.random.${bitgen}(${seed}).random_raw(${n})`;
-    const args = dist === "permutation" ? String(n) : `${ARGS[dist] ?? ""}${n}`;
-    return `numpy.random.Generator(numpy.random.${bitgen}(${seed})).${dist}(${args})`;
-  }
-
   async function draw() {
     const mine = ++revision;
     const { bitgen, dist, seed } = state;
-    callLine.innerHTML = `<span class="c"># NumPy’s side, in Python</span>\n${escape(pythonLine())}`;
-    const reply =
-      dist === "raw"
-        ? await call("raw", { bitgen, seed, n: oracle.draws })
-        : await call("rng", { bitgen, seed, dist, n: oracle.draws });
+    callLine.innerHTML = callHtml(state, oracle.draws);
+    const reply = await call(...request(state, oracle.draws));
     if (mine !== revision) return;
     if (!reply.ok) {
       board.innerHTML = "";
       tally.textContent = failure(reply, "fnp-random");
       return;
     }
-    const kind: string = reply.kind;
-    const ours: string[] = reply.values;
     const theirs = oracle.series[`${bitgen}/${seed}`]?.[dist];
-    const head = `<div class="draw-row draw-head" role="row"><span role="columnheader">#</span><span role="columnheader">FrankenNumPy <small>in this tab</small></span>${
-      theirs ? `<span role="columnheader">NumPy ${escape(board.dataset.numpy ?? "")} <small>Linux x86-64</small></span><span role="columnheader" class="sr">Match</span>` : ""
-    }</div>`;
-    let same = 0;
-    let worst = 0n;
-    const rows = ours
-      .map((v, i) => {
-        const a = bitsOf(kind, v);
-        const want = theirs?.[i];
-        const b = want === undefined ? undefined : bitsOf(kind, want);
-        const ok = b !== undefined && a === b;
-        if (ok) same++;
-        else if (b !== undefined && kind === "float64") {
-          const d = ulps(a, b);
-          if (d > worst) worst = d;
-        }
-        const cell = (value: string, bits: string, other?: string, who = "") =>
-          `<span role="cell" class="val ${who === "fnp" ? "ours" : "theirs"}"><span class="who" aria-hidden="true">${who}</span><b>${escape(shown(kind, value))}</b><code class="bits" aria-label="bits ${bits}">${nibbles(bits, other)}</code></span>`;
-        return `<div class="draw-row${b === undefined ? "" : ok ? " ok" : " off"}" role="row"><span role="cell" class="idx">${i}</span>${cell(v, a, b, "fnp")}${
-          want === undefined || b === undefined
-            ? ""
-            : `${cell(want, b, a, "NumPy")}<span role="cell" class="mark" aria-label="${ok ? "bit-identical" : "differs"}">${ok ? "✓" : "≠"}</span>`
-        }</div>`;
-      })
-      .join("");
+    const { rows, tally: said } = drawn(reply, theirs, board.dataset.numpy ?? "", seed);
     board.className = `draws${theirs ? "" : " solo"}`;
     board.setAttribute("role", "table");
-    board.setAttribute("aria-label", `${ours.length} draws from ${pythonLine()}`);
-    board.innerHTML = head + rows;
-    const ms = `fnp-random in WebAssembly, ${took(reply.ms)}`;
-    if (!theirs) {
-      tally.innerHTML = `NumPy’s values for seed ${escape(seed)} were not captured when this page was built. Run the line above in Python and compare. <span class="ms">${ms}</span>`;
-    } else if (same === ours.length) {
-      tally.innerHTML = `<b class="all">${same} of ${ours.length} draws bit-identical</b> <span class="ms">${ms}</span>`;
-    } else {
-      const off = ours.length - same;
-      const by = worst > 0n ? `, the largest gap ${worst} unit${worst === 1n ? "" : "s"} in the last place` : "";
-      tally.innerHTML = `<b class="some">${same} of ${ours.length} draws bit-identical</b>; ${off} differ${off === 1 ? "s" : ""} in the last bits${by}. This method calls the math library; see the note below. <span class="ms">${ms}</span>`;
-    }
+    board.setAttribute("aria-label", `${reply.values.length} draws from ${pythonLine(state, oracle.draws)}`);
+    board.innerHTML = rows;
+    tally.innerHTML = said;
   }
 
   seg(root, "bitgen", (v) => {

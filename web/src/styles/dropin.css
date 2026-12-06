@@ -21,8 +21,8 @@
   gap: 0.3rem;
   height: 26rem;
   padding: 0.6rem;
+  /* No overscroll-behavior: at either end of the grid, a swipe or wheel that starts on it scrolls the page. */
   overflow-y: auto;
-  overscroll-behavior: contain;
   border: 1px solid var(--line);
   border-radius: 1rem;
   background: rgb(0 0 0 / 0.25);
@@ -157,6 +157,21 @@
   border-radius: 0.9rem;
   overflow: hidden;
   background: rgb(0 0 0 / 0.3);
+}
+/* Until suite.ts draws the map and sets its height, the map is as high as that height, by the same rule from the
+   same width rounded to whole pixels as clientWidth rounds it, so drawing it moves nothing. */
+.js .suite-map:not([style]) {
+  container-type: inline-size;
+}
+.js .suite-map:not([style])::before {
+  content: "";
+  display: block;
+  height: round(clamp(340px, 0.36 * round(100cqi, 1px), 460px), 1px);
+}
+@container (width < 600px) {
+  .js .suite-map:not([style])::before {
+    height: round(1.25 * round(100cqi, 1px), 1px);
+  }
 }
 .suite-map .pkg {
   position: absolute;

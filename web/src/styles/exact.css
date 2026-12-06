@@ -408,7 +408,16 @@ pre.code.call {
   background: none;
   padding: 0;
 }
+/* The build writes the dump both ways (exact.ts); the script writes the one for the screen, by the same query. */
+@media not all and (max-width: 640px) {
+  .npy-dump > .per-8 {
+    display: none;
+  }
+}
 @media (max-width: 640px) {
+  .npy-dump > .per-16 {
+    display: none;
+  }
   .npy-dump .dump {
     font-size: 0.74rem;
   }

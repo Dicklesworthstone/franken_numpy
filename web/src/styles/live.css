@@ -17,12 +17,23 @@
   border-radius: 1.1rem;
   background: radial-gradient(28rem 22rem at 50% 50%, rgb(232 121 249 / 0.07), transparent 70%), #03060b;
   overflow: hidden;
-  touch-action: none;
 }
 .la-stage canvas {
   display: block;
   width: 100%;
   height: 100%;
+}
+/* Touch targets over the two arrow tips, placed by script on every draw. Only they refuse the browser's
+   touch gestures, so a swipe that starts anywhere else on the stage scrolls the page. Their circle is the
+   reach of a tip for a pointer (26 px, the drag code's tipAt); they draw nothing. */
+.la-grip {
+  position: absolute;
+  top: -26px;
+  left: -26px;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  touch-action: none;
 }
 .la-hint {
   position: absolute;

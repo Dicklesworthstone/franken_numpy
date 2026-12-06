@@ -154,6 +154,27 @@
   gap: 1.1rem;
   min-width: 0;
 }
+/*
+ * Until fnp-io answers, the build's view of the first file stands in, unseen, twice: with the dump at 16 bytes a row
+ * and at 8 (hardened.ts). The one shown is the one the script writes at this width: 8 a row when the clientWidth,
+ * the width rounded, is under 560 (ROW_BREAK in hostile.ts).
+ */
+.js .hostile-out:has(> [data-frame]) {
+  container: hostile-out / inline-size;
+}
+.hostile-out > :is(.per-8, .per-16) {
+  display: contents;
+}
+@container hostile-out (width >= 559.5px) {
+  .hostile-out > .per-8 {
+    display: none;
+  }
+}
+@container hostile-out (width < 559.5px) {
+  .hostile-out > .per-16 {
+    display: none;
+  }
+}
 .hostile-out .what {
   max-width: 46rem;
   font-size: 0.95rem;

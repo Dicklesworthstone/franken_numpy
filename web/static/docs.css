@@ -25,8 +25,8 @@
     top: 6.2rem;
     align-self: start;
     max-height: calc(100vh - 7.5rem);
+    /* No overscroll-behavior: at either end of the list, a swipe or wheel that starts on it scrolls the page. */
     overflow: auto;
-    overscroll-behavior: contain;
     padding-right: 0.6rem;
     scrollbar-width: thin;
   }

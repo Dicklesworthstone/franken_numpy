@@ -34,11 +34,9 @@ const label = (s: string) =>
 const us = (v: number) => (v >= 1000 ? `${(v / 1000).toLocaleString("en-US", { maximumFractionDigits: 2 })} ms` : `${v.toLocaleString("en-US", { maximumFractionDigits: 1 })} µs`);
 const times = (v: number) => (v >= 10 ? `${Math.round(v)}×` : `${v.toFixed(v >= 2 ? 1 : 2)}×`);
 
-export default function mount(root: HTMLElement) {
-  const cells = embedded<Cell[]>(root, "scorecard");
-  const host = $(root, "[data-bars]");
+/** The bars of one family, or of all ("all"). The build writes those of all into the page (speed.ts), so the figure has its height before this script runs. */
+export function bars(cells: Cell[], group: string) {
   const groups = [...new Set(cells.map((c) => c.group))];
-
   const ticks = TICKS.map((t) => `<i class="sc-tick${t === 1 ? " one" : ""}" style="left:${pos(t)}%"></i>`).join("");
   // The 1× line is NumPy's speed. Its name sits in the label column, which is empty on this row,
   // since a long tick label there would run into the 2× beside it on a narrow track.
@@ -58,18 +56,26 @@ export default function mount(root: HTMLElement) {
     return `<button type="button" class="sc-row${tie ? " tie" : ""}${end > 86 ? " far" : ""}" data-i="${i}"><span class="sc-label">${label(c.cell)}</span><span class="sc-track"><span aria-hidden="true">${ticks}</span><span class="sc-bar" style="left:${from}%;width:${Math.max(0.6, to - from)}%"></span><span class="sc-val" style="${valueAt}">${value}</span></span></button>`;
   };
 
+  const shown = group === "all" ? groups : [group];
+  return (
+    axis +
+    shown
+      .map((g) => {
+        const rows = cells.filter((c) => c.group === g).sort((a, b) => b.speedup - a.speedup);
+        return `<div class="sc-group" role="list" aria-label="${escape(g)}"><p class="sc-gname"><b>${escape(g)}</b><span>${rows.length} ${rows.length === 1 ? "cell" : "cells"}</span></p>${rows
+          .map((c) => `<div role="listitem">${row(c)}</div>`)
+          .join("")}</div>`;
+      })
+      .join("")
+  );
+}
+
+export default function mount(root: HTMLElement) {
+  const cells = embedded<Cell[]>(root, "scorecard");
+  const host = $(root, "[data-bars]");
+
   const draw = (group: string) => {
-    const shown = group === "all" ? groups : [group];
-    host.innerHTML =
-      axis +
-      shown
-        .map((g) => {
-          const rows = cells.filter((c) => c.group === g).sort((a, b) => b.speedup - a.speedup);
-          return `<div class="sc-group" role="list" aria-label="${escape(g)}"><p class="sc-gname"><b>${escape(g)}</b><span>${rows.length} ${rows.length === 1 ? "cell" : "cells"}</span></p>${rows
-            .map((c) => `<div role="listitem">${row(c)}</div>`)
-            .join("")}</div>`;
-        })
-        .join("");
+    host.innerHTML = bars(cells, group);
     wire();
   };
 
@@ -114,5 +120,6 @@ export default function mount(root: HTMLElement) {
   window.addEventListener("keydown", (e: KeyboardEvent) => e.key === "Escape" && hide());
 
   seg(root, "group", draw);
-  draw("all");
+  // The bars of all families are already in the page, written by the build.
+  wire();
 }

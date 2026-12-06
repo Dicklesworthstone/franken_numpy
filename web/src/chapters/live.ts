@@ -1,7 +1,12 @@
 import type { Urls } from "../build";
 import { oracle } from "../data";
 import { docHref } from "../docs";
-import { chapterClose, chapterOpen, embed, figure, grouped, section, select, seg, type Chapter } from "../parts";
+import { answer } from "../answers";
+import { fromHex } from "../client/engine";
+import { compareHtml, msHtml, opening as openingPreset, readsHtml, request } from "../figures/linalg";
+import { readsHtml as drawsReads, request as drawsRequest, saidHtml as drawsSaid } from "../figures/draws";
+import { request as fftRequest, saidHtml as fftSaid } from "../figures/spectrum";
+import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, select, seg, type Chapter } from "../parts";
 
 /** The methods the histogram figure offers, as the oracle captured them, with the call each stands for. */
 const DRAW_LABELS: Record<string, string> = {
@@ -14,6 +19,14 @@ const DRAW_LABELS: Record<string, string> = {
   poisson: "poisson(4)",
 };
 const histN = oracle.hist[0]?.n ?? 1_000_000;
+
+// What the engine answers to the first request of each figure (answers.ts), with about the run times a reader's
+// browser shows.
+const firstPreset = oracle.linalg[openingPreset(oracle.linalg)]!;
+const linalgFirst = await answer("linalg", request(firstPreset.matrix.flat(), firstPreset), 2.5);
+const fftFirst = await answer("fft", fftRequest(oracle.fft[0]!.signal.map(fromHex)), 1.1);
+// The engine times the drawing and the binning itself: those times too are set to a reader's.
+const drawsFirst = { ...(await answer("sample", drawsRequest(oracle.hist[0]!), 49)), ms_draw: 8, ms_hist: 41 };
 
 export const live: Chapter = {
   id: "live",
@@ -49,7 +62,6 @@ export function renderLive(urls: Urls) {
         todo: "Drag an arrow tip, or start from a preset",
         kind: "live",
         source: ["linalg", "numpy"],
-        room: [980, 900, 860],
         body: `<div class="controls">${seg(
           "preset",
           "Matrix",
@@ -57,7 +69,11 @@ export function renderLive(urls: Urls) {
           String(Math.max(0, presets.findIndex((p) => p.name === "Symmetric"))),
         )}</div><div class="la" data-la><div class="la-stage"><canvas data-plane role="img" aria-label="The plane under the matrix"></canvas><p class="la-hint" aria-hidden="true">Drag the arrow tips</p></div><div class="la-side"><div class="la-matrix" role="group" aria-label="The matrix; edit any entry"><span class="br l" aria-hidden="true"></span>${["a", "b", "c", "d"]
           .map((k) => `<label class="la-cell"><span class="sr">Entry ${k}</span><input data-m="${k}" inputmode="decimal" spellcheck="false" autocomplete="off"></label>`)
-          .join("")}<span class="br r" aria-hidden="true"></span></div><dl class="la-reads" data-reads></dl><p class="la-numpy" data-numpy aria-live="polite"></p><p class="la-ms" data-ms></p></div></div>${embed("linalg", presets)}`,
+          .join("")}<span class="br r" aria-hidden="true"></span></div><dl class="la-reads" data-reads>${mark(readsHtml(linalgFirst), "data-frame", true)}</dl><p class="la-numpy" data-numpy aria-live="polite">${mark(
+          compareHtml(linalgFirst, firstPreset),
+          "data-frame",
+          true,
+        )}</p><p class="la-ms" data-ms>${mark(msHtml(linalgFirst), "data-frame", true)}</p></div></div>${embed("linalg", presets)}`,
         note: `NumPy’s answers for the presets were captured with \`numpy.linalg\` (NumPy ${oracle.captured_with.numpy}, Linux x86-64). These are fnp-linalg’s own pure-Rust kernels, the ones fnp_python runs for \`solve\` and for stacks of matrices. They avoid fused multiply-add, so their results are the same bytes on every machine.`,
       }),
     }) +
@@ -72,7 +88,6 @@ export function renderLive(urls: Urls) {
         todo: "Pick a signal, or move a slider to make your own",
         kind: "live",
         source: ["ufunc", "numpy"],
-        room: [900, 820, 780],
         body: `<div class="controls">${seg(
           "signal",
           "Signal",
@@ -90,7 +105,7 @@ export function renderLive(urls: Urls) {
           )
           .join(
             "",
-          )}</div><div class="sp-plots"><div class="sp-plot"><p class="micro">Signal, 512 samples</p><canvas data-time role="img" aria-label="The signal"></canvas></div><div class="sp-plot"><p class="micro">Spectrum, |rfft| over 257 frequencies</p><canvas data-freq role="img" aria-label="Its spectrum"></canvas></div></div><p class="sp-said" data-said aria-live="polite"></p></div>${embed("signals", signals)}`,
+          )}</div><div class="sp-plots"><div class="sp-plot"><p class="micro">Signal, 512 samples</p><canvas data-time role="img" aria-label="The signal"></canvas></div><div class="sp-plot"><p class="micro">Spectrum, |rfft| over 257 frequencies</p><canvas data-freq role="img" aria-label="Its spectrum"></canvas></div></div><p class="sp-said" data-said aria-live="polite">${mark(fftSaid(fftFirst, signals[0]), "data-frame", true)}</p></div>${embed("signals", signals)}`,
         note: `The preset signals are built in Python and their bits stored with \`numpy.fft.rfft\` of each (NumPy ${oracle.captured_with.numpy}). The transform here is fnp-ufunc’s own, in Rust: Cooley–Tukey, with Bluestein’s algorithm for lengths that are not a power of two.`,
       }),
     }) +
@@ -105,13 +120,16 @@ export function renderLive(urls: Urls) {
         todo: "Pick a distribution",
         kind: "live",
         source: ["random", "numpy"],
-        room: [760, 700, 660],
         body: `<div class="controls">${select(
           "dist",
           "Distribution",
           oracle.hist.map((h) => [h.dist, DRAW_LABELS[h.dist] ?? h.dist] as [string, string]),
           "standard_normal",
-        )}</div><div class="dr" data-dr><canvas data-hist role="img" aria-label="Histogram of the draws"></canvas><dl class="dr-reads" data-reads></dl><p class="dr-said" data-said aria-live="polite"></p></div>${embed("hist", oracle.hist)}`,
+        )}</div><div class="dr" data-dr><canvas data-hist role="img" aria-label="Histogram of the draws"></canvas><dl class="dr-reads" data-reads>${mark(drawsReads(drawsFirst, oracle.hist[0]!), "data-frame", true)}</dl><p class="dr-said" data-said aria-live="polite">${mark(
+          drawsSaid(drawsFirst, oracle.hist[0]!),
+          "data-frame",
+          true,
+        )}</p></div>${embed("hist", oracle.hist)}`,
         note: `Seed 12345 on PCG64DXSM. NumPy’s counts come from \`numpy.histogram\` of \`Generator(PCG64DXSM(12345)).<method>(${histN})\` on NumPy ${oracle.captured_with.numpy}.`,
       }),
     }) +

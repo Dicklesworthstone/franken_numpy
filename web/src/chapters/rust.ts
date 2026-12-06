@@ -1,7 +1,8 @@
 import type { Urls } from "../build";
 import { code, crateStats, engine, toolchain } from "../data";
 import { docHref } from "../docs";
-import { chapterClose, chapterOpen, embed, figure, grouped, section, seg, type Chapter } from "../parts";
+import { cardHtml, FIRST, mapHtml } from "../figures/crates";
+import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, seg, type Chapter } from "../parts";
 
 export const rust: Chapter = {
   id: "rust",
@@ -123,6 +124,7 @@ const liveFigures: [label: string, href: string][] = [
 
 export function renderRust(urls: Urls) {
   void urls;
+  const crates = crateStats.map((c) => ({ name: c.name, lines: c.lines, tests: c.tests, pubFns: c.pubFns, safe: c.forbidsUnsafe, deps: c.deps, role: c.role }));
   return (
     chapterOpen(rust) +
     section({
@@ -136,10 +138,9 @@ export function renderRust(urls: Urls) {
         todo: "Pick a crate for what it does and how to add it",
         kind: "repo",
         source: ["tree"],
-        room: [900, 620, 560],
-        body: `<div class="crates" data-crates><div class="crate-map" data-map></div><div class="crate-card" data-card aria-live="polite"></div></div>${embed(
+        body: `<div class="crates" data-crates><div class="crate-map" data-map>${mark(mapHtml(crates, FIRST), "data-js")}</div><div class="crate-card" data-card aria-live="polite">${mark(cardHtml(crates, FIRST), "data-js")}</div></div>${embed(
           "crates",
-          crateStats.map((c) => ({ name: c.name, lines: c.lines, tests: c.tests, pubFns: c.pubFns, safe: c.forbidsUnsafe, deps: c.deps, role: c.role })),
+          crates,
         )}`,
         note: `Counted from the repository when this page was built: ${code.lines.toLocaleString("en-US")} lines of Rust in the crates’ \`src/\`, ${code.pubFns.toLocaleString("en-US")} public functions and ${code.tests.toLocaleString("en-US")} tests, edition 2024 on the pinned \`${toolchain}\` toolchain. Arrows are the fnp crates each manifest depends on. All ${code.crates} crates are published to crates.io with each tagged release.`,
       }),

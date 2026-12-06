@@ -130,7 +130,14 @@ function share(name: string, alt: string): Shell["share"] {
 }
 const HOME_ALT =
   "An isometric lattice of array cells broadcasting a 4 by 1 array against a length-3 row, beside the headline: NumPy, rebuilt in Rust. Same answers.";
-const js = `<script>document.documentElement.classList.add("js")</script>`;
+// On a load of a link to a part of the home page (/#ledger), the first paint waits until the page is parsed: the
+// browser scrolls to the target only when parsing ends, so an earlier paint shows the top of the page and then jumps.
+// `#fnp-parsed` names no element, so the wait ends when parsing does. Browsers without `rel=expect` paint as before.
+// The same on a reload or a return to the page that was left scrolled down, and there the block being read is put back
+// in place (from what home.ts kept on leaving: its Place and blocks()) as soon as the page is parsed, in the same task,
+// before anything is painted: home.ts runs only once its file has come, which may be a frame or two later, and until
+// then the page would show its top. home.ts then holds the block there while the figures start.
+const js = `<script>document.documentElement.classList.add("js");(function(){var p,d=document;try{p=performance.getEntriesByType("navigation")[0].type!=="navigate"&&JSON.parse(sessionStorage.getItem("fnp-place:"+history.state.fnpEntry))}catch(e){}p=p&&p[5]&&p;if(!p&&location.hash.length<2)return;var l=d.createElement("link");l.rel="expect";l.href="#fnp-parsed";l.setAttribute("blocking","render");d.head.append(l);if(p)d.addEventListener("readystatechange",function(){try{for(var s=d.querySelectorAll("link[rel=stylesheet]"),i=0;i<s.length;i++)if(!s[i].sheet)return;var b=[],n,e,t,y;d.querySelectorAll("main, body > footer").forEach(function(r){var w=d.createTreeWalker(r,1,{acceptNode:function(n){return n.parentElement.hasAttribute("data-fig")?2:1}});while(n=w.nextNode())b.push(n)});n=b[p[0]];if(b.length!==p[2]||!n||n.tagName!==p[3]||p[6]&&!(n=d.getElementById(p[6])))return scrollTo({top:p[4],behavior:"instant"});y=n.getBoundingClientRect().top-p[1];for(e=n;e;e=e.parentElement)if((t=getComputedStyle(e).transform)!=="none")y-=new DOMMatrixReadOnly(t).m42;scrollTo({top:scrollY+y,behavior:"instant"})}catch(e){}},{once:true})})()</script>`;
 const homeHead = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><link rel="preload" href="${engineUrl}" as="fetch" type="application/wasm" crossorigin><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`;
 const docsHead = `<link rel="stylesheet" href="${docsCss}">`;
 const page = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));

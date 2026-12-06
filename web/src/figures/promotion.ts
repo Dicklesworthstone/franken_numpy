@@ -64,6 +64,61 @@ function reason(a: string, b: string, r: string, look: (x: string, y: string) =>
 /** The engine run time as the tally prints it. */
 const took = (ms: number) => (ms < 0.1 ? "under 0.1 ms" : `${ms.toFixed(1)} ms`);
 
+/*
+ * What the figure writes from fnp-dtype's table (`ours`, in the order of `dtypes`) beside NumPy's. The build writes
+ * these, with the first pair picked, into the page (exact.ts), unseen, so the figure has their height before the
+ * engine answers.
+ */
+/** How many pairs agree. */
+export function tallyHtml(ours: string[][], numpy: Table, ms: number) {
+  const n = numpy.dtypes.length;
+  let agree = 0;
+  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) if (ours[i]![j] === numpy.table[i]![j]) agree++;
+  return `<b class="${agree === n * n ? "all" : "some"}">${agree} of ${n * n} pairs agree with numpy.result_type</b> <span class="ms">fnp-dtype in WebAssembly, ${took(ms)}</span>`;
+}
+
+/** The table. */
+export function gridHtml(ours: string[][], numpy: Table) {
+  const dtypes = numpy.dtypes;
+  // The headers are for the eye; each cell's own label names both dtypes and the result.
+  const head = `<span class="corner" aria-hidden="true">+</span>${dtypes
+    .map((d) => `<span aria-hidden="true" class="ch k-${dtypeKind(d)}" data-c="${dtypes.indexOf(d)}" title="${d}">${short(d)}</span>`)
+    .join("")}`;
+  const rows = dtypes
+    .map((r, i) => {
+      const cells = dtypes
+        .map((c, j) => {
+          const res = ours[i]![j]!;
+          const same = res === numpy.table[i]![j];
+          return `<button type="button" class="cell k-${dtypeKind(res)}${same ? "" : " off"}" data-r="${i}" data-c="${j}" tabindex="-1" aria-label="${short(res)}${same ? "" : "≠"}: ${r} with ${c} gives ${res}${same ? "" : `; NumPy gives ${numpy.table[i]![j]}`}">${short(res)}${same ? "" : "≠"}</button>`;
+        })
+        .join("");
+      return `<span aria-hidden="true" class="rh k-${dtypeKind(r)}" data-r="${i}" title="${r}">${short(r)}</span>${cells}`;
+    })
+    .join("");
+  return `<div class="promo-grid" role="group" aria-label="Promotion of every pair of numeric dtypes; the arrow keys move between cells" style="--n:${dtypes.length}">${head}${rows}</div>`;
+}
+
+/** What one pair gives, and why. */
+export function pickHtml(ours: string[][], numpy: Table, i: number, j: number) {
+  const dtypes = numpy.dtypes;
+  const at = (x: string, y: string) => ours[dtypes.indexOf(x)]![dtypes.indexOf(y)]!;
+  const a = dtypes[i]!;
+  const b = dtypes[j]!;
+  const r = ours[i]![j]!;
+  const theirs = numpy.table[i]![j]!;
+  const kind = (d: string) => `<span class="dt k-${dtypeKind(d)}">${d}</span>`;
+  return `<p class="formula">${kind(a)} <span class="op">+</span> ${kind(b)} <span class="op">→</span> ${kind(r)}</p>
+<p class="agree ${r === theirs ? "yes" : "no"}">${
+    r === theirs
+      ? `<span aria-hidden="true">✓</span> numpy.result_type(${a}, ${b}) is ${theirs} too`
+      : `<span aria-hidden="true">≠</span> numpy.result_type(${a}, ${b}) is ${theirs}`
+  }</p><p class="reason">${powers(escape(reason(a, b, r, at)))}</p>`;
+}
+
+/** The pair the figure opens on, the rule most people meet first: uint64 with a signed integer. */
+export const opening = (dtypes: string[]) => [dtypes.indexOf("uint64"), dtypes.indexOf("int8")] as const;
+
 export default async function mount(root: HTMLElement) {
   warm();
   const host = $(root, "[data-table]");
@@ -85,28 +140,8 @@ export default async function mount(root: HTMLElement) {
     host.innerHTML = `<p class="noscript">The engine and the captured NumPy table list the dtypes in different orders, so they cannot be compared here.</p>`;
     return;
   }
-  const at = (x: string, y: string) => ours[dtypes.indexOf(x)]![dtypes.indexOf(y)]!;
-  let agree = 0;
-  for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) if (ours[i]![j] === numpy.table[i]![j]) agree++;
-  tally.innerHTML = `<b class="${agree === n * n ? "all" : "some"}">${agree} of ${n * n} pairs agree with numpy.result_type</b> <span class="ms">fnp-dtype in WebAssembly, ${took(reply.ms)}</span>`;
-
-  // The headers are for the eye; each cell's own label names both dtypes and the result.
-  const head = `<span class="corner" aria-hidden="true">+</span>${dtypes
-    .map((d) => `<span aria-hidden="true" class="ch k-${dtypeKind(d)}" data-c="${dtypes.indexOf(d)}" title="${d}">${short(d)}</span>`)
-    .join("")}`;
-  const rows = dtypes
-    .map((r, i) => {
-      const cells = dtypes
-        .map((c, j) => {
-          const res = ours[i]![j]!;
-          const same = res === numpy.table[i]![j];
-          return `<button type="button" class="cell k-${dtypeKind(res)}${same ? "" : " off"}" data-r="${i}" data-c="${j}" tabindex="-1" aria-label="${short(res)}${same ? "" : "≠"}: ${r} with ${c} gives ${res}${same ? "" : `; NumPy gives ${numpy.table[i]![j]}`}">${short(res)}${same ? "" : "≠"}</button>`;
-        })
-        .join("");
-      return `<span aria-hidden="true" class="rh k-${dtypeKind(r)}" data-r="${i}" title="${r}">${short(r)}</span>${cells}`;
-    })
-    .join("");
-  host.innerHTML = `<div class="promo-grid" role="group" aria-label="Promotion of every pair of numeric dtypes; the arrow keys move between cells" style="--n:${n}">${head}${rows}</div>`;
+  tally.innerHTML = tallyHtml(ours, numpy, reply.ms);
+  host.innerHTML = gridHtml(ours, numpy);
   const grid = host.firstElementChild as HTMLElement;
   const cells = [...grid.querySelectorAll<HTMLButtonElement>(".cell")];
   const heads = [...grid.querySelectorAll<HTMLElement>(".ch, .rh")];
@@ -128,17 +163,7 @@ export default async function mount(root: HTMLElement) {
       c.classList.toggle("on", r === i && k === j);
     }
     for (const h of heads) h.classList.toggle("line", Number(h.dataset.r ?? -1) === i || Number(h.dataset.c ?? -1) === j);
-    const a = dtypes[i]!;
-    const b = dtypes[j]!;
-    const r = ours[i]![j]!;
-    const theirs = numpy.table[i]![j]!;
-    const kind = (d: string) => `<span class="dt k-${dtypeKind(d)}">${d}</span>`;
-    out.innerHTML = `<p class="formula">${kind(a)} <span class="op">+</span> ${kind(b)} <span class="op">→</span> ${kind(r)}</p>
-<p class="agree ${r === theirs ? "yes" : "no"}">${
-      r === theirs
-        ? `<span aria-hidden="true">✓</span> numpy.result_type(${a}, ${b}) is ${theirs} too`
-        : `<span aria-hidden="true">≠</span> numpy.result_type(${a}, ${b}) is ${theirs}`
-    }</p><p class="reason">${powers(escape(reason(a, b, r, at)))}</p>`;
+    out.innerHTML = pickHtml(ours, numpy, i, j);
   }
 
   grid.addEventListener("pointerover", (e) => {
@@ -183,6 +208,5 @@ export default async function mount(root: HTMLElement) {
     e.preventDefault();
     show(i, j, true);
   });
-  // Start on the rule most people meet first: uint64 with a signed integer.
-  show(dtypes.indexOf("uint64"), dtypes.indexOf("int8"));
+  show(...opening(dtypes));
 }

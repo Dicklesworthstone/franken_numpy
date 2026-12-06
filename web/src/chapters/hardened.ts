@@ -2,7 +2,10 @@ import type { Urls } from "../build";
 import { code, crateStats, fuzz, oracle, pyUnsafe } from "../data";
 import { docHref } from "../docs";
 import { blob } from "../layout";
-import { chapterClose, chapterOpen, embed, figure, section, seg, type Chapter } from "../parts";
+import { answer } from "../answers";
+import { fileHtml, numpyNameOf, request as hostileRequest, verdictOf } from "../figures/hostile";
+import { barList, HINT, ordered } from "../figures/unsafe";
+import { chapterClose, chapterOpen, embed, figure, mark, section, seg, type Chapter } from "../parts";
 
 /** The crafted files of src/oracle/capture.py, in the order the figure lists them. */
 const files: [id: string, label: string, what: string][] = [
@@ -17,6 +20,15 @@ const files: [id: string, label: string, what: string][] = [
   ["npz_members", "An archive claiming 65,535 members", "A ZIP whose end record promises 65,535 members and contains none."],
   ["npz_declared_3gib", "A member that claims 3 GiB", "A one-member .npz whose headers declare 3 GiB uncompressed for a 160-byte member."],
 ];
+
+/** The file the figure opens on. */
+const opening = 2;
+// fnp-io's answer for it (answers.ts), with about the run time a reader's browser shows, and the figure's view of it
+// with the dump at 16 bytes a row and at 8: hardened.css shows the one the script would write at the figure's width.
+const firstFile = oracle.hostile[files[opening]![0]]!;
+const firstVerdict = verdictOf(files[opening]![0], firstFile, await answer("npy_load", hostileRequest(firstFile), 0.7));
+const firstView = (perRow: number) =>
+  `<div class="per-${perRow}">${fileHtml(files[opening]!, firstFile, perRow, numpyNameOf(oracle.captured_with.numpy), firstVerdict.html, firstVerdict.note)}</div>`;
 
 /** The four hardened guards, as docs/DIVERGENCES.md records their behavior in each mode. */
 const guards: [id: string, call: string, strict: string, hardened: string][] = [
@@ -64,6 +76,7 @@ export const hardened: Chapter = {
 
 export function renderHardened(urls: Urls) {
   const python = crateStats.find((c) => c.name === "fnp-python")!;
+  const unsafeCrates = crateStats.map((c) => ({ name: c.name, lines: c.lines, tests: c.tests, safe: c.forbidsUnsafe, unsafe: c.name === "fnp-python" ? pyUnsafe.count : 0 }));
   return (
     chapterOpen(hardened) +
     section({
@@ -78,13 +91,16 @@ export function renderHardened(urls: Urls) {
         todo: "Pick a file: the highlighted bytes are the ones each reader has to judge",
         kind: "live",
         source: ["io", "numpy"],
-        room: [1100, 820, 640],
         body: `<div class="hostile" data-hostile data-src="${urls.hostile}" data-numpy="${oracle.captured_with.numpy}"><ol class="files" role="list">${files
           .map(
             ([id, label], i) =>
-              `<li><button type="button" class="file" data-file="${id}" aria-pressed="${i === 2}"><span class="num">${String(i + 1).padStart(2, "0")}</span>${label}</button></li>`,
+              `<li><button type="button" class="file" data-file="${id}" aria-pressed="${i === opening}"><span class="num">${String(i + 1).padStart(2, "0")}</span>${label}</button></li>`,
           )
-          .join("")}<li class="own-li"><label class="file own"><input type="file" accept=".npy,.npz" data-own-input class="sr"><span class="num" aria-hidden="true">+</span>Open your own .npy or .npz</label></li></ol><div class="hostile-out" data-out></div><p class="sr" data-said aria-live="polite"></p></div>${embed("files", files)}`,
+          .join("")}<li class="own-li"><label class="file own"><input type="file" accept=".npy,.npz" data-own-input class="sr"><span class="num" aria-hidden="true">+</span>Open your own .npy or .npz</label></li></ol><div class="hostile-out" data-out>${mark(
+          firstView(16) + firstView(8),
+          "data-frame",
+          true,
+        )}</div><p class="sr" data-said aria-live="polite"></p></div>${embed("files", files)}`,
         note: `The files are built by [src/oracle/capture.py](${blob("web/src/oracle/capture.py")}), which also records what \`numpy.load(..., allow_pickle=False)\` does with each one on NumPy ${oracle.captured_with.numpy}. fnp-io’s verdict comes from \`fnp_io::load_auto\`, compiled to a 32-bit WebAssembly target here; on a 64-bit machine the same checks run with 64-bit sizes.`,
       }),
     }) +
@@ -100,7 +116,6 @@ export function renderHardened(urls: Urls) {
         todo: "Switch modes and compare what each call does",
         kind: "example",
         source: ["ledger"],
-        room: [700, 520, 460],
         body: `<div class="controls">${seg(
           "mode",
           "Runtime mode",
@@ -129,10 +144,9 @@ export function renderHardened(urls: Urls) {
         todo: "Each bar is one crate, as long as its source; hover for its numbers",
         kind: "repo",
         source: ["tree", "readme"],
-        room: [560, 480, 440],
-        body: `<div class="crate-bars" data-bars></div><p class="cb-detail" data-detail aria-hidden="true"></p><div class="cb-foot"><ul class="legend"><li class="k-ok">#![forbid(unsafe_code)]</li><li class="k-rust">The PyO3 boundary: audited unsafe</li></ul><p class="cb-scale">Bar length is the square root of the line count, so the smallest crates stay visible.</p></div>${embed(
+        body: `<div class="crate-bars" data-bars>${mark(barList(ordered(unsafeCrates)), "data-js")}</div><p class="cb-detail" data-detail aria-hidden="true">${mark(HINT, "data-js")}</p><div class="cb-foot"><ul class="legend"><li class="k-ok">#![forbid(unsafe_code)]</li><li class="k-rust">The PyO3 boundary: audited unsafe</li></ul><p class="cb-scale">Bar length is the square root of the line count, so the smallest crates stay visible.</p></div>${embed(
           "crates",
-          crateStats.map((c) => ({ name: c.name, lines: c.lines, tests: c.tests, safe: c.forbidsUnsafe, unsafe: c.name === "fnp-python" ? pyUnsafe.count : 0 })),
+          unsafeCrates,
         )}`,
         note: `Lines counted from each crate’s \`src/\`, and #[test] functions from its \`src/\` and \`tests/\`, when this page was built; ${python.name} has ${python.lines.toLocaleString("en-US")} lines. The ${pyUnsafe.count} unsafe blocks and items are counted as \`fnp_python_unsafe_blocks_are_encapsulated_and_documented\` in \`crates/fnp-conformance/tests/codebase_hygiene.rs\` counts them: lines of \`crates/fnp-python/src/\` that open an unsafe block, function, impl, trait or extern block.`,
       }),

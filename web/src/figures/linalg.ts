@@ -3,7 +3,7 @@
  * move. The columns are two arrows with draggable tips; the unit circle becomes the ellipse whose
  * axes are the singular values. On a preset, NumPy's captured answers are compared bit for bit.
  */
-import { call, warm } from "../client/engine";
+import { call, type Reply, warm } from "../client/engine";
 import { $, $$, embedded, escape, failure, fit, quietUntilUsed, seg } from "./lib";
 
 interface Preset {
@@ -36,6 +36,67 @@ const num = (x: number) => {
 };
 const cplx = ([re, im]: [number, number]) => (Math.abs(im) < 1e-15 ? num(re) : `${num(re)} ${im < 0 ? "−" : "+"} ${num(Math.abs(im))}i`);
 
+/*
+ * What the figure writes from an answer of fnp-linalg. The build writes these for the first preset into the page
+ * (live.ts), unseen, so the figure has their height before the engine answers.
+ */
+/** The readouts. */
+export function readsHtml(reply: Reply) {
+  if (!reply.ok) return `<div class="wide"><dt>fnp-linalg</dt><dd>${escape(failure(reply, "fnp-linalg"))}</dd></div>`;
+  const s = reply.svd?.s as number[] | undefined;
+  const vals = reply.eig?.values as [number, number][] | undefined;
+  const inv = reply.inv as number[][] | null;
+  const det = reply.det as number;
+  const cond = s && s[1] ? s[0]! / s[1]! : Infinity;
+  return `<div><dt>Determinant</dt><dd>${num(det)}<small>${
+    Math.abs(det) < 1e-12 ? "the plane collapses onto a line" : det < 0 ? `areas × ${num(Math.abs(det))}, and flipped` : `areas × ${num(det)}`
+  }</small></dd></div><div class="k-s"><dt>Singular values</dt><dd>${s ? s.map(num).join(", ") : "–"}<small>the ellipse’s semi-axes</small></dd></div><div class="k-e"><dt>Eigenvalues</dt><dd>${
+    vals ? vals.map(cplx).join(", ") : "–"
+  }<small>${vals && vals.some(([, im]) => Math.abs(im) > 1e-12) ? "complex: the matrix rotates" : "stretch factors along the green lines"}</small></dd></div><div><dt>Condition number</dt><dd>${
+    Number.isFinite(cond) ? num(cond) : "∞"
+  }<small>σ₁ / σ₂</small></dd></div><div class="wide"><dt>Inverse</dt><dd>${inv ? `[[${inv[0]!.map(num).join(", ")}], [${inv[1]!.map(num).join(", ")}]]` : "none: the matrix is singular"}</dd></div>`;
+}
+
+/** fnp-linalg's answers for a preset beside NumPy's, compared bit for bit, value by value. */
+export function compareHtml(reply: Reply, p: Preset) {
+  const ours: number[] = [];
+  const theirs: string[] = [];
+  const add = (a: number[] | undefined, b: string[] | null | undefined) => {
+    if (!a || !b) return;
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      ours.push(a[i]!);
+      theirs.push(b[i]!);
+    }
+  };
+  add([reply.det], [p.det]);
+  add(reply.svd?.s, p.s);
+  add(reply.inv ? (reply.inv as number[][]).flat() : undefined, p.inv);
+  const eig = [...((reply.eig?.values ?? []) as [number, number][])].sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  add(eig.flat(), p.eig.flat());
+  add(reply.solve?.x, p.solve);
+  let same = 0;
+  let worst = 0;
+  for (let i = 0; i < ours.length; i++) {
+    if (bitsOf(ours[i]!) === theirs[i]) same++;
+    else {
+      const want = fromBits(theirs[i]!);
+      worst = Math.max(worst, Math.abs(ours[i]! - want) / Math.max(Math.abs(want), 1e-300));
+    }
+  }
+  return same === ours.length
+    ? `<span class="match">✓ All ${ours.length} values bit-identical to numpy.linalg</span>: the determinant, singular values, eigenvalues, inverse and the solution of Ax = b.`
+    : `<span class="match">✓ Agrees with numpy.linalg to ${Math.max(1, Math.floor(-Math.log10(worst)))} digits</span>: ${same} of ${ours.length} values bit-identical, the rest within ${worst.toExponential(0)}.`;
+}
+
+/** The line that says what ran and how long it took. */
+export const msHtml = (r: Reply) => (r.ok ? `<span class="on">●</span> fnp-linalg · WebAssembly · ${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms` : "");
+
+/** The preset the figure opens on: the symmetric matrix, a tilted ellipse with both eigenvector lines showing. */
+export const opening = (presets: Preset[]) => Math.max(0, presets.findIndex((p) => p.name === "Symmetric"));
+
+/** The request for a matrix, with the right-hand side of a preset. */
+export const request = (m: number[], preset?: Preset) => ({ matrix: [[m[0], m[1]], [m[2], m[3]]], ...(preset ? { b: preset.b } : {}) });
+
 export default async function mount(root: HTMLElement) {
   warm();
   const presets = embedded<Preset[]>(root, "linalg");
@@ -46,6 +107,16 @@ export default async function mount(root: HTMLElement) {
   const numpyLine = $(root, "[data-numpy]");
   const msLine = $(root, "[data-ms]");
   quietUntilUsed(root, numpyLine);
+  // Two invisible grips over the arrow tips (see .la-grip in live.css): a touch that starts on one drags
+  // that tip; a touch anywhere else on the stage scrolls the page. draw() moves them with the tips.
+  const grips = [0, 1].map(() => {
+    const grip = document.createElement("div");
+    grip.className = "la-grip";
+    grip.setAttribute("aria-hidden", "true");
+    stage.append(grip);
+    return grip;
+  });
+  const placed = ["", ""];
 
   let m: M = [1, 0, 0, 1];
   let preset: Preset | undefined;
@@ -174,71 +245,36 @@ export default async function mount(root: HTMLElement) {
     };
     arrow(a, c, "#5cc8f2", drag === 0 || hover === 0);
     arrow(b, d, "#fbbf24", drag === 1 || hover === 1);
+    // The grips follow the tips. Written after every read above, and only when a tip moved.
+    for (const [i, [x, y]] of [[a, c], [b, d]].entries()) {
+      const [sx, sy] = toScreen(v, x!, y!);
+      const at = `translate(${sx}px, ${sy}px)`;
+      if (placed[i] !== at) {
+        placed[i] = at;
+        grips[i]!.style.transform = at;
+      }
+    }
   }
 
   /* ---------- The numbers ---------- */
   function show() {
     for (const [i, input] of inputs.entries()) if (document.activeElement !== input) input.value = num(m[i]!);
-    if (!reply) return;
-    if (!reply.ok) {
-      reads.innerHTML = `<div class="wide"><dt>fnp-linalg</dt><dd>${escape(failure(reply, "fnp-linalg"))}</dd></div>`;
-      return;
-    }
-    const s = reply.svd?.s as number[] | undefined;
-    const vals = reply.eig?.values as [number, number][] | undefined;
-    const inv = reply.inv as number[][] | null;
-    const det = reply.det as number;
-    const cond = s && s[1] ? s[0]! / s[1]! : Infinity;
-    reads.innerHTML = `<div><dt>Determinant</dt><dd>${num(det)}<small>${
-      Math.abs(det) < 1e-12 ? "the plane collapses onto a line" : det < 0 ? `areas × ${num(Math.abs(det))}, and flipped` : `areas × ${num(det)}`
-    }</small></dd></div><div class="k-s"><dt>Singular values</dt><dd>${s ? s.map(num).join(", ") : "–"}<small>the ellipse’s semi-axes</small></dd></div><div class="k-e"><dt>Eigenvalues</dt><dd>${
-      vals ? vals.map(cplx).join(", ") : "–"
-    }<small>${vals && vals.some(([, im]) => Math.abs(im) > 1e-12) ? "complex: the matrix rotates" : "stretch factors along the green lines"}</small></dd></div><div><dt>Condition number</dt><dd>${
-      Number.isFinite(cond) ? num(cond) : "∞"
-    }<small>σ₁ / σ₂</small></dd></div><div class="wide"><dt>Inverse</dt><dd>${inv ? `[[${inv[0]!.map(num).join(", ")}], [${inv[1]!.map(num).join(", ")}]]` : "none: the matrix is singular"}</dd></div>`;
+    if (reply) reads.innerHTML = readsHtml(reply);
   }
 
   /** Compares fnp-linalg's answers for a preset with NumPy's, bit for bit, value by value. */
   function compare(p: Preset) {
     if (!reply?.ok) return;
-    const ours: number[] = [];
-    const theirs: string[] = [];
-    const add = (a: number[] | undefined, b: string[] | null | undefined) => {
-      if (!a || !b) return;
-      for (let i = 0; i < Math.min(a.length, b.length); i++) {
-        ours.push(a[i]!);
-        theirs.push(b[i]!);
-      }
-    };
-    add([reply.det], [p.det]);
-    add(reply.svd?.s, p.s);
-    add(reply.inv ? (reply.inv as number[][]).flat() : undefined, p.inv);
-    const eig = [...((reply.eig?.values ?? []) as [number, number][])].sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-    add(eig.flat(), p.eig.flat());
-    add(reply.solve?.x, p.solve);
-    let same = 0;
-    let worst = 0;
-    for (let i = 0; i < ours.length; i++) {
-      if (bitsOf(ours[i]!) === theirs[i]) same++;
-      else {
-        const want = fromBits(theirs[i]!);
-        worst = Math.max(worst, Math.abs(ours[i]! - want) / Math.max(Math.abs(want), 1e-300));
-      }
-    }
     numpyLine.classList.remove("custom");
-    numpyLine.innerHTML =
-      same === ours.length
-        ? `<span class="match">✓ All ${ours.length} values bit-identical to numpy.linalg</span>: the determinant, singular values, eigenvalues, inverse and the solution of Ax = b.`
-        : `<span class="match">✓ Agrees with numpy.linalg to ${Math.max(1, Math.floor(-Math.log10(worst)))} digits</span>: ${same} of ${ours.length} values bit-identical, the rest within ${worst.toExponential(0)}.`;
+    numpyLine.innerHTML = compareHtml(reply, p);
   }
 
   async function compute() {
     const mine = ++revision;
-    const [a, b, c, d] = m;
-    const r = await call("linalg", { matrix: [[a, b], [c, d]], ...(preset ? { b: preset.b } : {}) });
+    const r = await call("linalg", request(m, preset));
     if (mine !== revision) return;
     reply = r;
-    msLine.innerHTML = r.ok ? `<span class="on">●</span> fnp-linalg · WebAssembly · ${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms` : "";
+    msLine.innerHTML = msHtml(r);
     show();
     if (preset && r.ok) compare(preset);
     else if (!preset) {
@@ -300,14 +336,18 @@ export default async function mount(root: HTMLElement) {
     if (drag === 0) m = [clamp(x), m[1], clamp(y), m[3]];
     if (drag === 1) m = [m[0], clamp(x), m[2], clamp(y)];
   };
-  canvas.addEventListener("pointerdown", (e) => {
+  // The listeners sit on the stage so the grips and the canvas feed the same code. An event whose target is
+  // the stage itself is on its border, outside the canvas, and is ignored as it always was.
+  stage.addEventListener("pointerdown", (e) => {
+    if (e.target === stage) return;
     drag = tipAt(e);
     if (drag === null) return;
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
     custom();
   });
-  canvas.addEventListener("pointermove", (e) => {
+  stage.addEventListener("pointermove", (e) => {
+    if (e.target === stage) return;
     if (drag === null) {
       const h = tipAt(e);
       if (h !== hover) {
@@ -322,13 +362,14 @@ export default async function mount(root: HTMLElement) {
     draw();
     soon();
   });
-  const release = () => {
+  const release = (e: PointerEvent) => {
+    if (e.target === stage) return;
     drag = null;
     stage.style.cursor = "";
     draw();
   };
-  canvas.addEventListener("pointerup", release);
-  canvas.addEventListener("pointercancel", release);
+  stage.addEventListener("pointerup", release);
+  stage.addEventListener("pointercancel", release);
 
   /* ---------- Typing the entries ---------- */
   for (const [i, input] of inputs.entries()) {
@@ -347,8 +388,7 @@ export default async function mount(root: HTMLElement) {
   }
 
   new ResizeObserver(() => draw()).observe(stage);
-  // Open on the symmetric matrix: a tilted ellipse, with both eigenvector lines showing.
-  const first = Math.max(0, presets.findIndex((p) => p.name === "Symmetric"));
+  const first = opening(presets);
   setPreset(String(first));
   choose(presets[first]!);
 }

@@ -25,26 +25,61 @@ const k = (n: number) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n.toLocaleS
 const COPY = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>`;
 const CHECK = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`;
 
-export default function mount(root: HTMLElement) {
-  const crates = embedded<Crate[]>(root, "crates");
-  const byName = new Map(crates.map((c) => [c.name, c]));
-  const map = $(root, "[data-map]");
-  const card = $(root, "[data-card]");
-  quietUntilUsed(root, card);
-  const usedBy = (name: string) => crates.filter((c) => c.deps.includes(name)).map((c) => c.name);
+/** The crate the figure opens on. */
+export const FIRST = "fnp-ndarray";
 
-  map.innerHTML = `<svg class="crate-lines" aria-hidden="true"></svg>${LAYERS.map(
+/** How each tile stands to the picked crate: its state and the words under it. */
+function relation(crates: Crate[], name: string, n: string): [state: string, rel: string] {
+  const deps = crates.find((c) => c.name === name)!.deps;
+  const users = crates.filter((c) => c.deps.includes(name)).map((c) => c.name);
+  return n === name ? ["on", ""] : deps.includes(n) ? ["dep", "used by it"] : users.includes(n) ? ["user", "uses it"] : ["", ""];
+}
+
+/**
+ * The map with `name` picked, and the card for it: the build writes both into the page (rust.ts), so the figure has
+ * its height before this script runs. The lines between the tiles are drawn here, from where the tiles are.
+ */
+export function mapHtml(crates: Crate[], name: string) {
+  const byName = new Map(crates.map((c) => [c.name, c]));
+  return `<svg class="crate-lines" aria-hidden="true"></svg>${LAYERS.map(
     ([title, names]) =>
       `<div class="crate-layer"><p class="micro">${escape(title)}</p><div class="crate-row">${names
         .map((n) => {
           const c = byName.get(n)!;
-          return `<button type="button" class="crate-tile${c.safe ? "" : " boundary"}" data-crate="${n}" aria-pressed="false"><b>${n}</b><span class="meta"><span class="num">${k(c.lines)}</span> lines · <span class="num">${k(c.tests)}</span> tests</span><span class="rel" aria-hidden="true"></span></button>`;
+          const [state, rel] = relation(crates, name, n);
+          return `<button type="button" class="crate-tile${c.safe ? "" : " boundary"}" data-crate="${n}" aria-pressed="${n === name}" data-state="${state}"><b>${n}</b><span class="meta"><span class="num">${k(c.lines)}</span> lines · <span class="num">${k(c.tests)}</span> tests</span><span class="rel" aria-hidden="true">${rel}</span></button>`;
         })
         .join("")}</div></div>`,
   ).join("")}`;
+}
+
+export function cardHtml(crates: Crate[], name: string) {
+  const c = crates.find((x) => x.name === name)!;
+  const users = crates.filter((x) => x.deps.includes(name)).map((x) => x.name);
+  const install = name === "fnp-python" ? "pip install frankennumpy" : `cargo add ${name}`;
+  return `<p class="micro">${c.safe ? "#![forbid(unsafe_code)]" : "The PyO3 boundary"}</p><h4>${escape(name)}</h4><p class="role">${escape(c.role)}.</p>
+<dl class="crate-stats"><div><dt>Lines</dt><dd class="num">${c.lines.toLocaleString("en-US")}</dd></div><div><dt>Tests</dt><dd class="num">${c.tests.toLocaleString("en-US")}</dd></div><div><dt>Public fns</dt><dd class="num">${c.pubFns.toLocaleString("en-US")}</dd></div></dl>
+<p class="links-to"><span>Uses</span> ${c.deps.length ? c.deps.map((d) => `<code>${d}</code>`).join(" ") : "no other fnp crate"}</p>
+<p class="links-to"><span>Used by</span> ${users.length ? users.map((d) => `<code>${d}</code>`).join(" ") : "no other fnp crate"}</p>
+<p class="safety">${
+    c.safe
+      ? "No unsafe code: the crate declares <code>#![forbid(unsafe_code)]</code>, and a hygiene test keeps it that way."
+      : "Holds the workspace’s audited unsafe: borrowed views of NumPy buffers, unchecked indexing in a few kernels and the libm declarations, each with a <code>SAFETY</code> comment."
+  }</p>
+<div class="install-chip"><span>${escape(install)}</span><button type="button" class="copy-btn" data-copy="${escape(install)}" aria-label="Copy ${escape(install)}"><span class="cp">${COPY}</span><span class="ok">${CHECK}</span></button></div>
+<p class="crate-links"><a class="txt" href="https://crates.io/crates/${name}">crates.io</a><a class="txt" href="https://docs.rs/${name}">docs.rs</a></p>`;
+}
+
+export default function mount(root: HTMLElement) {
+  const crates = embedded<Crate[]>(root, "crates");
+  const map = $(root, "[data-map]");
+  const card = $(root, "[data-card]");
+  quietUntilUsed(root, card);
+
+  // The map and the card for the first crate are already in the page, written by the build.
   const svg = $<SVGSVGElement>(map, "svg");
   const tiles = $$<HTMLButtonElement>(map, ".crate-tile");
-  let current = "fnp-ndarray";
+  let current = FIRST;
   const stacked = matchMedia("(max-width: 719px)");
 
   function lines() {
@@ -74,30 +109,8 @@ export default function mount(root: HTMLElement) {
     }
   }
 
-  function select(name: string) {
-    current = name;
-    const c = byName.get(name)!;
-    const deps = new Set(c.deps);
-    const users = new Set(usedBy(name));
-    for (const t of tiles) {
-      const n = t.dataset.crate!;
-      t.setAttribute("aria-pressed", String(n === name));
-      t.dataset.state = n === name ? "on" : deps.has(n) ? "dep" : users.has(n) ? "user" : "";
-      $(t, ".rel").textContent = deps.has(n) ? "used by it" : users.has(n) ? "uses it" : "";
-    }
-    const install = name === "fnp-python" ? "pip install frankennumpy" : `cargo add ${name}`;
-    const users2 = [...users];
-    card.innerHTML = `<p class="micro">${c.safe ? "#![forbid(unsafe_code)]" : "The PyO3 boundary"}</p><h4>${escape(name)}</h4><p class="role">${escape(c.role)}.</p>
-<dl class="crate-stats"><div><dt>Lines</dt><dd class="num">${c.lines.toLocaleString("en-US")}</dd></div><div><dt>Tests</dt><dd class="num">${c.tests.toLocaleString("en-US")}</dd></div><div><dt>Public fns</dt><dd class="num">${c.pubFns.toLocaleString("en-US")}</dd></div></dl>
-<p class="links-to"><span>Uses</span> ${c.deps.length ? c.deps.map((d) => `<code>${d}</code>`).join(" ") : "no other fnp crate"}</p>
-<p class="links-to"><span>Used by</span> ${users2.length ? users2.map((d) => `<code>${d}</code>`).join(" ") : "no other fnp crate"}</p>
-<p class="safety">${
-      c.safe
-        ? "No unsafe code: the crate declares <code>#![forbid(unsafe_code)]</code>, and a hygiene test keeps it that way."
-        : "Holds the workspace’s audited unsafe: borrowed views of NumPy buffers, unchecked indexing in a few kernels and the libm declarations, each with a <code>SAFETY</code> comment."
-    }</p>
-<div class="install-chip"><span>${escape(install)}</span><button type="button" class="copy-btn" data-copy="${escape(install)}" aria-label="Copy ${escape(install)}"><span class="cp">${COPY}</span><span class="ok">${CHECK}</span></button></div>
-<p class="crate-links"><a class="txt" href="https://crates.io/crates/${name}">crates.io</a><a class="txt" href="https://docs.rs/${name}">docs.rs</a></p>`;
+  // The card's copy button.
+  function wire() {
     const copy = $<HTMLButtonElement>(card, ".copy-btn");
     copy.addEventListener("click", async () => {
       try {
@@ -108,6 +121,19 @@ export default function mount(root: HTMLElement) {
         // Without clipboard access the command stays selectable.
       }
     });
+  }
+
+  function select(name: string) {
+    current = name;
+    for (const t of tiles) {
+      const n = t.dataset.crate!;
+      const [state, rel] = relation(crates, name, n);
+      t.setAttribute("aria-pressed", String(n === name));
+      t.dataset.state = state;
+      $(t, ".rel").textContent = rel;
+    }
+    card.innerHTML = cardHtml(crates, name);
+    wire();
     lines();
   }
 
@@ -119,5 +145,6 @@ export default function mount(root: HTMLElement) {
     lastW = w;
     lines();
   }).observe(map);
-  select(current);
+  wire();
+  lines();
 }

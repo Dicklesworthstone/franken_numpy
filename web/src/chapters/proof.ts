@@ -2,7 +2,8 @@ import type { Urls } from "../build";
 import { ciGates, code, divergences, fuzz, g3Cases, ledgerDate } from "../data";
 import { docHref } from "../docs";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, embed, figure, grouped, powers, section, type Chapter } from "../parts";
+import { chip, noteHtml } from "../figures/layers";
+import { chapterClose, chapterOpen, embed, figure, grouped, mark, powers, section, type Chapter } from "../parts";
 
 export const proof: Chapter = {
   id: "proof",
@@ -76,12 +77,11 @@ export function renderProof(urls: Urls) {
         todo: "Choose a bug to plant",
         kind: "example",
         source: ["readme"],
-        room: [640, 520, 460],
         body: `<div class="layers" data-layers><div class="bugs" role="group" aria-label="Bugs to plant">${bugs
           .map(([id, label], i) => `<button type="button" class="preset" data-bug="${id}" aria-pressed="${i === 1}">${label}</button>`)
           .join("")}</div><ol class="layer-list">${layers
-          .map(([id, name, how]) => `<li data-layer="${id}"><b>${name}</b><p>${escape(how)}</p><span class="verdict-chip" data-chip></span></li>`)
-          .join("")}</ol><p class="bug-note" data-note aria-live="polite"></p></div>${embed("bugs", bugs)}`,
+          .map(([id, name, how]) => `<li data-layer="${id}"><b>${name}</b><p>${escape(how)}</p><span class="verdict-chip" data-chip>${mark(chip(id === bugs[1]![3]), "data-js")}</span></li>`)
+          .join("")}</ol><p class="bug-note" data-note aria-live="polite">${mark(noteHtml(bugs[1]!), "data-js")}</p></div>${embed("bugs", bugs)}`,
         note: `The mapping is the README’s: a bug NumPy shares passes the differential layer and fails the metamorphic one; a plausible wrong value fails the differential layer; a crash fails the adversarial layer; a shifted random stream fails the witnesses. Behind them: ${code.tests.toLocaleString("en-US")} #[test] functions and ${fuzz.targets} fuzz targets.`,
       }),
     }) +
@@ -97,7 +97,6 @@ export function renderProof(urls: Urls) {
         todo: "Pick a gate for what it runs",
         kind: "repo",
         source: ["ci"],
-        room: [420, 560, 760],
         body: `<div class="pipe" data-pipe><ol class="pipe-nodes" role="list">${gates
           .map(
             ([id, name], i) =>

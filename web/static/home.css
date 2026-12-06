@@ -1,3 +1,9 @@
+/* The page keeps the reader's place itself while figures change height (src/client/home.ts); the browser's own scroll
+   anchoring would move the page a second time. Without the script, nothing changes height and the browser's stays. */
+html.js {
+  overflow-anchor: none;
+}
+
 /* ---------- Motion on scroll ---------- */
 @media (prefers-reduced-motion: no-preference) {
   .js .reveal {
@@ -550,6 +556,18 @@
   position: relative;
   border-top: 1px solid var(--line);
 }
+/* Layout containment gives each chapter, each of its sections and the closing section their own paint layer, which
+   cuts the browser's pre-paint work over a scroll of the page by about a tenth on a throttled phone. These boxes are
+   already positioned, so the stacking context it adds paints them in the same order. Only `layout`: adding `style`
+   or `paint` makes Chrome drop the subpixel offset at the boundary and moves text by up to half a device pixel,
+   `paint` also clips, and `content-visibility` would change the page height until each block renders. Left out: the
+   hero, where a stacking context would show its `::before` grid, which today paints under the body's background;
+   and the unpositioned `.why` sections, where it changes the anti-aliasing of the card arrows. */
+.chapter,
+.chapter > section,
+.close {
+  contain: layout;
+}
 .opener {
   position: relative;
   overflow: clip;
@@ -863,18 +881,20 @@
 .fig-body > * + * {
   margin-top: 1.3rem;
 }
-.js .fig:not([data-ready]) > .fig-body {
-  min-height: var(--hp, auto);
+/* A figure is its final height before its script runs, so that nothing on the page moves when it starts: the build
+   writes what the script would (with the script's own code), marked so that the page without JavaScript looks as
+   it did when the script wrote it all (see `mark` in parts.ts).
+   - [data-js]: what the script shows when it starts. It keeps it, or writes the same again.
+   - [data-nojs]: what shows in its place without JavaScript.
+   - [data-frame]: what the script writes once the engine answers, from the engine's answer to the same request at
+     build time (answers.ts), with a typical run time. It is never seen: it holds the room until the script writes
+     the answer it gets over it. */
+html:not(.js) :is([data-js], [data-frame]),
+.js [data-nojs] {
+  display: none !important;
 }
-@media (min-width: 640px) {
-  .js .fig:not([data-ready]) > .fig-body {
-    min-height: var(--ht, auto);
-  }
-}
-@media (min-width: 1000px) {
-  .js .fig:not([data-ready]) > .fig-body {
-    min-height: var(--hd, auto);
-  }
+.js [data-frame] {
+  visibility: hidden;
 }
 .fig-foot {
   padding: 0.95rem var(--inset) 1.05rem;

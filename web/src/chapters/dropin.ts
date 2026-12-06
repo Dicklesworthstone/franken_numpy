@@ -2,7 +2,9 @@ import type { Urls } from "../build";
 import { dropin as suite, oracle, tiers, tiersProbe } from "../data";
 import { docHref } from "../docs";
 import { blob, escape } from "../layout";
-import { chapterClose, chapterOpen, embed, figure, grouped, section, seg, type Chapter } from "../parts";
+import { tallyHtml } from "../figures/suite";
+import { detailHtml, opening } from "../figures/surface";
+import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, seg, type Chapter } from "../parts";
 
 export const dropin: Chapter = {
   id: "dropin",
@@ -62,6 +64,8 @@ export function renderDropin(urls: Urls) {
   const ours = Object.values(tiers).filter((t) => t === "fnp").length;
   const theirs = names - ours;
   const modulesWithDiffs = suite.perModule.filter((m) => m.d > 0).length;
+  // The surface figure's names, as build.ts writes them to its data file.
+  const rows = oracle.surface.map((s) => [s.name, s.kind, tiers[s.name]!] as [string, string, "fnp" | "numpy"]);
   return (
     chapterOpen(dropin) +
     section({
@@ -75,7 +79,6 @@ export function renderDropin(urls: Urls) {
         todo: "Find a name, or show only one kind of answer",
         kind: "repo",
         source: ["numpy", "tree"],
-        room: [980, 760, 620],
         body: `<div class="controls"><label class="field filter surface-filter"><span class="sr">Find a name</span><input data-filter placeholder="Find a name: sort, linalg, float16…" spellcheck="false" autocomplete="off"></label>${seg(
           "tier",
           "Which answers",
@@ -85,7 +88,7 @@ export function renderDropin(urls: Urls) {
             ["numpy", `NumPy’s own · ${theirs}`],
           ],
           "all",
-        )}<output class="surface-count" data-count aria-live="polite">${names} of ${names}</output></div><div class="surface-grid" data-grid data-src="${urls.surface}" role="group" aria-label="The names in numpy.__all__; arrow keys move between them"></div><p class="surface-detail" data-detail aria-live="polite">Hover, focus or tap a name to see what answers it.</p><ul class="legend surface-legend"><li class="k-fnp">FrankenNumPy’s own object</li><li class="k-numpy">NumPy’s own object</li><li class="kinds"><b>fn</b> function <b>uf</b> ufunc <b>ty</b> scalar type <b>cl</b> class <b>mod</b> module <b>obj</b> object <b>k</b> constant</li></ul>`,
+        )}<output class="surface-count" data-count aria-live="polite">${names} of ${names}</output></div><div class="surface-grid" data-grid data-src="${urls.surface}" role="group" aria-label="The names in numpy.__all__; arrow keys move between them"></div><p class="surface-detail" data-detail aria-live="polite">${mark("Hover, focus or tap a name to see what answers it.", "data-nojs")}${mark(detailHtml(rows[opening(rows)]!), "data-js")}</p><ul class="legend surface-legend"><li class="k-fnp">FrankenNumPy’s own object</li><li class="k-numpy">NumPy’s own object</li><li class="kinds"><b>fn</b> function <b>uf</b> ufunc <b>ty</b> scalar type <b>cl</b> class <b>mod</b> module <b>obj</b> object <b>k</b> constant</li></ul>`,
         note: `Names from NumPy ${oracle.captured_with.numpy} on Linux x86-64, the CI oracle; macOS builds of NumPy lack \`float128\` and \`complex256\`. Which object answers each name was probed from a build of fnp_python ${tiersProbe.fnp_python} at ${tiersProbe.commit} with \`fnp_python.<name> is numpy.<name>\`, using [src/oracle/tiers.py](${blob("web/src/oracle/tiers.py")}).`,
       }),
     }) +
@@ -100,8 +103,7 @@ export function renderDropin(urls: Urls) {
         todo: "Each tile is one NumPy test module, sized by its test count; hover for the counts",
         kind: "data",
         source: ["dropin"],
-        room: [620, 520, 460],
-        body: `<div class="suite-tally" data-tally></div><div class="suite-map" data-map role="group" aria-label="${suite.modules} NumPy test modules; ${suite.modules - modulesWithDiffs} pass completely with fnp_python swapped in, ${modulesWithDiffs} have differences."></div><ul class="legend"><li class="k-ok">Tests that pass with the swap</li><li class="k-warn">Tests that differ, a band at the foot of the tile</li></ul>${embed("suite", suite.perModule)}`,
+        body: `<div class="suite-tally" data-tally>${mark(tallyHtml(suite.perModule), "data-js")}</div><div class="suite-map" data-map role="group" aria-label="${suite.modules} NumPy test modules; ${suite.modules - modulesWithDiffs} pass completely with fnp_python swapped in, ${modulesWithDiffs} have differences."></div><ul class="legend"><li class="k-ok">Tests that pass with the swap</li><li class="k-warn">Tests that differ, a band at the foot of the tile</li></ul>${embed("suite", suite.perModule)}`,
         note: "The swap replaces NumPy’s module-level functions and its `linalg`, `fft`, `random` and `polynomial` modules. Methods on an array (`a.sum()`, `a.sort()`) still run NumPy’s code, so tests that mostly call methods exercise fnp_python less. Modules with only a few tests are drawn at a small minimum size so they stay visible. Data: `artifacts/dropin-numpy-suite-2026-10-08.json`.",
       }),
     }) +
@@ -117,7 +119,6 @@ export function renderDropin(urls: Urls) {
         todo: "Pick a call to see which lane answers it",
         kind: "example",
         source: ["tree"],
-        room: [560, 640, 760],
         body: routing(),
         note: `Counts are of \`numpy.__all__\`, by what each name resolves to in fnp_python ${tiersProbe.fnp_python}. The examples follow fnp_python’s source: \`isin\` runs natively for matching real dtypes with the default keywords, and wrappers such as \`np.fft.fft\` call NumPy every time.`,
       }),

@@ -112,24 +112,13 @@ export function section(o: {
 }
 
 /** A figure: one line that says what to do with it, the thing itself, where its numbers come from, and a footnote where one helps. */
-export function figure(o: {
-  name: string;
-  todo: string;
-  kind?: Kind;
-  source?: Source[];
-  note?: string;
-  body: string;
-  className?: string;
-  /** Height kept free until the script has drawn it: phone, tablet, desktop. */
-  room?: [number, number, number];
-}) {
-  const room = o.room ? ` style="--hp:${o.room[0]}px;--ht:${o.room[1]}px;--hd:${o.room[2]}px"` : "";
+export function figure(o: { name: string; todo: string; kind?: Kind; source?: Source[]; note?: string; body: string; className?: string }) {
   const sources = (o.source ?? [])
     .map((s) => `<span class="src" title="${escape(SOURCE[s][1])}"><i></i>${escape(SOURCE[s][0])}</span>`)
     .join("");
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
 <header class="fig-head"><p class="todo">${escape(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</div></header>
-<div class="fig-body"${room}>${o.body}</div>${o.note ? `
+<div class="fig-body">${o.body}</div>${o.note ? `
 <figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
 }
 
@@ -148,6 +137,47 @@ export const toggle = (name: string, label: string, on = false) =>
 
 export const read = (name: string, label: string, value: string, note = "") =>
   `<div class="read" data-read="${name}"><small>${escape(label)}</small><b>${escape(value)}</b><span>${escape(note)}</span></div>`;
+
+const VOID = new Set(["area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"]);
+/**
+ * Marks markup that a figure's script writes, written here by the build so the figure has its final height before
+ * the script runs (home.css): the attribute goes on each top-level element, and top-level text is put in a span that
+ * carries it. With `lean`, the attributes that only name, describe or give a role (aria-label, title, role) are left
+ * out: a frame is never seen or read, and the script writes its own.
+ */
+export function mark(html: string, attr: "data-js" | "data-nojs" | "data-frame", lean = false) {
+  let out = "";
+  let depth = 0;
+  for (let i = 0; i < html.length; ) {
+    if (html[i] !== "<") {
+      const end = html.includes("<", i) ? html.indexOf("<", i) : html.length;
+      const text = html.slice(i, end);
+      out += depth === 0 && text.trim() ? `<span ${attr}>${text}</span>` : text;
+      i = end;
+      continue;
+    }
+    // The tag runs to its closing bracket, past any quoted attribute value (this markup escapes < and > in them).
+    let j = i + 1;
+    let quote = "";
+    while (j < html.length && (quote || html[j] !== ">")) {
+      if (quote) quote = html[j] === quote ? "" : quote;
+      else if (html[j] === '"' || html[j] === "'") quote = html[j]!;
+      j++;
+    }
+    let tag = html.slice(i, j + 1);
+    i = j + 1;
+    if (lean) tag = tag.replace(/ (?:aria-label|title|role)="[^"]*"/g, "");
+    if (tag.startsWith("</")) {
+      depth--;
+      out += tag;
+      continue;
+    }
+    const name = /^<([a-zA-Z][\w-]*)/.exec(tag)?.[1]?.toLowerCase() ?? "";
+    out += depth === 0 ? tag.replace(/^<[\w-]+/, (open) => `${open} ${attr}`) : tag;
+    if (!VOID.has(name) && !tag.endsWith("/>")) depth++;
+  }
+  return out;
+}
 
 /** Embeds data for a figure's script in its markup, so the figure needs no second request. */
 export const embed = (name: string, data: unknown) =>

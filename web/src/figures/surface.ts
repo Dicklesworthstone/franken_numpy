@@ -24,6 +24,14 @@ function answer(name: string, kind: string, tier: Row[2]) {
   return "fnp_python’s own object: a function that runs a Rust kernel where one covers the call and NumPy where none does, or a native class.";
 }
 
+/** What the line under the grid says about one name. */
+export function detailHtml([name, kind, t]: Row) {
+  const label = escape(KIND[kind]?.[1] ?? kind);
+  return `<code>np.${escape(name)}</code><span class="sep" aria-hidden="true">·</span>${label}<span class="sep" aria-hidden="true">·</span><span class="who ${t}">${answer(name, kind, t)}</span>`;
+}
+/** The name the figure opens on: the build writes its line into the page (dropin.ts), so the figure has its height before this script runs. */
+export const opening = (rows: Row[]) => Math.max(0, rows.findIndex(([name]) => name === "sort"));
+
 export default async function surface(root: HTMLElement) {
   const grid = $(root, "[data-grid]");
   const detail = $(root, "[data-detail]");
@@ -44,15 +52,13 @@ export default async function surface(root: HTMLElement) {
   let tier = "all";
   let active = 0;
   /** The tile a click or a keypress chose; hovering previews others and comes back to it. */
-  let pinned = Math.max(0, rows.findIndex(([name]) => name === "sort"));
+  let pinned = opening(rows);
   const visible = () => tiles.filter((t) => !t.hidden);
 
   /** Writes a tile's description. Only a choice (focus, click) is announced; a hover is a silent preview. */
   const describe = (i: number, announce = true) => {
-    const [name, kind, t] = rows[i]!;
-    const label = escape(KIND[kind]?.[1] ?? kind);
     detail.setAttribute("aria-live", announce ? "polite" : "off");
-    detail.innerHTML = `<code>np.${escape(name)}</code><span class="sep" aria-hidden="true">·</span>${label}<span class="sep" aria-hidden="true">·</span><span class="who ${t}">${answer(name, kind, t)}</span>`;
+    detail.innerHTML = detailHtml(rows[i]!);
   };
   const pin = (i: number) => {
     tiles[pinned]?.classList.remove("pinned");
