@@ -486,6 +486,74 @@ sup {
     opacity: 1;
   }
 }
+/* Where scroll-driven animations run, the faces take the light in turn from the scroll position itself, on the
+   compositor, and site.js leaves them alone: every 220 px of page, top, then right, then left, each lamp fading in over
+   the 40 px before its turn as the one before fades out. One iteration is 660 px of page; 200 cover any page. */
+@supports (animation-timeline: scroll()) and (mix-blend-mode: plus-lighter) {
+  @media (prefers-reduced-motion: no-preference) {
+    .cube > .lamp {
+      animation: lamp-top linear 200 both;
+      animation-timeline: scroll(root);
+      animation-range: 0px 132000px;
+    }
+    .cube > .lamp:nth-child(3) {
+      animation-name: lamp-left;
+    }
+    .cube > .lamp:nth-child(4) {
+      animation-name: lamp-right;
+    }
+  }
+}
+@keyframes lamp-top {
+  0%,
+  27.3% {
+    opacity: 1;
+  }
+  33.3%,
+  94% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+@keyframes lamp-right {
+  0%,
+  27.3% {
+    opacity: 0;
+  }
+  33.3%,
+  60.7% {
+    opacity: 1;
+  }
+  66.7%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes lamp-left {
+  0%,
+  60.7% {
+    opacity: 0;
+  }
+  66.7%,
+  94% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+/* site.js: the header turns solid once this marker over the page's first 24 px has left the window. */
+.scroll-mark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 24px;
+  visibility: hidden;
+  pointer-events: none;
+}
 .chapters {
   display: flex;
   justify-content: center;

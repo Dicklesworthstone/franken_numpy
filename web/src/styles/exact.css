@@ -58,6 +58,13 @@
     white-space: normal;
   }
 }
+/* The promotion table's run time, the same way: a line of its own with two lines' room at every width, since it sits
+   in a side column whose width varies. Inline, it wrapped at 320 px when the time printed long. */
+.promo-tally .ms {
+  display: block;
+  min-height: 2.8em;
+  margin: 0.2rem 0 0;
+}
 
 /* ---------- Random streams ---------- */
 .seed-pick {

@@ -39,5 +39,7 @@ export default function layers(root: HTMLElement) {
     note.innerHTML = noteHtml(bug);
   };
   for (const b of buttons) b.addEventListener("click", () => choose(b.dataset.bug!));
-  choose(buttons.find((b) => b.getAttribute("aria-pressed") === "true")?.dataset.bug ?? bugs[0]![0]);
+  // The first bug's verdicts are already in the page (proof.ts writes them when the page is built), so starting the
+  // figure changes nothing on screen: the pass down the layers replays only when a reader plants a bug. (Replaying it
+  // here, as the figure mounted just before scrolling into view, cost a dropped frame mid-scroll.)
 }

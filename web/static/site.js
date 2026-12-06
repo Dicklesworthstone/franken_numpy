@@ -13,13 +13,22 @@ const SEARCH_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>';
 
 /* ---------- Header ---------- */
-// Where scroll-driven animations run, site.css moves the reading bar with the scroll position on the compositor.
-const bar = CSS.supports("animation-timeline: scroll()") ? null : $(".progress i");
+// Where scroll-driven animations run, site.css moves the reading bar and lights the cube's faces with the scroll
+// position on the compositor, and no script runs while the page scrolls. Elsewhere a scroll frame does it here.
+const timeline = CSS.supports("animation-timeline: scroll()");
+const bar = timeline ? null : $(".progress i");
 // A face lights by fading in its lamp (layout.ts), on the compositor; without plus-lighter, by changing its fill.
-const faces = CSS.supports("mix-blend-mode: plus-lighter") ? $$(".top .lamp") : $$(".top .mark .f");
+const plusLighter = CSS.supports("mix-blend-mode: plus-lighter");
+const faces = calm || (timeline && plusLighter) ? [] : plusLighter ? $$(".top .lamp") : $$(".top .mark .f");
+// The header turns solid once the page has moved 24 px: a marker over the page's first 24 px (site.css) has then
+// left the window. The browser says so when it happens; nothing is measured on the frames in between.
+document.body.classList.toggle("scrolled", scrollY > 24);
+const top24 = el("span", { class: "scroll-mark", "aria-hidden": "true" });
+document.body.append(top24);
+new IntersectionObserver(([e]) => document.body.classList.toggle("scrolled", !e.isIntersecting)).observe(top24);
 let queued = 0;
 let lit = -1;
-// Other scroll-frame work that measures the page (the contents rail below) runs first, before the header writes.
+// Other scroll-frame work that measures the page (a docs page's contents rail, below) runs first, before the writes.
 const measureFirst = [];
 // Reads come before writes: a read after a write in the same frame (scrollY after the bar's transform, or the
 // contents rail measuring headings after the header changed) made the browser recalculate style again in every
@@ -29,16 +38,22 @@ function scrolled() {
   for (const measure of measureFirst) measure();
   const y = scrollY;
   const room = bar ? document.documentElement.scrollHeight - innerHeight : 0;
-  document.body.classList.toggle("scrolled", y > 24);
   if (bar) bar.style.transform = `scaleX(${room > 0 ? Math.min(1, y / room) : 0})`;
-  if (calm || !faces.length) return;
+  if (!faces.length) return;
   // The cube's faces take the light in turn as the page moves: top, right, left.
   const i = Math.floor(y / 220) % 3;
   if (i === lit) return;
   lit = i;
   faces.forEach((f, j) => f.classList.toggle("lit", j === [0, 2, 1][i]));
 }
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(scrolled)), { passive: true });
+// The scroll frame is listened for only where something still needs it.
+let listening = false;
+function followScroll() {
+  if (listening) return;
+  listening = true;
+  addEventListener("scroll", () => (queued ||= requestAnimationFrame(scrolled)), { passive: true });
+}
+if (bar || faces.length) followScroll();
 scrolled();
 
 const menu = $(".menu");
@@ -358,6 +373,7 @@ if (article) {
   if (links.length) {
     // Runs in the header's scroll frame, before the header's writes.
     measureFirst.push(follow);
+    followScroll();
     follow();
   }
   // The current page's entry in the parts rail, scrolled into the rail's view without moving the page.

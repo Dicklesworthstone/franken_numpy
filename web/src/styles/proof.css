@@ -64,15 +64,16 @@
   width: 0.95rem;
   height: 0.95rem;
 }
-.layer-list li.passed {
+/* The build marks the first bug's verdicts (proof.ts); they show with the verdict chips, that is with JavaScript. */
+.js .layer-list li.passed {
   opacity: 0.62;
 }
-.layer-list li.caught {
+.js .layer-list li.caught {
   border-color: color-mix(in srgb, var(--ok) 60%, transparent);
   background: color-mix(in srgb, var(--ok) 8%, transparent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 25%, transparent) inset;
 }
-.layer-list li.caught .verdict-chip {
+.js .layer-list li.caught .verdict-chip {
   border-color: var(--ok);
   background: color-mix(in srgb, var(--ok) 14%, transparent);
   color: var(--ok);
