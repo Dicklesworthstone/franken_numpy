@@ -586,13 +586,14 @@ html:not(.js) .bc-panel {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-/* The count keeps the width of the total it counts towards, so nothing beside it moves. */
+/* The count keeps the width of the total it counts towards, so nothing beside it moves. Its box fills that width and
+   the digits are set to its right inside it, so as the count grows no box moves, only the text in it. */
 .fix {
   display: inline-grid;
-  justify-items: end;
 }
 .fix > * {
   grid-area: 1 / 1;
+  text-align: right;
 }
 .fix .gh {
   visibility: hidden;

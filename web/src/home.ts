@@ -68,6 +68,8 @@ const asked = (() => {
   if (!m || !verifyList.some((c) => c.id === "hostile/size_overflow")) throw Error("The oracle has no NumPy allocation message for the size-overflow file");
   return `${Math.round(Number(m[1]))} GiB`;
 })();
+/** The size of that file, which is all it really is. */
+const bomb = (oracle.hostile.size_overflow!.hex.length / 2).toString();
 
 /**
  * A number that rolls up to its value once, when the page first paints: each digit is a column of 0–9 that CSS
@@ -106,7 +108,7 @@ const chips = () => {
 <li class="chip c1"><span class="cv"><b>${names}/${names}</b> names</span><span class="ev checked" title="Checked against live NumPy in CI">Checked</span></li>
 <li class="chip c2"><span class="cv"><b>${Math.round(best.speedup)}×</b> isin</span><span class="ev measured" title="Measured: the ${escape(perf.date)} perf scorecard">Measured</span></li>
 <li class="chip c3 live" data-chip="rng" data-state="pre"><span class="cv"><span class="swap2"><span class="pre"><b>${grouped(draws)}</b> NumPy draws, queued</span><span class="post"><b data-v>${grouped(draws)}</b> bit-identical draws</span></span></span><span class="ev live" title="Computed in this tab">Live</span></li>
-<li class="chip c4 live" data-chip="hostile" data-state="pre"><span class="cv"><b>${asked}</b> file →&nbsp;<span class="swap2"><span class="pre">queued</span><span class="post" data-v>refused</span></span></span><span class="ev live" title="Computed in this tab">Live</span></li>
+<li class="chip c4 live" data-chip="hostile" data-state="pre" title="A ${bomb}-byte .npy whose header makes NumPy ask for ${asked}; fnp-io reads it in this tab"><span class="cv"><b>${asked}</b> .npy bomb →&nbsp;<span class="swap2"><span class="pre">queued</span><span class="post" data-v>refused</span></span></span><span class="ev live" title="Computed in this tab">Live</span></li>
 </ul>`;
 };
 
@@ -152,7 +154,7 @@ ${tallyPanel()}
 <dl data-detail>${mark(`<dt>Elements</dt><dd>12</dd><dt>A strides</dt><dd>(8, <span class="z">0</span>) bytes</dd><dt>B strides</dt><dd>(<span class="z">0</span>, 8) bytes</dd>`, "data-nojs")}${mark(detailHtml(first), "data-js")}</dl>
 <p class="numpy-says note" data-numpy data-js aria-live="polite">${noteHtml(first)}</p>
 <p class="engine-line" data-engine>${mark("Computed when you change an operand, by the crates compiled to WebAssembly.", "data-nojs")}${mark(engineHtml(first), "data-frame", true)}</p></div>
-</div>${embed("presets", presets.map(([id, , a, da, b, db]) => ({ id, a: shapeText(a), da, b: shapeText(b), db })))}${embed("first", first)}${embed("verify-urls", { rng: urls.rng, npy: urls.npy, hostile: urls.hostile, extra: urls.extra })}</div></div>
+</div>${embed("presets", presets.map(([id, , a, da, b, db]) => ({ id, a: shapeText(a), da, b: shapeText(b), db })))}${embed("verify-urls", { rng: urls.rng, npy: urls.npy, hostile: urls.hostile, extra: urls.extra })}</div></div>
 </section>
 <div class="wrap"><ul class="stats">${stats()
   .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${note}</span></a></li>`)
