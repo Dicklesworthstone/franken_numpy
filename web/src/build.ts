@@ -38,6 +38,8 @@ const urls = {
   surface: dataFile("surface", data.oracle.surface.map((s) => [s.name, s.kind, data.tiers[s.name]!])),
   npy: dataFile("npy", data.oracle.npy_save),
   hostile: dataFile("hostile", data.oracle.hostile),
+  // The rest of what the hero's console checks (client/verify.ts) beside the three files above.
+  extra: dataFile("verify", { numpy: data.oracle.captured_with.numpy, promotion: data.oracle.promotion, hist: data.oracle.hist }),
 };
 export type Urls = typeof urls;
 
@@ -90,9 +92,11 @@ async function workerScript(entry: string, what: string) {
   emit(url, new Uint8Array(await file.arrayBuffer()));
   return url;
 }
-// The engine (FNP_WEB_WORKER), and the browser's lane of the sorting race (FNP_SORT_WORKER).
+// The engine (FNP_WEB_WORKER), the browser's lane of the sorting race (FNP_SORT_WORKER), and the hero's scene, which
+// draws on its own thread (FNP_HERO_WORKER).
 const workerUrl = await workerScript("src/client/engine-worker.ts", "The engine's worker");
 const sortWorkerUrl = await workerScript("src/client/browser-sort-worker.ts", "The race's worker");
+const heroWorkerUrl = await workerScript("src/client/hero-worker.ts", "The hero's worker");
 const bundle = await Bun.build({
   plugins: [
     {
@@ -109,7 +113,12 @@ const bundle = await Bun.build({
   splitting: true,
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
-  define: { FNP_WEB_WASM: JSON.stringify(engineUrl), FNP_WEB_WORKER: JSON.stringify(workerUrl), FNP_SORT_WORKER: JSON.stringify(sortWorkerUrl) },
+  define: {
+    FNP_WEB_WASM: JSON.stringify(engineUrl),
+    FNP_WEB_WORKER: JSON.stringify(workerUrl),
+    FNP_SORT_WORKER: JSON.stringify(sortWorkerUrl),
+    FNP_HERO_WORKER: JSON.stringify(heroWorkerUrl),
+  },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
 let client = "";

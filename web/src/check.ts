@@ -16,6 +16,8 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
   const ids = new Set<string>();
   const cards = new Map<string, string>();
   let titles = 0;
+  // A docs page's tagline, as its deck prints it under the title (src/docs.ts).
+  let deck: string | undefined;
   const page = new HTMLRewriter()
     .on("[id]", {
       element(el) {
@@ -44,6 +46,11 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
         titles++;
       },
     })
+    .on("p.deck", {
+      text(t) {
+        deck = (deck ?? "") + t.text;
+      },
+    })
     .on("[data-pagefind-body]", {
       element() {
         indexed++;
@@ -52,6 +59,13 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
     .transform(new Response(Bun.file(join(out, path))));
   await page.text();
   assert.equal(titles, 1, `${url} needs exactly one h1`);
+  // Every docs page describes itself by its tagline, in search results and link previews alike.
+  if (/^\/docs\/[^/]+\/$/.test(url)) {
+    assert(deck?.trim(), `${url} has no tagline: add one to \`taglines\` in src/docs.ts`);
+    for (const key of ["description", "og:description", "twitter:description"]) {
+      assert.equal(cards.get(key), deck, `${url}'s ${key} is not its tagline`);
+    }
+  }
   for (const key of ["og:image", "twitter:image"]) {
     const card = cards.get(key) ?? "";
     assert(card.startsWith(host + "/media/share/"), `${url} has no ${key}`);

@@ -13,6 +13,83 @@ export const escape = (s: string) =>
 export const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /**
+ * Tells `on` whether `root` is worth animating: on screen (or within `margin` of it) while the tab is showing. It is
+ * called once with the first answer, then on every change; nothing is measured, the browser reports both.
+ */
+export function shown(root: Element, on: (visible: boolean) => void, margin = "60px") {
+  let near = false;
+  let last: boolean | undefined;
+  const tell = () => {
+    const now = near && !document.hidden;
+    if (now !== last) on((last = now));
+  };
+  new IntersectionObserver(
+    ([entry]) => {
+      near = !!entry?.isIntersecting;
+      tell();
+    },
+    { rootMargin: margin },
+  ).observe(root);
+  document.addEventListener("visibilitychange", tell);
+}
+
+/** A frame loop that sleeps off screen: see `loop`. */
+export interface Loop {
+  /** Whether it draws every frame while it may; set it to start or stop. */
+  running: boolean;
+  /** Draws one frame soon, running or not, as soon as `root` is on screen. */
+  poke(): void;
+}
+
+/**
+ * Calls `draw` on every animation frame while `root` is on screen and the tab is showing, and not at all otherwise:
+ * no frame is asked for while it is off screen or hidden. Under reduced motion it starts stopped, so a figure draws
+ * its frames with `poke` only. `dt` is the seconds since the last frame (at most 0.05, so a pause is not a jump);
+ * `now` is the frame's time.
+ */
+export function loop(root: Element, draw: (dt: number, now: number) => void, running = !reduced()): Loop {
+  let raf = 0;
+  let last = 0;
+  let visible = false;
+  let once = false;
+  const tick = (now: number) => {
+    raf = 0;
+    once = false;
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+    last = now;
+    draw(dt, now);
+    if (running) wake();
+  };
+  const wake = () => {
+    if (raf || !visible || !(running || once)) return;
+    // After a pause the first frame steps one frame's time, not the whole pause.
+    if (!last || performance.now() - last > 100) last = performance.now() - 16;
+    raf = requestAnimationFrame(tick);
+  };
+  shown(root, (v) => {
+    visible = v;
+    if (!v && raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+    wake();
+  });
+  return {
+    get running() {
+      return running;
+    },
+    set running(v) {
+      running = v;
+      wake();
+    },
+    poke() {
+      once = true;
+      wake();
+    },
+  };
+}
+
+/**
  * Keeps a figure's live regions silent until the reader first uses the figure. Figures mount
  * before they scroll into view, and what they write while mounting is not news to announce.
  */

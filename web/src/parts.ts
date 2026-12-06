@@ -111,13 +111,28 @@ export function section(o: {
     : `<section class="sec" id="${o.id}" aria-labelledby="${o.id}-title"><div class="wrap"><div class="sec-head wide reveal"><div>${head}${kicker}</div>${more}</div><div class="sec-body">${o.body}</div></div></section>`;
 }
 
+const SHORT: Record<Kind, string> = { live: "Live", data: "Measured", repo: "Repository", example: "Example" };
+/**
+ * The figure's tags as one chip, which a phone shows in place of the separate ones (home.css): "Live · fnp-random vs
+ * NumPy 2.4.3". It says the same things, with every source's description in its title.
+ */
+function oneTag(kind: Kind | undefined, source: Source[]) {
+  if (!kind && !source.length) return "";
+  const names = source.map((s) => SOURCE[s][0]);
+  const ours = source.filter((s) => s !== "numpy").map((s) => SOURCE[s][0]);
+  const what = kind === "live" && source.includes("numpy") && ours.length ? `${ours.join(" · ")} vs ${SOURCE.numpy[0]}` : names.join(" · ");
+  const text = [kind ? SHORT[kind] : "", what].filter(Boolean).join(" · ");
+  const title = source.map((s) => `${SOURCE[s][0]}: ${SOURCE[s][1]}`).join("; ");
+  return `<span class="tag-one${kind ? ` ${kind}` : ""}"${title ? ` title="${escape(title)}"` : ""}>${escape(text)}</span>`;
+}
+
 /** A figure: one line that says what to do with it, the thing itself, where its numbers come from, and a footnote where one helps. */
 export function figure(o: { name: string; todo: string; kind?: Kind; source?: Source[]; note?: string; body: string; className?: string }) {
   const sources = (o.source ?? [])
     .map((s) => `<span class="src" title="${escape(SOURCE[s][1])}"><i></i>${escape(SOURCE[s][0])}</span>`)
     .join("");
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
-<header class="fig-head"><p class="todo">${escape(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</div></header>
+<header class="fig-head"><p class="todo">${escape(o.todo)}</p><div class="fig-tags">${sources}${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}${oneTag(o.kind, o.source ?? [])}</div></header>
 <div class="fig-body">${o.body}</div>${o.note ? `
 <figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
 }
