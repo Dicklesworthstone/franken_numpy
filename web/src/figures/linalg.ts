@@ -89,7 +89,7 @@ export function compareHtml(reply: Reply, p: Preset) {
 }
 
 /** The line that says what ran and how long it took. */
-export const msHtml = (r: Reply) => (r.ok ? `<span class="on">●</span> fnp-linalg · WebAssembly · ${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms` : "");
+export const msHtml = (r: Reply) => (r.ok ? `<span class="on">●</span> fnp-linalg · WebAssembly · <span class="tm">${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms</span>` : "");
 
 /** The preset the figure opens on: the symmetric matrix, a tilted ellipse with both eigenvector lines showing. */
 export const opening = (presets: Preset[]) => Math.max(0, presets.findIndex((p) => p.name === "Symmetric"));

@@ -117,6 +117,14 @@ export interface Reply {
 }
 
 /**
+ * The requests the engine has run on this page so far, answered or refused: each request of a `batch` counts once, as
+ * the engine answers each on its own. A request whose engine did not load is not counted. The engine section's counter
+ * (figures/calls.ts) reads it.
+ */
+let runs = 0;
+export const answered = () => runs;
+
+/**
  * One request to the engine. A reply always arrives: a refused request, a panic in the engine
  * (reported with its message) and an engine that will not load all come back as `ok: false`.
  */
@@ -127,6 +135,7 @@ export async function call(op: string, request: Record<string, unknown> = {}): P
   } catch (e) {
     return { ok: false, error: { kind: "engine", message: `The engine did not load: ${e instanceof Error ? e.message : String(e)}` }, ms: 0 };
   }
+  runs += op === "batch" && Array.isArray(request.requests) ? request.requests.length : 1;
   let reply: Reply;
   try {
     if (r.trapped) throw new Error("trapped");

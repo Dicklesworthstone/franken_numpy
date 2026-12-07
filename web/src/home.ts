@@ -6,13 +6,13 @@ import { live, renderLive } from "./chapters/live";
 import { proof, renderProof } from "./chapters/proof";
 import { renderRust, rust } from "./chapters/rust";
 import { renderSpeed, speed } from "./chapters/speed";
-import { best, code, divergences, dropin as suite, fuzz, oracle, perf, pyUnsafe, tiersProbe, version } from "./data";
+import { best, ciGates, code, divergences, dropin as suite, engine, fuzz, oracle, perf, pythons, pyUnsafe, tiersProbe, version } from "./data";
 import { intro } from "./intro";
 import { crates, escape, pypi, repo } from "./layout";
 import { answer } from "./answers";
 import { checks, count, KINDS, ORDER } from "./client/verify";
 import { detailHtml, engineHtml, mainHtml, noteHtml, request, type Result } from "./figures/lattice";
-import { embed, grouped, icon, mark, title, type Chapter } from "./parts";
+import { embed, grouped, icon, ICONS, mark, title, type Chapter } from "./parts";
 
 /** The chapters in reading order, each with its renderer. */
 const parts: [Chapter, (u: Urls) => string][] = [
@@ -175,40 +175,70 @@ const stats = (): [string, string, string, string][] => {
   ];
 };
 
-/** What a reader takes away, each with the section that shows it. */
-const gets: [string, string, string][] = [
-  ["Every NumPy name", `All ${oracle.surface.length} in numpy.__all__, behind one import.`, "#surface"],
-  ["NumPy’s exact answers", "Same dtypes, same shapes, same bytes out.", "#exact"],
-  ["Rust kernels where it counts", `float16, integers, strings and sets, up to ${Math.round(best.speedup)}× faster.`, "#scorecard"],
-  ["Reproducible random streams", "Bit for bit with NumPy, from Python or from Rust.", "#rng"],
-  ["Files that can’t hurt you", "Every size checked before a byte is allocated.", "#hostile"],
-  ["Safe Rust underneath", `${code.safeCrates} of ${code.crates} crates forbid unsafe code; ${grouped(code.tests)} tests guard the rest.`, "#unsafe"],
+/** What a reader takes away, three words at most each, with its picture and the section that shows it. */
+const gets: [keyof typeof ICONS, string, string][] = [
+  ["search", "Every NumPy name", "#surface"],
+  ["scale", "NumPy’s exact answers", "#exact"],
+  ["bolt", `Up to ${Math.round(best.speedup)}×`, "#scorecard"],
+  ["shuffle", "Reproducible random streams", "#rng"],
+  ["shield", "Hostile-file safe", "#hostile"],
+  ["crab", "Safe Rust core", "#unsafe"],
 ];
+for (const [, label] of gets) if (label.split(/\s+/).length > 3) throw Error(`The close's badge "${label}" has more than three words`);
+
+/** What ships and runs today, each a fact from the repository, the oracle or this page's engine. */
+const today = (): [n: string, what: string][] => {
+  const names = oracle.surface.length;
+  return [
+    [`frankennumpy ${version}`, "on PyPI"],
+    [`${code.crates} crates`, "on crates.io"],
+    [`${names}/${names}`, "NumPy names answer"],
+    [`${grouped(suite.swapPass)} of ${grouped(suite.numpyPass)}`, "NumPy tests pass"],
+    [`${ciGates.size} CI gates`, "on every push to main"],
+    [`${engine.crates.length} crates`, "running in this page"],
+  ];
+};
+
+/**
+ * The install card: a tab each for Python and Rust, three lines each, with a button that copies the install command.
+ * The tabs are two radio buttons, so they work without a script, and both panes share one grid cell, so the card is
+ * the taller pane's height whichever is chosen.
+ */
+const install = () => {
+  const said = (s: string) => `<span class="c">${s}</span>`;
+  const pane = (id: string, command: string, code: string, chips: string[]) =>
+    `<div class="inst-pane ${id}"><div class="inst-code"><pre class="code" tabindex="0" aria-label="${id === "py" ? "Python" : "Rust"}: install and a first call">${code}</pre><button type="button" class="copy-btn" data-copy="${command}" aria-label="Copy: ${command}"><span class="cp">${icon("copy")}</span><span class="ok">${icon("check")}</span></button></div><ul class="fig-chips inst-chips">${chips
+      .map((c) => `<li>${c}</li>`)
+      .join("")}</ul></div>`;
+  return `<div class="inst"><input class="sr" type="radio" name="inst" id="inst-py" checked><input class="sr" type="radio" name="inst" id="inst-rs"><div class="inst-bar"><label for="inst-py">${icon("python")}Python</label><label for="inst-rs"><span class="crab">${icon("crab")}</span>Rust</label></div>
+<div class="inst-panes">${pane(
+    "py",
+    "pip install frankennumpy",
+    `${said("$")} pip install frankennumpy
+${said("&gt;&gt;&gt;")} <span class="k">import</span> fnp_python <span class="k">as</span> np
+${said("&gt;&gt;&gt;")} np.<span class="f">isin</span>(a, b)   ${said(`# up to ${Math.round(best.speedup)}× faster, same mask`)}`,
+    [`CPython ${pythons.join(" · ")}`, "Linux x86-64 · aarch64 wheels", "beside your NumPy"],
+  )}${pane(
+    "rs",
+    "cargo add fnp-random fnp-io",
+    `${said("$")} cargo add fnp-random fnp-io
+<span class="k">let mut</span> rng <span class="k">=</span> fnp_random::Generator::<span class="f">from_pcg64_dxsm</span>(<span class="n">12345</span>)?;
+<span class="k">let</span> x <span class="k">=</span> rng.<span class="f">standard_normal</span>(<span class="n">5</span>);   ${said("// NumPy’s exact bits")}`,
+    ["pure Rust", "no Python, no C", `${code.crates} crates, take what you need`],
+  )}</div></div>`;
+};
 
 const close = () => `
-<section class="close" id="get" aria-labelledby="close-title"><div class="wrap"><div class="reveal">
+<section class="close" id="get" aria-labelledby="close-title"><div class="wrap"><div class="close-head">
 <p class="kick"><span class="joint on" aria-hidden="true"></span>v${version}, open source</p>
 <h2 class="d2" id="close-title">${title("Try it on *your own code*.")}</h2>
-<p class="lede">Swap the import, run your own test suite, and compare. It’s one <code>pip install</code> from Python and one <code>cargo add</code> from Rust.</p></div>
-<div class="get reveal">
-<div><h3>${icon("python")}Python</h3><p>One package for CPython 3.13 and 3.14. It works alongside your NumPy, so everything you already use keeps working.</p>
-<pre class="code" tabindex="0" aria-label="Python install and first call"><span class="c"># Wheels for Linux x86-64 and aarch64</span>
-pip install frankennumpy
-
-<span class="k">import</span> fnp_python <span class="k">as</span> np
-rng <span class="k">=</span> np.random.<span class="f">default_rng</span>(<span class="n">12345</span>)
-rng.<span class="f">standard_normal</span>(<span class="n">5</span>)   <span class="c"># NumPy's exact stream</span></pre></div>
-<div><h3><span class="crab">${icon("crab")}</span>Rust</h3><p>Pure Rust, no Python and no C. Take only what you need: the random streams, the .npy reader, or the whole array engine.</p>
-<pre class="code" tabindex="0" aria-label="Rust install and first call"><span class="c"># NumPy-identical random streams and bounded .npy I/O</span>
-cargo add fnp-random fnp-io
-
-<span class="k">let mut</span> rng <span class="k">=</span> fnp_random::Generator::<span class="f">from_pcg64_dxsm</span>(<span class="n">12345</span>)?;
-<span class="k">let</span> x <span class="k">=</span> rng.<span class="f">standard_normal</span>(<span class="n">5</span>);   <span class="c">// same bits as NumPy</span></pre></div>
-</div>
-<ul class="gets reveal">${gets
-  .map(([name, line, href]) => `<li><a href="${href}"><span class="tick" aria-hidden="true">${icon("check")}</span><b>${name}</b><span>${line}</span></a></li>`)
-  .join("")}</ul>
-<div class="cta reveal"><a class="btn go" href="${repo}">${icon("star")}Star on GitHub</a><a class="btn" href="/docs/">Read the docs${icon("right")}</a><a class="btn" href="${pypi}">PyPI${icon("out")}</a><a class="btn" href="${crates}">crates.io${icon("out")}</a></div>
+<p class="lede">Swap one import, run your own tests, compare.</p></div>
+<div class="close-grid">${install()}
+<div class="today"><p class="micro"><span class="live-dot" aria-hidden="true"></span>Running today</p><ul>${today()
+  .map(([n, what]) => `<li><span class="tick" aria-hidden="true">${icon("check")}</span><span><b>${n}</b> ${what}</span></li>`)
+  .join("")}</ul></div></div>
+<ul class="gets">${gets.map(([k, label, href]) => `<li><a href="${href}"><span class="gi" aria-hidden="true">${icon(k)}</span><b>${label}</b></a></li>`).join("")}</ul>
+<div class="cta"><a class="btn go" href="${repo}">${icon("star")}Star on GitHub</a><a class="btn" href="/docs/">Read the docs${icon("right")}</a><a class="btn" href="${pypi}">PyPI${icon("out")}</a><a class="btn" href="${crates}">crates.io${icon("out")}</a></div>
 </div></section>`;
 
 export function home(urls: Urls) {

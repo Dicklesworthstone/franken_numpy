@@ -35,52 +35,17 @@ for (const el of document.querySelectorAll<HTMLElement>("[data-fig]")) near.obse
 
 const root = document.documentElement;
 const pad = () => parseFloat(getComputedStyle(root).scrollPaddingTop) || 0;
-// An element's top in the window as laid out: its box less the translation of a reveal still running on it or an
-// ancestor (nothing else on the page keeps a transform).
-const layoutTop = (el: Element) => {
-  let y = el.getBoundingClientRect().top;
-  for (let n: Element | null = el; n; n = n.parentElement) {
-    const t = getComputedStyle(n).transform;
-    if (t !== "none") y -= new DOMMatrixReadOnly(t).m42;
-  }
-  return y;
-};
+const layoutTop = (el: Element) => el.getBoundingClientRect().top;
 
-// A figure has its final height before it starts (home.css), but a timing it reads live can wrap a line more or less
-// than the build's, and a reader's own choices change its height. Above the part of the page being read, that would
-// move what the reader is looking at. The browser's scroll anchoring is meant
-// to prevent it, but stands down while a reveal's transform runs near the top of the window, so the page keeps the
-// reader's place itself, and home.css turns the browser's anchoring off (both at once would move it twice).
-// The anchor is the first block that reaches below the line under the header: a figure counts as one block, since
-// its insides are rebuilt. When anything changes size, the anchor's distance from the top of the page is compared with
-// what it was, and the page scrolls by the difference in the same frame, before anything is painted.
-let anchor: Element | null = null;
-let anchorY = 0;
-// Set while a hold (below) keeps one element at a set place: the hold, not the anchor, decides the position then.
+// Nothing on this page runs in script while it scrolls. Every figure has its final height before it starts (its first
+// view is written at build time), so starting one moves nothing. If something above the part being read still
+// changes height (a font arriving, a reader's own choice in a figure), the browser's own scroll anchoring keeps the
+// reader's place. Blocks have no entrance animation, which is what used to make the browser's anchoring stand down.
+// Set while a hold (below) keeps one element at a set place.
 let pinned: Element | null = null;
 const TEXT = new Set(["P", "LI", "PRE", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "FIGCAPTION", "DT", "DD", "TR", "TABLE", "SVG", "CANVAS", "IMG"]);
 const block = (el: Element) => TEXT.has(el.tagName.toUpperCase()) || !el.firstElementChild || el.hasAttribute("data-fig");
-const keep = () => {
-  if (pinned || !anchor) return;
-  if (!anchor.isConnected) return void (anchor = null);
-  const y = layoutTop(anchor) + scrollY;
-  const d = y - anchorY;
-  if (Math.abs(d) < 0.25) return;
-  scrollTo({ top: scrollY + d, behavior: "instant" });
-  anchorY = y;
-};
-const pick = () => {
-  if (pinned) return;
-  const line = pad();
-  // While the anchor still crosses the line it stays the anchor.
-  if (anchor?.isConnected && block(anchor)) {
-    const r = anchor.getBoundingClientRect();
-    if (r.top <= line && r.bottom > line) return;
-  }
-  anchor = under(line);
-  if (anchor) anchorY = layoutTop(anchor) + scrollY;
-};
-// The first block under the line in the page's content (the main part, then the footer).
+// The first block under the line in the page's content (the main part, then the footer): what is being read.
 const under = (line: number) => {
   for (const part of document.querySelectorAll("main, body > footer")) {
     const found = first(part, line);
@@ -102,46 +67,9 @@ const first = (el: Element, line: number): Element | null => {
   }
   return null;
 };
-// A figure changes the page by script, so the change is met in the same task, before the page is laid out for the
-// next frame. (A scroll from a ResizeObserver callback also lands before the paint, but the browser has by then
-// counted the move as a layout shift.) Only a change in a figure above the anchor, or above the held element or
-// holding it, can move it; changes below are let be without measuring anything.
-const changed = new MutationObserver((records) => {
-  const ref = pinned ?? anchor;
-  if (!ref) return;
-  for (const r of records) {
-    const fig = (r.target instanceof Element ? r.target : r.target.parentElement)?.closest("[data-fig]");
-    if (fig && fig !== ref && (fig.contains(ref) || fig.compareDocumentPosition(ref) & Node.DOCUMENT_POSITION_FOLLOWING)) {
-      if (pinned) settle?.();
-      else keep();
-      return;
-    }
-  }
-});
-// Anything else that changes size (a font arriving, a new window width) is met before the paint all the same.
-const watch = new ResizeObserver(keep);
-watch.observe(document.body);
-for (const el of document.querySelectorAll("[data-fig], [data-chapter]")) {
-  watch.observe(el);
-  if (el.hasAttribute("data-fig")) changed.observe(el, { subtree: true, childList: true, attributes: true, characterData: true });
-}
-let picking = 0;
-addEventListener(
-  "scroll",
-  () =>
-    (picking ||= requestAnimationFrame(() => {
-      picking = 0;
-      keep();
-      pick();
-    })),
-  { passive: true },
-);
-
-// Holding one element at a set place in the window while the figures around it start: the target of a link to a part
-// of the page (/#ledger), and on a reload or a return to the page, the block the reader was reading. The browser
-// places a target inside a reveal by its box mid-reveal, 26 px low, and a figure's live timings can still change its
-// height by a line. So until the reader scrolls, every change of size is met in the same frame, before
-// it is painted, by a scroll that puts the element back. Then the anchor above takes over.
+// Holding one element at a set place in the window while the page loads: the target of a link to a part of the page
+// (/#ledger), and on a reload or a return to the page, the block the reader was reading. Until the reader scrolls,
+// a change of size puts the element back before it is painted. Then the browser's anchoring takes over.
 let release: (() => void) | undefined;
 function hold(target: Element, want: () => number, untilLoad: boolean) {
   release?.();
@@ -156,8 +84,8 @@ function hold(target: Element, want: () => number, untilLoad: boolean) {
   const sizes = new ResizeObserver(place);
   sizes.observe(document.body);
   for (const el of document.querySelectorAll("[data-fig]")) sizes.observe(el);
-  // Until the page has loaded, the browser scrolls by itself again (to the target, by its box with a reveal's
-  // translation in it, or to the position it restores). Each frame until then starts by putting the element back.
+  // Until the page has loaded, the browser scrolls by itself again (to the target, or to the position it restores).
+  // Each frame until then starts by putting the element back.
   let loading = untilLoad;
   let held = true;
   const frame = () => {
@@ -185,7 +113,6 @@ function hold(target: Element, want: () => number, untilLoad: boolean) {
     removeEventListener("scroll", moved);
     settle = release = undefined;
     pinned = null;
-    pick();
   };
   release = end;
   for (const t of inputs) addEventListener(t, end, { capture: true, passive: true });
@@ -249,14 +176,10 @@ if (entry !== null) {
   addEventListener("pagehide", () => {
     if (!entry) return;
     const list = blocks();
-    // The held element (a link's target), or the anchor; inside a figure, the figure.
-    const el = pinned ?? anchor;
+    // The held element (a link's target), or the block being read; inside a figure, the figure.
+    const el = pinned ?? under(pad());
     let i = el ? list.indexOf(el.closest("[data-fig]") ?? el) : -1;
     const named = i >= 0 && pinned?.id ? pinned : null;
-    if (i < 0) {
-      const found = under(pad());
-      i = found ? list.indexOf(found) : -1;
-    }
     // A figure mostly scrolled past (the line in its lower half): the block after it is what is being read. The figure
     // is drawn again on the return, maybe to another height before its script has run, which would move that block.
     const fig = list[i];
@@ -293,9 +216,7 @@ if (entry !== null) {
   else if (back) {
     // Not this page's list of blocks: back to the position, as the browser would have done.
     scrollTo({ top: back[4], behavior: "instant" });
-    pick();
   } else if (landing) hold(landing, fragment(landing), loading);
-  else pick();
 }
 // A link to another part of the page: the browser jumps to the target, then the target is held like a landing.
 document.addEventListener("click", (e) => {
@@ -318,33 +239,30 @@ const shown = new IntersectionObserver(
 for (const el of document.querySelectorAll(".reveal, .fig")) shown.observe(el);
 
 // Marks the chapter being read in the header: the chapter whose box holds a line 42% of the way down the viewport.
-// The chapters are siblings in the page's flow, so at most one holds the line: the marked chapter is measured
-// first, and while it still holds the line the others are not measured at all.
+// The observer's root is that line (the window less 42% at the top and 58% at the bottom), so the browser reports
+// only when a chapter's edge crosses it; nothing runs on the scroll frames in between. The chapters are siblings in
+// the page's flow, so at most one holds the line (at a shared edge, the first).
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];
-const holds = (c: HTMLElement, line: number) => {
-  const box = c.getBoundingClientRect();
-  return box.top <= line && box.bottom > line;
-};
+const crossing = new Set<Element>();
 let current = "";
-let marked: HTMLElement | undefined;
-let queued = 0;
-const spy = () => {
-  queued = 0;
-  const line = innerHeight * 0.42;
-  if (marked && holds(marked, line)) return;
-  const hit = chapters.find((c) => holds(c, line));
-  const id = hit?.dataset.chapter ?? "";
-  marked = hit;
-  if (id === current) return;
-  current = id;
-  for (const a of spies) {
-    if (a.dataset.spy === id) a.setAttribute("aria-current", "true");
-    else a.removeAttribute("aria-current");
-  }
-};
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
-spy();
+const spy = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) crossing.add(e.target);
+      else crossing.delete(e.target);
+    }
+    const id = chapters.find((c) => crossing.has(c))?.dataset.chapter ?? "";
+    if (id === current) return;
+    current = id;
+    for (const a of spies) {
+      if (a.dataset.spy === id) a.setAttribute("aria-current", "true");
+      else a.removeAttribute("aria-current");
+    }
+  },
+  { rootMargin: "-42% 0px -58% 0px" },
+);
+for (const c of chapters) spy.observe(c);
 
 // Copy buttons: the text to copy is the data-copy attribute.
 for (const b of document.querySelectorAll<HTMLButtonElement>("[data-copy]")) {

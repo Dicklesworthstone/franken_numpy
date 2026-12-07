@@ -1,45 +1,47 @@
-/* ---------- What it is: the method, in four steps ---------- */
-.method {
+/* ---------- What it is: the method as one strip of four steps ---------- */
+/* Four icons on one rail, each step in a few words and a link to the part of the page that shows it. On a phone,
+   two by two. */
+.strip {
   position: relative;
   display: grid;
-  gap: 0.8rem;
-  margin-top: clamp(2rem, 4vw, 2.8rem);
-  counter-reset: step;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem 1rem;
+  margin-top: clamp(1.8rem, 3.6vw, 2.6rem);
 }
-@media (min-width: 900px) {
-  .method {
+@media (min-width: 760px) {
+  .strip {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0;
   }
-  /* One rail through the four icons, as one loop. */
-  .method::before {
+  /* One rail through the four icons. */
+  .strip::before {
     content: "";
     position: absolute;
     top: 1.35rem;
     left: 1.35rem;
     right: calc(25% - 1.35rem);
     height: 1px;
-    background: linear-gradient(90deg, var(--accent), var(--ok) 40%, var(--proof, #c4a7ff) 75%, var(--warn));
+    background: linear-gradient(90deg, var(--accent), var(--ok) 40%, #c4a7ff 75%, var(--warn));
     opacity: 0.45;
   }
 }
-.method li {
-  position: relative;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  gap: 0.15rem 0.9rem;
+.strip a {
+  display: flex;
   align-items: center;
-  padding-right: 1.2rem;
+  gap: 0.8rem;
+  padding-right: 1rem;
+  color: inherit;
 }
-@media (min-width: 900px) {
-  .method li {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0;
+/* From 760 px each label sits under its icon, clear of the rail. */
+@media (min-width: 760px) {
+  .strip a {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.85rem;
   }
 }
 .m-icon {
-  grid-row: span 2;
+  flex: none;
   display: grid;
   place-items: center;
   width: 2.7rem;
@@ -49,86 +51,53 @@
   background: var(--raise);
   color: var(--accent);
   box-shadow: 0 0 0 5px var(--ink);
+  transition:
+    border-color 0.25s,
+    transform 0.4s var(--ease);
 }
-.method li:nth-child(2) .m-icon {
+.strip li:nth-child(2) .m-icon {
   color: var(--ok);
 }
-.method li:nth-child(3) .m-icon {
+.strip li:nth-child(3) .m-icon {
   color: #c4a7ff;
 }
-.method li:nth-child(4) .m-icon {
+.strip li:nth-child(4) .m-icon {
   color: var(--warn);
 }
 .m-icon svg {
   width: 1.3rem;
   height: 1.3rem;
 }
-.m-num {
-  display: none;
-}
-.method b {
-  font-size: 1rem;
+.strip b {
+  font-size: 0.98rem;
   font-weight: 700;
+  line-height: 1.25;
   letter-spacing: -0.02em;
   color: #fff;
+  text-wrap: balance;
 }
-.method p {
-  font-size: 0.86rem;
-  line-height: 1.5;
-  color: var(--muted);
-  text-wrap: pretty;
-}
-@media (min-width: 900px) {
-  .m-icon {
-    grid-row: auto;
-    margin-bottom: 1rem;
-  }
-  .method b {
-    margin-bottom: 0.3rem;
-  }
-  .method p {
-    max-width: 17rem;
-  }
+.strip a:hover .m-icon {
+  border-color: currentColor;
+  transform: translateY(-2px);
 }
 
-/* ---------- What it is: six cards, one per chapter ---------- */
+/* ---------- What it is: six cards, one per chapter that proves it ---------- */
 .bento {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
-  margin-top: clamp(2.4rem, 5vw, 3.6rem);
+  margin-top: clamp(2rem, 4vw, 3rem);
 }
-/* Seven cards, the live one twice as wide: two columns, then three, then four, with no hole left
-   (dense flow moves a narrow card up into the gap a wide one leaves). */
+/* Six cards: two columns, then three. */
 @media (min-width: 680px) {
   .bento {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-auto-flow: dense;
-  }
-  .bento > .wide {
-    grid-column: span 2;
-  }
-  .bento > .wide .bento-art {
-    aspect-ratio: 4.05 / 1;
   }
 }
 @media (min-width: 1060px) {
   .bento {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 1.2rem;
-  }
-}
-@media (min-width: 1060px) and (max-width: 1379px) {
-  .bento > .wide3 {
-    grid-column: span 2;
-  }
-  .bento > .wide3 .bento-art {
-    aspect-ratio: 4.05 / 1;
-  }
-}
-@media (min-width: 1380px) {
-  .bento {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 .bento > li {
@@ -317,6 +286,14 @@
 .bento-art .a-dim {
   fill: rgb(143 161 184 / 0.32);
 }
+/* NumPy's own objects, which the import binds by identity: answered all the same, in NumPy's second blue. */
+.bento-art .a-own {
+  fill: #6f95ff;
+  opacity: 0.85;
+}
+.bento-art .a-own-t {
+  fill: #9fb6ff;
+}
 .bento-art .a-accent-t {
   fill: var(--art);
 }
@@ -427,360 +404,262 @@
   fill: #ffd9c2;
 }
 
-/* ---------- What changes for you: the jobs ---------- */
+/* ---------- What changes for you: every job in one grid ---------- */
 .jobs-sec {
   background: radial-gradient(60rem 30rem at 85% 10%, rgb(92 200 242 / 0.05), transparent 70%);
 }
-.jobfig {
-  display: grid;
+/* A row per job: its name and the call it is about, NumPy's side, FrankenNumPy's side and the gain. On a phone the
+   name and the gain share the row's first line and the two sides run under them, each with its name; from 640 px the
+   two sides sit side by side; from 1000 px each job is one line of four columns under the column heads. */
+.jobgrid {
+  --jg: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr) 10rem;
   margin-top: clamp(2rem, 4vw, 2.8rem);
 }
-.jobfig::before,
-.jobfig::after {
+.jobgrid::before,
+.jobgrid::after {
   content: none;
 }
-.job-rail {
-  min-width: 0;
-  border-bottom: 1px solid var(--line);
+.jg-cols {
+  display: none;
 }
-.job-list {
-  display: flex;
-  overflow: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-3) transparent;
+.jg-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "name gain"
+    "np np"
+    "fnp fnp";
+  align-items: center;
+  gap: 0.4rem 0.8rem;
+  padding: 0.85rem var(--inset) 0.9rem;
+  scroll-margin-top: 6rem;
 }
-.job-list a {
-  display: flex;
+.jg-row + .jg-row {
+  border-top: 1px solid var(--line);
+}
+/* A link to one job (/#job-3) lands on its row and lights it. */
+.jg-row:target {
+  background: linear-gradient(90deg, rgb(92 200 242 / 0.09), transparent 70%);
+}
+.jg-name {
+  grid-area: name;
+  display: grid;
+  grid-template-columns: 1.6rem minmax(0, 1fr);
   align-items: baseline;
-  gap: 0.6rem;
-  min-height: 2.75rem;
-  padding: 0.8rem 1rem;
-  border-bottom: 2px solid transparent;
-  white-space: nowrap;
-  color: var(--soft);
-  transition:
-    background-color 0.2s,
-    color 0.2s,
-    border-color 0.2s;
+  gap: 0.15rem 0.3rem;
+  align-self: start;
+  color: inherit;
 }
-.job-list a:hover {
-  color: #fff;
-  background: rgb(255 255 255 / 0.025);
-}
-.job-list .num {
-  font-size: 0.74rem;
+.jg-name .num {
+  grid-row: span 2;
+  font-size: 0.72rem;
   color: var(--faint);
 }
-.job-list b {
-  font-size: 0.9rem;
-  font-weight: 600;
-  letter-spacing: -0.012em;
-}
-.job-list small {
-  display: none;
-  font: 600 0.78rem var(--mono);
-  color: var(--accent);
-}
-.job-list [aria-current] {
-  border-bottom-color: var(--accent);
-  background: rgb(92 200 242 / 0.07);
+.jg-name b {
+  font-size: clamp(0.94rem, 1.3vw, 0.98rem);
+  font-weight: 650;
+  letter-spacing: -0.014em;
+  line-height: 1.3;
   color: #fff;
-}
-.job-list [aria-current] .num {
-  color: var(--accent);
-}
-.job-stage {
-  display: grid;
-  min-width: 0;
-  padding: clamp(1.3rem, 2.8vw, 2.4rem);
-}
-.job-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 0.8rem 2rem;
-}
-.job h3 {
-  max-width: 18em;
-  font-size: clamp(1.45rem, 2.5vw, 2.15rem);
-  font-weight: 800;
-  letter-spacing: -0.04em;
-  line-height: 1.1;
   text-wrap: balance;
-  color: #fff;
 }
-.job-big {
+.jg-name b svg {
+  display: inline-block;
+  width: 0.85rem;
+  height: 0.85rem;
+  margin-left: 0.3rem;
+  vertical-align: -0.1em;
+  color: var(--accent);
+  opacity: 0.55;
+  transition:
+    opacity 0.2s,
+    transform 0.35s var(--ease);
+}
+.jg-name:hover b svg,
+.jg-name:focus-visible b svg {
+  opacity: 1;
+  transform: translateX(0.2rem);
+}
+.jg-name small {
+  font: 500 0.74rem/1.4 var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.jg-name small code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+  color: var(--soft);
+}
+.jg-side {
+  display: grid;
+  grid-template-columns: 5.8rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 1.65rem;
+  font-size: 0.86rem;
+  line-height: 1.3;
+}
+.jg-side.s {
+  grid-template-columns: 5.8rem auto minmax(0, 1fr);
+}
+.jg-side.np {
+  grid-area: np;
+  color: var(--muted);
+}
+.jg-side.fnp {
+  grid-area: fnp;
+  color: var(--text);
+}
+.jg-who {
+  font: 500 0.64rem/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.jg-side.fnp .jg-who {
+  color: var(--accent);
+}
+/* A measured call's two times, as bars on the row's own linear scale: NumPy's is the full track. */
+.jg-bar {
+  display: block;
+  height: 0.62rem;
+  border-radius: 0.3rem;
+  background: rgb(255 255 255 / 0.035);
+  overflow: hidden;
+}
+.jg-bar i {
+  display: block;
+  width: var(--w);
+  height: 100%;
+  border-radius: 0.3rem;
+  background: repeating-linear-gradient(115deg, rgb(0 0 0 / 0.16) 0 2px, transparent 2px 8px), linear-gradient(90deg, #5b6a7d, var(--numpy));
+}
+.jg-side.fnp .jg-bar {
+  overflow: visible;
+}
+.jg-side.fnp .jg-bar i {
+  min-width: 4px;
+  background: linear-gradient(90deg, var(--accent), #9ee6ff);
+  box-shadow: 0 0 12px rgb(92 200 242 / 0.6);
+}
+.jg-t {
+  min-width: 4.6rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+.jg-side.fnp .jg-t {
+  color: var(--accent);
+}
+.jg-i {
+  display: grid;
+  place-items: center;
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 0.5rem;
+  background: rgb(255 255 255 / 0.04);
+  color: var(--faint);
+}
+.jg-i svg {
+  width: 1rem;
+  height: 1rem;
+}
+.jg-side.fnp .jg-i {
+  background: rgb(92 200 242 / 0.13);
+  color: var(--accent);
+}
+.jg-side.fnp .jg-s {
+  font-weight: 600;
+}
+.jg-gain {
+  grid-area: gain;
   display: grid;
   justify-items: end;
+  align-self: start;
   text-align: right;
 }
-.job-big b {
+.jg-gain b {
   font-family: var(--sans);
-  font-size: clamp(2rem, 3.6vw, 3rem);
-  font-weight: 700;
-  letter-spacing: -0.04em;
-  line-height: 1;
+  font-size: clamp(1.35rem, 2.2vw, 1.7rem);
+  font-weight: 750;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
   background: linear-gradient(100deg, #9ee6ff, var(--accent) 50%, var(--accent-2));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
+  white-space: nowrap;
 }
-.job-big span {
-  margin-top: 0.35rem;
-  font: 500 0.76rem/1.3 var(--mono);
+.jg-gain small {
+  max-width: 7rem;
+  margin-top: 0.2rem;
+  font: 500 0.62rem/1.3 var(--mono);
   color: var(--muted);
 }
-@media (max-width: 759px) {
-  /* On a phone the number sits under the title, not adrift at the right. */
-  .job-top {
-    flex-direction: column;
-    align-items: flex-start;
+@media (min-width: 640px) {
+  .jg-row {
+    grid-template-areas:
+      "name gain"
+      "np fnp";
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0.55rem 1.6rem;
+    padding-block: 1rem 1.05rem;
   }
-  .job-big {
-    justify-items: start;
-    text-align: left;
+  .jg-gain small {
+    max-width: none;
+    font-size: 0.68rem;
   }
-}
-.ba {
-  display: grid;
-  gap: 0.8rem;
-  margin-top: 1.5rem;
-}
-@media (min-width: 760px) {
-  .ba {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .jg-side,
+  .jg-side.s {
+    grid-template-columns: auto minmax(0, 1fr) auto;
   }
-}
-.ba > div {
-  padding: 1.05rem 1.2rem 1.2rem;
-  border: 1px solid var(--line);
-  border-radius: 1rem;
-  background: rgb(255 255 255 / 0.015);
-}
-.ba .after {
-  border-color: rgb(92 200 242 / 0.35);
-  background: linear-gradient(180deg, rgb(92 200 242 / 0.08), rgb(92 200 242 / 0.02));
-}
-.ba .micro {
-  color: var(--faint);
-}
-.ba .after .micro {
-  color: var(--accent);
-}
-.ba p:not(.micro) {
-  margin-top: 0.45rem;
-  font-size: 0.97rem;
-  line-height: 1.58;
-  color: var(--soft);
-  text-wrap: pretty;
-}
-.ba .after p:not(.micro) {
-  color: var(--text);
-}
-.job-show {
-  margin-top: 1.1rem;
-}
-/* Two timings on one linear scale: the short bar is the point. */
-.race {
-  display: grid;
-  gap: 0.55rem;
-  padding: 1rem 1.15rem;
-  border: 1px solid var(--line);
-  border-radius: 1rem;
-  background: rgb(0 0 0 / 0.22);
-}
-.lane {
-  display: grid;
-  grid-template-columns: 7.5rem minmax(0, 1fr) 5rem;
-  align-items: center;
-  gap: 0.9rem;
-  font-size: 0.84rem;
-  color: var(--muted);
-}
-.lane i {
-  display: block;
-  width: var(--w);
-  height: 0.85rem;
-  border-radius: 0.3rem;
-  background: repeating-linear-gradient(115deg, rgb(0 0 0 / 0.14) 0 2px, transparent 2px 9px), linear-gradient(90deg, #5b6a7d, var(--numpy));
-}
-.lane.fnp {
-  color: var(--text);
-}
-.lane.fnp i {
-  min-width: 4px;
-  background: linear-gradient(90deg, var(--accent), #9ee6ff);
-  box-shadow: 0 0 14px rgb(92 200 242 / 0.55);
-}
-.lane b {
-  font-size: 0.86rem;
-  font-weight: 600;
-  text-align: right;
-  color: var(--soft);
-}
-.lane.fnp b {
-  color: var(--accent);
-}
-@media (max-width: 560px) {
-  .lane {
-    grid-template-columns: 6rem minmax(0, 1fr) 4.4rem;
-    gap: 0.6rem;
-  }
-}
-pre.job-code {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: 0.8rem;
-  line-height: 1.65;
-}
-pre.job-code .bad {
-  color: #fda4af;
-}
-pre.job-code .good {
-  color: #86efac;
-}
-.meter {
-  height: 0.7rem;
-  margin-top: 0.9rem;
-  border-radius: 99rem;
-  background: rgb(251 191 36 / 0.35);
-  overflow: hidden;
-}
-.meter i {
-  display: block;
-  width: var(--w);
-  height: 100%;
-  background: linear-gradient(90deg, var(--ok), #86efac);
-}
-.meter-cap {
-  margin-top: 0.5rem;
-  font-size: 0.82rem;
-  color: var(--muted);
-}
-.meter-cap b {
-  color: #fff;
-  font-weight: 600;
-}
-.ledger-bar {
-  display: flex;
-  gap: 3px;
-  height: 2.2rem;
-}
-.ledger-bar i {
-  display: grid;
-  place-items: center;
-  border-radius: 0.45rem;
-  font: 700 0.86rem var(--mono);
-  font-style: normal;
-  color: #0b0717;
-}
-.ledger-bar .lb-h,
-.ledger-key .lb-h {
-  --k: #fb7185;
-}
-.ledger-bar .lb-r,
-.ledger-key .lb-r {
-  --k: #c4a7ff;
-}
-.ledger-bar .lb-u,
-.ledger-key .lb-u {
-  --k: #fbbf24;
-}
-.ledger-bar i {
-  background: var(--k);
-}
-.ledger-key {
-  margin-top: 0.7rem;
-}
-.ledger-key li::before {
-  background: var(--k);
-}
-.job .more {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  margin-top: 1.2rem;
-  font-size: 0.88rem;
-  font-weight: 600;
-  color: var(--accent);
-}
-.job .more svg {
-  width: 0.95rem;
-  height: 0.95rem;
-}
-.job-nav {
-  display: flex;
-  align-items: center;
-  gap: 0.9rem;
-  margin-top: 1.6rem;
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-.job-nav svg {
-  width: 1rem;
-  height: 1rem;
-}
-html:not(.js) .job + .job {
-  margin-top: 2.6rem;
-  padding-top: 2.6rem;
-  border-top: 1px solid var(--line);
-}
-html:not(.js) .job-nav,
-html:not(.js) .job-rail {
-  display: none;
-}
-/* Only the open job takes room. */
-.js .job:not(.on) {
-  display: none;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .js .job.on {
-    animation: job-in 0.45s var(--ease);
-  }
-}
-@keyframes job-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
+  .jg-side.s {
+    grid-template-columns: auto auto minmax(0, 1fr);
   }
 }
 @media (min-width: 1000px) {
-  .jobfig {
-    grid-template-columns: 22rem minmax(0, 1fr);
+  .jg-cols {
+    display: grid;
+    grid-template-columns: var(--jg);
+    gap: 1.6rem;
+    padding: 1rem var(--inset) 0.75rem;
+    border-bottom: 1px solid var(--line);
+    font: 500 0.68rem/1.4 var(--mono);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--faint);
   }
-  .job-rail {
-    border-bottom: 0;
-    border-right: 1px solid var(--line);
+  .jg-cols span:nth-child(3) {
+    color: var(--accent);
   }
-  .job-list {
-    flex-direction: column;
-    height: 100%;
+  .jg-cols span:last-child {
+    text-align: right;
   }
-  .job-list li {
-    flex: 1;
+  .jg-row {
+    grid-template-columns: var(--jg);
+    grid-template-areas: "name np fnp gain";
+    gap: 1.6rem;
+    padding-block: 0.85rem;
   }
-  .job-list li + li {
-    border-top: 1px solid var(--line);
+  .jg-gain {
+    align-self: center;
   }
-  .job-list a {
-    height: 100%;
-    align-items: center;
-    border-bottom: 0;
-    border-left: 2px solid transparent;
-    white-space: normal;
+  /* The column heads name the sides here; the names stay for screen readers. */
+  .jg-who {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
-  .job-list b {
-    flex: 1;
+  .jg-side,
+  .jg-side.s {
+    grid-template-columns: minmax(0, 1fr) auto;
   }
-  .job-list small {
-    display: block;
-  }
-  .job-list [aria-current] {
-    border-left-color: var(--accent);
-  }
-  .job-stage {
-    grid-template-rows: 1fr auto;
+  .jg-side.s {
+    grid-template-columns: auto minmax(0, 1fr);
   }
 }

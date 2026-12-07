@@ -8,7 +8,7 @@ const KIND: Record<Kind, string> = { live: "Runs in your browser", data: "Measur
  * Where the numbers in a figure come from. Every figure names its sources, so that
  * nothing on the page is a mock-up of the engine or a number without a file behind it.
  */
-export type Source = "ndarray" | "dtype" | "random" | "io" | "linalg" | "ufunc" | "numpy" | "scorecard" | "lossmap" | "dropin" | "ledger" | "tree" | "readme" | "ci";
+export type Source = "ndarray" | "dtype" | "random" | "io" | "linalg" | "ufunc" | "numpy" | "scorecard" | "dropin" | "ledger" | "tree" | "readme" | "ci";
 const SOURCE: Record<Source, [string, string]> = {
   ndarray: ["fnp-ndarray", "the Stride Calculus Engine crate, unchanged, compiled to WebAssembly and run in this tab"],
   dtype: ["fnp-dtype", "the dtype and promotion crate, unchanged, compiled to WebAssembly and run in this tab"],
@@ -18,7 +18,6 @@ const SOURCE: Record<Source, [string, string]> = {
   ufunc: ["fnp-ufunc", "the array-engine crate, unchanged, compiled to WebAssembly and run in this tab"],
   numpy: ["NumPy 2.4.3", "NumPy's own answers, recorded from NumPy 2.4.3 on Linux x86-64 by src/oracle/capture.py and shipped with this page"],
   scorecard: ["perf scorecard", "artifacts/perf-scorecard-2026-10-08.json: both libraries timed in one process, with an A/A null"],
-  lossmap: ["loss map", "artifacts/loss-map-2026-10-08-*.json: every function FrankenNumPy implements, timed against NumPy"],
   dropin: ["drop-in run", "artifacts/dropin-numpy-suite-2026-10-08.json: NumPy's own test suite with fnp_python swapped in"],
   ledger: ["DIVERGENCES.md", "docs/DIVERGENCES.md, the project's only divergence ledger, read when this page was built"],
   tree: ["source tree", "counted from crates/ in the repository when this page was built"],
@@ -83,37 +82,23 @@ export interface Chapter {
 }
 
 /**
- * A number that rolls up to its value once, the hero's `.odo` in a shorter form for the opener tiles: each digit is an
- * `<i>`, a column of 0–9 that CSS slides to the digit (home.css `.odo-t`), so only a transform moves and nothing is laid
- * out again; each run of other characters is a `<b>`. The digits are drawn by CSS, so the text a reader copies or a
- * screen reader reads is the plain number beside them. Spaces are no-break spaces, which a box keeps. A value with
- * no digits, or with a raised power, keeps its plain form.
- */
-export const odo = (text: string) =>
-  text.includes("^") || !/\d/.test(text)
-    ? powers(escape(text))
-    : `<span class="odo-t" aria-hidden="true">${text
-        .match(/\d|\D+/g)!
-        .map((p) => (/\d/.test(p) ? `<i style="--d:${p}"></i>` : `<b>${escape(p).replaceAll(" ", "&nbsp;")}</b>`))
-        .join("")}</span><span class="sr">${escape(text)}</span>`;
-
-/**
  * A chapter's opener: its number, title and thesis, its picture (on the right from 1000 px, under the tiles below
- * that), and three tiles, one per section, each the number that section stands on, rolling up the first time the
- * tiles are seen (home.css). The chapter's number stands large behind the picture.
+ * that), and three tiles, one per section, each the number that section stands on. The chapter's number stands large
+ * behind the picture. The whole opener reveals as one block, as it did before it had a picture. (The tiles' numbers do
+ * not roll up: an animation that starts as a block scrolls into view costs the frames it starts in.)
  */
 export const chapterOpen = (c: Chapter) => `
 <div class="chapter" data-chapter="${c.id}" style="--chapter:${c.colour}">
-<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap op-grid${c.art ? "" : " bare"}" id="${c.id}">
-<div class="op-copy reveal"><p class="kick"><span class="joint on" aria-hidden="true"></span><span class="num">${c.number}</span>${escape(c.label)}</p>
+<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap" id="${c.id}"><div class="op-grid reveal">
+<div class="op-copy"><p class="kick"><span class="joint on" aria-hidden="true"></span><span class="num">${c.number}</span>${escape(c.label)}</p>
 <h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p></div>
-${c.art ? `<div class="op-side reveal" data-num="${c.number}">${c.art}</div>` : ""}
-<ul class="opener-facts reveal">${c.sections
+${c.art ? `<div class="op-side" data-num="${c.number}">${c.art}</div>` : ""}
+<ul class="opener-facts">${c.sections
   .map(
     ([id, label, value, caption]) =>
-      `<li><a href="#${id}"><span class="of-name">${escape(label)}${icon("down")}</span><b>${odo(value)}</b><span class="of-cap">${copy(caption)}</span></a></li>`,
+      `<li><a href="#${id}"><span class="of-name">${escape(label)}${icon("down")}</span><b>${powers(escape(value))}</b><span class="of-cap">${copy(caption)}</span></a></li>`,
   )
-  .join("")}</ul></div></section>`;
+  .join("")}</ul></div></div></section>`;
 export const chapterClose = "</div>";
 
 export function section(o: {

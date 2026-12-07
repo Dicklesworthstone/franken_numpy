@@ -3,29 +3,35 @@ import { best, perf, wholeJobs } from "../data";
 import { docHref } from "../docs";
 import { blob } from "../layout";
 import { lanesHtml as raceLanes, saidHtml as raceSaid } from "../figures/race";
-import { bars } from "../figures/scorecard";
+import { bars, familyColours, multiples, saved, top } from "../figures/scorecard";
 import { speedArt } from "../openers";
 import { chapterClose, chapterOpen, embed, figure, grouped, mark, section, seg, type Chapter } from "../parts";
 
 /**
  * The three end-to-end jobs of docs/PERF_RELEASE_READINESS_SCORECARD.md: the name the page gives each, its chain of
- * calls, the words that run in the scorecard's workload name, and how to say its data from the smallest and largest
- * size. The ratios and sizes are read from the scorecard (`wholeJobs`); the build stops if a job is not there.
+ * calls, the words that run in the scorecard's workload name, and its data's dtype and unit. The ratios and sizes are
+ * read from the scorecard (`wholeJobs`); the build stops if a job is not there.
  */
-const jobs: [name: string, steps: string[], data: string, low: number, high: number][] = (
+const jobs = (
   [
-    ["Rolling-load saturation", ["convolve", "maximum.accumulate", "ptp"], "rolling-load saturation", (a: string, b: string) => `int64 counts, ${a} to ${b}`],
-    ["Dynamic-range audit", ["frexp", "bincount", "ldexp"], "dynamic-range audit", (a: string, b: string) => `float16 samples, ${a} to ${b}`],
-    ["Critical-access exposure", ["matmul", "max / argmax", "ptp"], "critical-access exposure", (a: string, b: string) => `int64, ${a} to ${b} accounts`],
+    ["Rolling-load saturation", ["convolve", "maximum.accumulate", "ptp"], "rolling-load saturation", "int64", "counts"],
+    ["Dynamic-range audit", ["frexp", "bincount", "ldexp"], "dynamic-range audit", "float16", "samples"],
+    ["Critical-access exposure", ["matmul", "max / argmax", "ptp"], "critical-access exposure", "int64", "accounts"],
   ] as const
-).map(([name, steps, key, data]) => {
+).map(([name, steps, key, dtype, unit]) => {
   const job = wholeJobs.jobs.find((j) => j.workload.includes(key));
   if (!job) throw Error(`docs/PERF_RELEASE_READINESS_SCORECARD.md has no whole job "${key}"`);
-  return [name, [...steps], data(job.sizes[0]!, job.sizes.at(-1)!), Math.min(...job.ratios), Math.max(...job.ratios)];
+  return { name, steps: [...steps], dtype, unit, sizes: job.sizes, low: Math.min(...job.ratios), high: Math.max(...job.ratios) };
 });
-const jobRange = `${Math.min(...jobs.map((j) => j[3]))}–${Math.max(...jobs.map((j) => j[4]))}×`;
+/** How many sizes each whole job was timed at, when it is the same for all three. */
+const sizesEach = new Set(jobs.map((j) => j.sizes.length)).size === 1 ? jobs[0]!.sizes.length : 0;
+const jobRange = `${Math.min(...jobs.map((j) => j.low))}–${Math.max(...jobs.map((j) => j.high))}×`;
 /** The scorecard's wins: operations at least 10% faster than NumPy's own function. */
 const wins = perf.cells.filter((c) => c.speedup >= 1.1);
+/** The bars the scorecard shows big, before "Show all". */
+const TOP = 8;
+/** Each family's colour, in the order the scorecard lists its families, ties included, so a family's colour never moves. */
+const colours = familyColours([...new Set(perf.cells.map((c) => c.group))]);
 /** A float64 race as a reader's browser typically runs it, in milliseconds: fnp-ufunc's lane, then the browser's. */
 const typicalRace: [number, number, string] = [21.4, 66.2, "float64"];
 
@@ -36,7 +42,7 @@ export const speed: Chapter = {
   short: "Speed",
   colour: "#fbbf24",
   title: `Up to *${Math.round(best.speedup)}× faster*. Same answers.`,
-  thesis: "float16, integer matmul, strings and set membership get purpose-built Rust kernels, each timed against NumPy’s own function on the same operands.",
+  thesis: "Purpose-built Rust kernels for float16, integer matmul, strings and sets, each timed against NumPy’s own function.",
   sections: [
     ["scorecard", "The scorecard", `${Math.round(best.speedup)}×`, `faster at best; ${wins.length} operations beat NumPy’s own function`],
     ["race", "In your tab", "1,048,576", "floats sorted twice, live: by fnp-ufunc and by your browser"],
@@ -58,7 +64,6 @@ export function renderSpeed(urls: Urls) {
       id: "scorecard",
       eyebrow: "Measured against NumPy",
       title: `${wins.length} operations, *timed head to head*.`,
-      kicker: `Each Rust kernel is timed against NumPy’s own function in the same process, on the same operands, once the two outputs are checked equal. The widest margin is ${Math.round(best.speedup)}×, on \`${best.cell.split(" ")[0]}\`.`,
       more: ["Benchmark method", docHref("benchmark-methodology")],
       body: figure({
         name: "scorecard",
@@ -66,12 +71,8 @@ export function renderSpeed(urls: Urls) {
         hint: "Hover any bar for both stopwatches.",
         kind: "data",
         source: ["scorecard"],
-        body: `<div class="controls">${seg(
-          "group",
-          "Family",
-          [["all", "All"], ...[...new Set(wins.map((c) => c.group))].map((g) => [g, g] as [string, string])],
-          "all",
-        )}</div><div class="scorecard" data-bars>${mark(bars(wins, "all"), "data-js")}</div>${embed("scorecard", wins)}`,
+        // All of it is written here; the figure's script only adds the tooltips, and "Show all" opens on a click.
+        body: `<div class="scorecard sc-big">${top(wins, TOP, colours)}</div>${saved(best)}${multiples(wins, colours)}<details class="sc-all"><summary>Show all ${wins.length}, by family</summary><div class="scorecard">${bars(wins, colours)}</div></details>${embed("scorecard", wins)}`,
         caption: "Same process, same operands, outputs checked equal before timing.",
         chips: [`${perf.rounds} interleaved rounds`, "A/A null", `NumPy ${perf.numpy}`, perf.date],
         how: `${perf.rounds} interleaved rounds per cell${fewer}, the order reversed every other round, beside a NumPy-against-NumPy null. Speedup is the inverse of the median per-round ratio of FrankenNumPy’s time to NumPy’s, so it can sit slightly off the quotient of the two times in a bar’s tip. Host ${perf.host} (AMD Threadripper PRO 5975WX, 64 logical CPUs), NumPy ${perf.numpy}, fnp_python built with \`--profile release-perf\`, default thread pools, ${perf.date}. NumPy’s arm is asserted at run time to be NumPy’s own function. Data: [\`artifacts/perf-scorecard-2026-10-08.json\`](${blob("artifacts/perf-scorecard-2026-10-08.json")}), each row with a dated entry in the [measurement log](${blob("docs/NEGATIVE_EVIDENCE.md")}).`,
@@ -81,8 +82,7 @@ export function renderSpeed(urls: Urls) {
       id: "race",
       eyebrow: "In your tab",
       title: "Race it, *right here*.",
-      kicker:
-        "fnp-ufunc’s sort, compiled to WebAssembly, against your browser’s own sort: a million values each, timed live on your machine.",
+      kicker: "A million values, sorted live on your machine.",
       more: ["Performance", docHref("performance")],
       body: figure({
         name: "race",
@@ -112,15 +112,25 @@ export function renderSpeed(urls: Urls) {
       id: "jobs",
       eyebrow: "Whole jobs",
       title: "Three pipelines, *start to finish*.",
-      kicker: `Real pipelines, each a chain of calls on realistic data, timed end to end against the same chain in NumPy: ${jobRange} faster, with every output matching NumPy’s byte for byte.`,
       more: ["The release scorecard", docHref("performance")],
-      body: `<ol class="jobs reveal">${jobs
-        .map(
-          ([name, steps, data, low, high]) =>
-            `<li><p class="micro">${data}</p><b>${name}</b><p class="steps">${steps.map((s) => `<code>${s}</code>`).join('<span aria-hidden="true">→</span>')}</p><p class="range"><span class="num">${low.toFixed(2)}–${high.toFixed(2)}×</span> faster than NumPy</p><span class="job-bar" style="--lo:${(low / 5) * 100}%;--hi:${(high / 5) * 100}%" aria-hidden="true"><i></i></span><span class="scale" aria-hidden="true"><span style="left:20%">NumPy, 1×</span><span style="left:100%">5×</span></span></li>`,
-        )
-        .join("")}</ol>
-<p class="jobs-aside reveal">Release-perf build, four threads, ${wholeJobs.date}. Each job was timed at several sizes against the same chain of calls in NumPy, with a NumPy-against-NumPy null for each.</p>`,
+      // A diagram of each whole job, its data flowing through its chain of calls to its speedup; nothing in it runs.
+      body: figure({
+        name: "pipelines",
+        result: `*${jobRange}* faster on *${jobs.length}* whole pipelines, every output byte-identical`,
+        hint: "Follow the data down each chain.",
+        kind: "data",
+        body: `<div class="pipes"><p class="pipes-big"><b class="num">${jobRange}</b><span>faster, end to end</span><small>every output byte-identical to NumPy’s</small></p><ol class="pipes-list">${jobs
+          .map(
+            (j) =>
+              `<li><p class="pj-top"><b>${j.name}</b><span class="pj-size">${j.dtype} · ${j.sizes[0]}–${j.sizes.at(-1)} ${j.unit}</span></p><p class="pj-steps"><span class="pj-end" aria-hidden="true"></span>${j.steps
+                .map((s) => `<code>${s}</code>`)
+                .join('<span class="pj-arrow" aria-hidden="true"></span>')}<span class="pj-arrow" aria-hidden="true"></span><span class="pj-out">${j.low.toFixed(2)}–${j.high.toFixed(2)}×</span></p><span class="pj-scale" aria-hidden="true"><span class="pj-bar" style="--lo:${((j.low - 1) / 4) * 100}%;--hi:${((j.high - 1) / 4) * 100}%"><i></i></span><span class="pj-ticks"><span>1×</span><span>5×</span></span></span></li>`,
+          )
+          .join("")}</ol></div>`,
+        caption: "Each chain timed end to end against the same chain in NumPy.",
+        chips: ["release-perf build", `${wholeJobs.threads} threads`, ...(sizesEach ? [`${sizesEach} sizes each`] : []), "NumPy-against-NumPy null", wholeJobs.date],
+        how: `From the release scorecard, [\`docs/PERF_RELEASE_READINESS_SCORECARD.md\`](${blob("docs/PERF_RELEASE_READINESS_SCORECARD.md")}), re-measured ${wholeJobs.date}: a release-perf build, each library held to ${wholeJobs.threads} threads, live NumPy in the same run, and a NumPy-against-NumPy and a FrankenNumPy-against-FrankenNumPy null at every size. Each ratio is NumPy’s median time over FrankenNumPy’s; the range is the lowest and highest over the sizes. Every output matched NumPy’s byte for byte.`,
+      }),
     }) +
     chapterClose
   );

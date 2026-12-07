@@ -304,57 +304,83 @@ html:not(.js) .gd + .gd {
   }
 }
 
-/* ---------- The divergence ledger ---------- */
-.ledger-sum {
+/* ---------- The divergence ledger: one card per kind ---------- */
+/* Three cards side by side from 1000 px, each its kind's colour, count and promise, then its rows: what NumPy does
+   and what FrankenNumPy does instead, each opening on a click to the row's full ledger entry. */
+.lcards {
   display: grid;
   gap: 0.9rem;
 }
-.ledger-why {
-  display: grid;
-  gap: 0.7rem 1.4rem;
-}
-@media (min-width: 800px) {
-  .ledger-why {
+@media (min-width: 1000px) {
+  .lcards {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
   }
 }
-.ledger-why li {
-  padding-left: 0.85rem;
-  border-left: 3px solid var(--k);
-  font-size: 0.86rem;
-  line-height: 1.5;
-  color: var(--muted);
+.lcard {
+  --tone: var(--k);
+  min-width: 0;
+  padding: 1rem 1rem 1.05rem;
+  border: 1px solid color-mix(in srgb, var(--k) 30%, var(--line));
+  border-top: 2px solid var(--k);
+  border-radius: 1.1rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--k) 8%, transparent), transparent 9rem), rgb(0 0 0 / 0.16);
 }
-.ledger-why b {
-  display: block;
-  margin-bottom: 0.15rem;
-  font-size: 0.92rem;
-  color: #fff;
-}
-.ledger-why .lb-h {
+.lcard.lb-h {
   --k: #fb7185;
 }
-.ledger-why .lb-r {
+.lcard.lb-r {
   --k: #c4a7ff;
 }
-.ledger-why .lb-u {
+.lcard.lb-u {
   --k: #fbbf24;
+}
+.lc-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.lc-i {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.65rem;
+  background: color-mix(in srgb, var(--k) 16%, transparent);
+  color: var(--k);
+}
+.lc-i svg {
+  width: 1.1rem;
+  height: 1.1rem;
+}
+.lc-head b {
+  flex: 1;
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.lc-n {
+  font-size: 1.7rem;
+  font-weight: 700;
+  line-height: 1;
+  color: #fff;
+}
+.lc-promise {
+  margin: 0.55rem 0 0.85rem;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--soft);
 }
 .ledger {
   display: grid;
-  gap: 0.5rem;
+  gap: 0.45rem;
 }
 .ledger .row {
-  border: 1px solid var(--line-2);
-  border-radius: 0.95rem;
-  background: rgb(0 0 0 / 0.2);
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.22);
   transition: border-color 0.2s;
-}
-.ledger .row.own {
-  --tone: var(--chapter);
-}
-.ledger .row.up {
-  --tone: var(--warn);
 }
 .ledger .row:hover,
 .ledger .row[open] {
@@ -362,13 +388,34 @@ html:not(.js) .gd + .gd {
 }
 .ledger summary {
   display: grid;
-  grid-template-columns: minmax(0, auto) auto;
-  gap: 0.35rem 0.9rem;
-  align-items: center;
-  padding: 0.85rem 1rem 0.85rem 2.2rem;
+  gap: 0.3rem;
+  padding: 0.65rem 0.85rem 0.7rem 1.9rem;
   position: relative;
   cursor: pointer;
   list-style: none;
+}
+/* Each side's name runs in front of its words, which wrap under it: the cards are narrow. */
+.lc-np,
+.lc-fnp {
+  font-size: 0.84rem;
+  line-height: 1.45;
+}
+.lc-np {
+  color: var(--muted);
+}
+.lc-fnp {
+  font-weight: 600;
+  color: #fff;
+}
+.lc-who {
+  margin-right: 0.2rem;
+  font: 500 0.62rem/1 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.lc-fnp .lc-who {
+  color: var(--ok);
 }
 .ledger summary::-webkit-details-marker {
   display: none;
@@ -376,8 +423,8 @@ html:not(.js) .gd + .gd {
 .ledger summary::before {
   content: "";
   position: absolute;
-  left: 1rem;
-  top: 1.25rem;
+  left: 0.85rem;
+  top: 0.95rem;
   width: 0.45rem;
   height: 0.45rem;
   border: solid var(--muted);
@@ -391,38 +438,21 @@ html:not(.js) .gd + .gd {
 .ledger summary code {
   background: none;
   padding: 0;
-  font-size: 0.8rem;
+  font-size: 0.7rem;
   font-weight: 600;
-  color: color-mix(in srgb, var(--tone) 60%, #fff);
+  color: color-mix(in srgb, var(--tone) 62%, #fff);
   overflow-wrap: anywhere;
 }
-.ledger .disp {
-  justify-self: end;
-  padding: 0.15rem 0.6rem;
-  border: 1px solid color-mix(in srgb, var(--tone) 40%, transparent);
-  border-radius: 99rem;
-  background: color-mix(in srgb, var(--tone) 9%, transparent);
-  font-size: 0.74rem;
-  font-weight: 650;
-  white-space: nowrap;
-  color: color-mix(in srgb, var(--tone) 55%, #fff);
-}
-.ledger .what {
-  grid-column: 1 / -1;
-  font-size: 0.9rem;
-  line-height: 1.5;
-  color: var(--soft);
-}
+/* The row's full ledger entry, a label over each cell: the cards are narrow. */
 .ledger dl {
   display: grid;
-  grid-template-columns: 7.5rem minmax(0, 1fr);
-  gap: 0.6rem 1rem;
-  padding: 0.2rem 1rem 1.1rem 2.2rem;
-  font-size: 0.86rem;
-  line-height: 1.58;
+  gap: 0.1rem;
+  padding: 0.1rem 0.9rem 0.95rem 1.9rem;
+  font-size: 0.82rem;
+  line-height: 1.55;
 }
 .ledger dt {
-  font: 500 0.72rem/1.9 var(--mono);
+  font: 500 0.66rem/1.9 var(--mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--faint);
@@ -431,19 +461,21 @@ html:not(.js) .gd + .gd {
   color: var(--soft);
   overflow-wrap: anywhere;
 }
-@media (max-width: 560px) {
-  .ledger summary {
-    grid-template-columns: 1fr;
+.ledger dd + dt {
+  margin-top: 0.45rem;
+}
+/* On a phone the card and its rows give their words more of the width. */
+@media (max-width: 639px) {
+  .lcard {
+    padding: 0.85rem 0.7rem 0.8rem;
   }
-  .ledger .disp {
-    justify-self: start;
+  .ledger summary {
+    padding: 0.6rem 0.75rem 0.65rem 1.75rem;
+  }
+  .ledger summary::before {
+    left: 0.75rem;
   }
   .ledger dl {
-    grid-template-columns: 1fr;
-    gap: 0.15rem;
-    padding-left: 1rem;
-  }
-  .ledger dd + dt {
-    margin-top: 0.6rem;
+    padding-left: 1.75rem;
   }
 }

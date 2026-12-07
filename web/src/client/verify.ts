@@ -1,13 +1,14 @@
 /**
  * NumPy's answers that this page carries, re-derived by FrankenNumPy's own crates in the reader's tab and compared
- * with NumPy's bit for bit. Every expected answer comes from src/oracle/numpy.json, captured from NumPy on the CI
- * oracle when the page was built (build.ts writes it out as data files); every reply comes from the engine
- * (engine.ts `call`, in its worker). A check counts as the same only when the reply is exactly NumPy's answer: the
- * same 64 bits for every draw, the same dtype name, the same bytes of a file, the same bin counts and the same bits
- * of a mean, or the same verdict on a file.
+ * with NumPy's bit for bit. Every expected answer comes from src/oracle/numpy.json, recorded from NumPy by
+ * src/oracle/capture.py on the oracle host and shipped with the page (build.ts writes it out as data files); every
+ * reply comes from the engine (engine.ts `call`, in its worker). A check counts as the same only when the reply is
+ * exactly NumPy's answer: the same 64 bits for every draw, the same dtype name, the same bytes of a file, the same bin
+ * counts and the same bits of a mean, or the same verdict on a file.
  *
  * The list is the same at build time (home.ts counts it for the page's first frame) and in the tab (the hero's
- * console runs it). A figure takes `checks` and `runner`; WP5's "verify everything" grid uses the same two.
+ * console runs it). A figure takes `checks` and `runner`; the Exact chapter's "verify everything" grid
+ * (figures/verify.ts) uses the same two, and shows the hero's run through `lastRun` when that run has finished.
  *
  * Left out, and why:
  * - von Mises and Laplace draws: they call `cos` and `log`, which come from WebAssembly's math library here rather
@@ -199,15 +200,28 @@ export function count(list: readonly Check[]) {
   return { total: list.length, kinds };
 }
 
+/** The oracle's answers, fetched once per page: the hero's console and the verify figure share them. */
+const fetched = new Map<string, Promise<Oracle>>();
+
 /** Fetches the oracle's answers from the page's data files. */
-export async function oracle(src: Sources): Promise<Oracle> {
-  const get = async (url: string) => {
-    const r = await fetch(url);
-    if (!r.ok) throw Error(`${url}: ${r.status}`);
-    return r.json();
-  };
-  const [rng, npy, hostile, extra] = await Promise.all([get(src.rng), get(src.npy), get(src.hostile), get(src.extra)]);
-  return { rng, npy, hostile, numpy: extra.numpy, promotion: extra.promotion, hist: extra.hist };
+export function oracle(src: Sources): Promise<Oracle> {
+  const key = JSON.stringify(src);
+  let got = fetched.get(key);
+  if (!got) {
+    got = (async () => {
+      const get = async (url: string) => {
+        const r = await fetch(url);
+        if (!r.ok) throw Error(`${url}: ${r.status}`);
+        return r.json();
+      };
+      const [rng, npy, hostile, extra] = await Promise.all([get(src.rng), get(src.npy), get(src.hostile), get(src.extra)]);
+      return { rng, npy, hostile, numpy: extra.numpy, promotion: extra.promotion, hist: extra.hist };
+    })();
+    // A failed fetch is tried again by the next caller.
+    got.catch(() => fetched.delete(key));
+    fetched.set(key, got);
+  }
+  return got;
 }
 
 /* ---------- Running them ---------- */
@@ -232,6 +246,24 @@ export interface Result {
   same: boolean;
   reply: Reply;
 }
+/** A run that answered every check of its list: its tallies and every result, in the order they came. */
+export interface Finished {
+  progress: Progress;
+  results: Result[];
+}
+let finished: Finished | undefined;
+const listeners = new Set<(run: Finished) => void>();
+/**
+ * The page's latest finished run, from whichever runner finished it (the hero's console or the verify figure), so
+ * that a figure can show a run the page has already made instead of making it again. Undefined until one finishes.
+ */
+export const lastRun = () => finished;
+/** Calls `fn` each time a run finishes; returns the way to stop. */
+export function onRun(fn: (run: Finished) => void) {
+  listeners.add(fn);
+  return () => void listeners.delete(fn);
+}
+
 export interface Runner {
   readonly progress: Progress;
   /** Starts, or carries on after a pause. */
@@ -266,10 +298,17 @@ export function runner(list: readonly Check[], o: { chunk?: number; gap?: number
   };
   let p = zero();
   let next = 0;
+  // Every result of the run so far, for `lastRun` once it finishes.
+  let all: Result[] = [];
   // A restart makes any reply still on its way stale.
   let generation = 0;
   let busy = false;
   let timer = 0;
+  const publish = () => {
+    if (p.state !== "done" || all.length !== list.length) return;
+    finished = { progress: p, results: all };
+    for (const fn of listeners) fn(finished);
+  };
 
   /** The next group: light checks of one kind up to `chunk` distinct requests, or one heavy check. */
   const group = () => {
@@ -304,6 +343,7 @@ export function runner(list: readonly Check[], o: { chunk?: number; gap?: number
     if (!todo.length) {
       p.state = "done";
       o.onProgress(p, []);
+      publish();
       return;
     }
     busy = true;
@@ -345,9 +385,11 @@ export function runner(list: readonly Check[], o: { chunk?: number; gap?: number
       }
       return { check, same, reply: r };
     });
+    all.push(...results);
     next += todo.length;
     if (next >= list.length) p.state = "done";
     o.onProgress(p, results);
+    publish();
     schedule();
   }
 
@@ -373,6 +415,7 @@ export function runner(list: readonly Check[], o: { chunk?: number; gap?: number
       clearTimeout(timer);
       busy = false;
       next = 0;
+      all = [];
       p = zero();
       p.state = "running";
       o.onProgress(p, []);

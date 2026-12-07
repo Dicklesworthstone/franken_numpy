@@ -450,3 +450,360 @@ pre.code.call {
     gap: 0.3em;
   }
 }
+
+/* ---------- Verify everything ---------- */
+/* Every box here has its final size from the build: the total and each count sit in boxes as wide as their totals,
+   the status line has two lines' room, the readout three, and each canvas is its block's columns and rows times one
+   cell pitch, which only the figure's width sets. */
+.vf {
+  display: grid;
+  gap: 1.2rem;
+  min-width: 0;
+}
+.vf-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1.4rem;
+}
+.vf-total {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.vf-n {
+  display: inline-block;
+  text-align: right;
+  font-size: clamp(2.7rem, 6vw, 4.4rem);
+  font-weight: 780;
+  line-height: 1;
+  letter-spacing: -0.045em;
+  color: var(--ok);
+  text-shadow: 0 0 34px rgb(74 222 128 / 0.35);
+}
+.vf-of {
+  font-size: clamp(1.15rem, 2.2vw, 1.6rem);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--muted);
+}
+.vf-say {
+  flex: 1 1 15rem;
+  height: 2.9em;
+  overflow: hidden;
+  font-size: 0.92rem;
+  line-height: 1.45;
+  color: var(--soft);
+}
+.vf-say b.ok {
+  color: var(--ok);
+}
+.vf-say b.bad {
+  color: var(--refuse);
+}
+.vf-say .tm {
+  font: 500 0.82rem/1.45 var(--mono);
+  color: var(--muted);
+}
+.vf-again {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.4rem;
+  padding: 0.35rem 1rem 0.35rem 0.85rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 45%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--chapter) 8%, transparent);
+  font-size: 0.85rem;
+  font-weight: 650;
+  color: color-mix(in srgb, var(--chapter) 45%, #fff);
+  white-space: nowrap;
+  transition:
+    background-color 0.2s,
+    border-color 0.2s;
+}
+.vf-again:hover {
+  border-color: var(--chapter);
+  background: color-mix(in srgb, var(--chapter) 16%, transparent);
+}
+.vf-again svg {
+  width: 1rem;
+  height: 1rem;
+}
+/* One pitch for every block: the widest row (random streams beside promotion pairs) fills the figure. Below 640 px of
+   figure, the random streams fill it alone and the rest pair up under them. */
+.vf-groups {
+  container: vf / inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 1.1rem 1.25rem;
+}
+.vf-g {
+  --pitch: clamp(8px, (100cqi - 1.25rem - 2px) / 44, 22px);
+  display: grid;
+  gap: 0.45rem;
+  justify-items: start;
+}
+@container vf (width < 640px) {
+  .vf-g {
+    --pitch: calc((100cqi - 1.25rem - 2px) / 30);
+  }
+}
+.vf-gh {
+  display: grid;
+  gap: 0.1rem;
+  font: 600 0.68rem/1.35 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--soft);
+  white-space: nowrap;
+}
+.vf-gsub {
+  display: flex;
+  gap: 0.55rem;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--faint);
+}
+.vf-gn {
+  font-variant-numeric: tabular-nums;
+  color: var(--ok);
+}
+.vf-gn [data-gn] {
+  display: inline-block;
+  text-align: right;
+}
+.vf-cv {
+  display: block;
+  width: calc(var(--cols) * var(--pitch));
+  height: calc(var(--rows) * var(--pitch));
+  border-radius: 0.3rem;
+  cursor: crosshair;
+}
+.vf-cv:focus-visible {
+  outline: 2px solid var(--chapter);
+  outline-offset: 3px;
+}
+.vf-read {
+  display: grid;
+  align-content: start;
+  gap: 0.25rem;
+  height: 4.6rem;
+  overflow: hidden;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.25);
+}
+.vf-rk {
+  overflow: hidden;
+  font-size: 0.84rem;
+  line-height: 1.4;
+  color: var(--soft);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.vf-rk b.ok {
+  color: var(--ok);
+}
+.vf-rk b.bad {
+  color: var(--refuse);
+}
+.vf-rc {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  padding: 0;
+  background: none;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: #b9e8c9;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- One million draws, one fingerprint ---------- */
+/* Result first: on a phone the hashes lead, then the picture, then the controls and NumPy's lines. */
+.fp {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "side" "art" "ctl" "py";
+  gap: 1.3rem 2rem;
+  min-width: 0;
+}
+@media (min-width: 900px) {
+  .fp {
+    grid-template-columns: minmax(15rem, 25rem) minmax(0, 1fr);
+    grid-template-rows: auto auto 1fr;
+    grid-template-areas: "ctl ctl" "art side" "art py";
+    align-items: start;
+  }
+}
+.fp-ctl {
+  grid-area: ctl;
+}
+.fp-py {
+  grid-area: py;
+}
+.fp-art {
+  grid-area: art;
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+  max-width: 25rem;
+}
+.fp-pic {
+  aspect-ratio: 1;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: #0d0a1a;
+  box-shadow: 0 22px 60px -30px rgb(74 222 128 / 0.45);
+}
+.fp-pic canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.fp-hist {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 0.3rem;
+}
+.fp-hist canvas {
+  display: block;
+  width: 100%;
+  height: 3rem;
+}
+.fp-hist span {
+  font: 500 0.64rem/1.2 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--faint);
+}
+.fp-side {
+  grid-area: side;
+  display: grid;
+  align-content: start;
+  gap: 0.6rem;
+  min-width: 0;
+  transition: opacity 0.15s;
+}
+.fp[data-busy] .fp-side {
+  opacity: 0.55;
+}
+.fp-k {
+  font: 600 0.7rem/1.3 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.fp-h {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.25);
+}
+.fp-h.ours {
+  border-color: color-mix(in srgb, var(--chapter) 40%, transparent);
+  background: color-mix(in srgb, var(--chapter) 6%, rgb(0 0 0 / 0.25));
+}
+.fp-who {
+  font: 600 0.68rem/1.3 var(--mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.fp-who small {
+  font-size: inherit;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--faint);
+}
+/* Four groups of 16 digits: two to a line at every width. */
+.fp-hex {
+  display: block;
+  max-width: 34ch;
+  padding: 0;
+  background: none;
+  font: 500 clamp(0.74rem, 2.2vw, 0.98rem)/1.5 var(--mono);
+  color: #fff;
+}
+.fp-hex mark {
+  border-radius: 0.15rem;
+  background: rgb(251 113 133 / 0.45);
+  color: #fff;
+}
+.fp-v {
+  font-size: 0.92rem;
+  color: var(--soft);
+}
+.fp-v b {
+  margin-right: 0.35rem;
+  font-size: 1.1rem;
+  letter-spacing: -0.01em;
+}
+.fp-v.ok b {
+  color: var(--ok);
+}
+.fp-v.bad b {
+  color: var(--refuse);
+}
+.fp-p,
+.fp-t {
+  font: 500 0.76rem/1.5 var(--mono);
+  color: var(--muted);
+}
+.fp-p code {
+  padding: 0;
+  background: none;
+  color: var(--soft);
+}
+pre.code.fp-py {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.8rem;
+}
+/* The first draws, closed until a reader opens them. */
+.fp-first > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--soft);
+  list-style: none;
+  cursor: pointer;
+}
+.fp-first > summary::-webkit-details-marker {
+  display: none;
+}
+.fp-first > summary::after {
+  content: "";
+  width: 0.42rem;
+  height: 0.42rem;
+  margin-top: -0.2rem;
+  border: solid currentColor;
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+}
+.fp-first[open] > summary::after {
+  margin-top: 0.2rem;
+  transform: rotate(-135deg);
+}
+.fp-first > summary:hover {
+  border-color: var(--chapter);
+  color: #fff;
+}
+.fp-first-body {
+  display: grid;
+  gap: 1.1rem;
+  margin-top: 1.1rem;
+}

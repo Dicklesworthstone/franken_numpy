@@ -1,5 +1,5 @@
 import type { Urls } from "../build";
-import { ciGates, code, divergences, fuzz, g3Cases, ledgerDate } from "../data";
+import { ciGates, code, divergences, fuzz, g3Cases, ledgerDate, ledgerFact } from "../data";
 import { docHref } from "../docs";
 import { escape } from "../layout";
 import { chip, noteHtml } from "../figures/layers";
@@ -49,6 +49,42 @@ const runs: [id: string, runs: string][] = [
   ["G8", "RaptorQ sidecars for the evidence bundles: drop a symbol, decode, and match the SHA-256."],
   ["G9", "Builds the Python wheel, installs it and checks that the installed package exposes the whole module. It starts once G1 passes and runs beside G2 to G8, so it gives its own verdict whatever the chain does."],
 ];
+/**
+ * Each ledger row as one line a side: what NumPy does, and what FrankenNumPy does instead. A row's full text stays in
+ * its disclosure. The numbers in these lines are read from the row itself (`ledgerFact`), and the build stops if a row
+ * has no line here or a line has no row.
+ */
+const ZEROS_EXP = 10;
+const SAID: Record<string, [numpy: string, fnp: string]> = {
+  "DIV-HARDENED-LINALG-NONFINITE": ["NaN in a solver, inconsistent answers out", "LinAlgError before any work"],
+  // np.zeros(10**10): float64 elements of 8 bytes each.
+  "DIV-HARDENED-ADMISSION-CAP": [`np.zeros(10**${ZEROS_EXP}) asks the OS for ${(10 ** ZEROS_EXP * 8) / 1e9} GB`, "MemoryError naming the cap"],
+  "DIV-HARDENED-LOAD-BOUNDS": ["allocates whatever a file’s header claims", "refused, with fnp-io’s reason code"],
+  "DIV-HARDENED-SPAWN-BUDGET": ["spawns any number of children", `ValueError past ${grouped(Number(ledgerFact("DIV-HARDENED-SPAWN-BUDGET", "affected", /more than (\d+) children/)))} per call`],
+  // The fast paths' own promise (the workspace's bit-reproducibility rule), not a promise about every call: cov's
+  // path at 512+ variables runs only when NumPy's BLAS is serial, and every call outside a path is NumPy's own.
+  "DIV-COV-GRAM-NO-FMA": ["cov bytes vary with the BLAS build", "one fixed sum order, no FMA"],
+  "DIV-BATCHED-LINALG-NO-LAPACK": ["stacked solves vary with the BLAS build", "its own fixed order, lanes in parallel"],
+  "DIV-EINSUM-FLOAT-NO-FMA": ["einsum bytes follow the CPU’s FMA lanes", "one fixed order, whatever the CPU"],
+  "UD-F16-SORT-X86SIMDSORT": [`NumPy ${ledgerFact("UD-F16-SORT-X86SIMDSORT", "numpy", /^numpy ([\d.]+x)/)} on AVX-512 sorts float16 out of order`, "sorted correctly on every host"],
+  "UD-LEGACY-ZIPF-LARGE-A": [`legacy zipf with a ≥ ${ledgerFact("UD-LEGACY-ZIPF-LARGE-A", "affected", /a >= (\d+)/)} never returns`, "returns 1 at once, as modern zipf does"],
+  "UD-GEOMETRIC-SEARCH-STALL": ["geometric can search forever", "always terminates, same stream position"],
+};
+for (const d of divergences) if (!SAID[d.id]) throw Error(`The ledger card has no line for ${d.id}: add one to SAID in proof.ts`);
+for (const id of Object.keys(SAID)) if (!divergences.some((d) => d.id === id)) throw Error(`SAID in proof.ts has a line for ${id}, which docs/DIVERGENCES.md no longer has`);
+
+/** The ledger's three kinds, each a card: its picture, its name, its one-line promise. */
+const KINDS: [key: "h" | "r" | "u", name: string, promise: string, icon: string][] = [
+  ["h", "Safety guards", "Hardened mode refuses what NumPy would attempt.", '<path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/><path d="m8.8 12.2 2.2 2.2 4.4-4.6"/>'],
+  ["r", "Reproducible", "Fast paths without fused multiply-add, in one fixed order.", '<path d="M4 9h16M4 15h16"/><path d="M8 5v14M16 5v14"/>'],
+  [
+    "u",
+    "NumPy bugs fixed",
+    "Kept on record, so nobody copies a bug back.",
+    '<path d="M8.5 9.5a3.5 3.5 0 0 1 7 0V14a3.5 3.5 0 0 1-7 0z"/><path d="M12 10.5V17M5 12.5h3.5M15.5 12.5H19M6 7.5l2.6 2M18 7.5l-2.6 2M6 18l2.6-2M18 18l-2.6-2"/>',
+  ],
+];
+
 /** Each gate with the name ci.yml gives its job; the build stops if the two lists part ways. */
 const gates = runs.map(([id, what]) => {
   const name = ciGates.get(id);
@@ -83,7 +119,7 @@ export function renderProof(urls: Urls) {
         body: `<div class="layers" data-layers><div class="bugs" role="group" aria-label="Bugs to plant">${bugs
           .map(([id, label], i) => `<button type="button" class="preset" data-bug="${id}" aria-pressed="${i === 1}">${label}</button>`)
           .join("")}</div><ol class="layer-list">${layers
-          .map(([id, name, how]) => `<li data-layer="${id}"><b>${name}</b><p>${escape(how)}</p><span class="verdict-chip" data-chip>${mark(chip(id === bugs[1]![3]), "data-js")}</span></li>`)
+          .map(([id, name, how]) => `<li data-layer="${id}" class="${id === bugs[1]![3] ? "caught" : "passed"}"><b>${name}</b><p>${escape(how)}</p><span class="verdict-chip" data-chip>${mark(chip(id === bugs[1]![3]), "data-js")}</span></li>`)
           .join("")}</ol><p class="bug-note" data-note aria-live="polite">${mark(noteHtml(bugs[1]!), "data-js")}</p></div>${embed("bugs", bugs)}`,
         caption: "Each layer catches a kind of bug the others miss.",
         chips: ["the README’s methodology", "crates/*/tests"],
@@ -123,28 +159,23 @@ export function renderProof(urls: Urls) {
       id: "ledger",
       eyebrow: "The divergence ledger",
       title: "Stricter than NumPy, *on the record*.",
-      kicker: `Every deliberate change from NumPy’s behavior is a row here, and CI checks the code against each one: ${divergences.length} as of ${ledgerDate}.`,
+      kicker: "Every deliberate change from NumPy is a ledger row that CI checks.",
       more: ["Divergence ledger", docHref("divergence-ledger")],
       body: figure({
         name: "ledger",
         result: `*${hardenedOnly.length}* safety guards · *${rounding}* reproducible rules · *${upstream.length}* NumPy bugs fixed`,
-        hint: "Open any row.",
+        hint: "Open a row for its full ledger entry.",
         kind: "repo",
         source: ["ledger"],
-        body: `<div class="ledger-sum"><div class="ledger-bar" role="img" aria-label="${hardenedOnly.length} safety guards, ${rounding} reproducible-rounding rows, ${upstream.length} NumPy bugs fixed">${(
-          [
-            [hardenedOnly.length, "h"],
-            [rounding, "r"],
-            [upstream.length, "u"],
-          ] as const
-        )
-          .map(([n, k]) => `<i class="lb-${k}" style="flex:${n}">${n}</i>`)
-          .join("")}</div><ul class="ledger-why"><li class="lb-h"><b>Safety guards</b>Hardened mode refuses what NumPy would attempt: a NaN in a solver, an 80 GB allocation, a file that lies about its size.</li><li class="lb-r"><b>Reproducible rounding</b>No fused multiply-add, so a covariance, an einsum or a batched solve gives the same bytes on every machine.</li><li class="lb-u"><b>NumPy bugs, fixed</b>Behavior FrankenNumPy gets right where NumPy does not, kept on record so nobody copies the bug back.</li></ul></div><div class="ledger">${divergences
-          .map(
-            (d) =>
-              `<details class="row ${d.disposition === "intentional" ? "own" : "up"}"><summary><code>${escape(d.id)}</code><span class="disp">${d.disposition !== "intentional" ? "NumPy bug, fixed" : d.id.startsWith("DIV-HARDENED-") ? "Safety guard" : "Reproducible"}</span><span class="what">${escape(trim(d.affected, d.surface))}</span></summary><dl><dt>Where</dt><dd>${cell(d.surface)}</dd><dt>NumPy</dt><dd>${cell(d.numpy)}</dd><dt>Strict mode</dt><dd>${cell(d.strict)}</dd><dt>Hardened mode</dt><dd>${cell(d.hardened)}</dd></dl></details>`,
-          )
-          .join("")}</div>`,
+        body: `<div class="lcards">${KINDS.map(([k, name, promise, path]) => {
+          const rows = k === "h" ? hardenedOnly : k === "u" ? upstream : intentional.filter((d) => !hardenedOnly.includes(d));
+          return `<div class="lcard lb-${k}"><p class="lc-head"><span class="lc-i" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${path}</svg></span><b>${name}</b><span class="lc-n num">${rows.length}</span></p><p class="lc-promise">${promise}</p><div class="ledger">${rows
+            .map(
+              (d) =>
+                `<details class="row"><summary><code>${escape(d.id)}</code><span class="lc-np"><span class="lc-who">NumPy</span> ${escape(SAID[d.id]![0])}</span><span class="lc-fnp"><span class="lc-who">FrankenNumPy</span> ${escape(SAID[d.id]![1])}</span></summary><dl><dt>Where</dt><dd>${cell(d.surface)}</dd><dt>When</dt><dd>${cell(d.affected)}</dd><dt>NumPy</dt><dd>${cell(d.numpy)}</dd><dt>Strict mode</dt><dd>${cell(d.strict)}</dd><dt>Hardened mode</dt><dd>${cell(d.hardened)}</dd></dl></details>`,
+            )
+            .join("")}</div></div>`;
+        }).join("")}</div>`,
         caption: "Every deliberate improvement on NumPy, with what each mode does.",
         chips: ["docs/DIVERGENCES.md", ...(ledgerDate ? [`as of ${ledgerDate}`] : []), "checked in CI G2"],
         how: "Read from `docs/DIVERGENCES.md` when this page was built. `repository_markers_and_ledger_rows_agree` runs in CI G2: it fails when an ignored test or expected failure cites no live row, or when a row’s probe test no longer exists.",
@@ -152,23 +183,6 @@ export function renderProof(urls: Urls) {
     }) +
     chapterClose
   );
-}
-
-/** The affected-behavior cell, cut at its first clause for the summary line, without a dangling parenthesis. */
-function trim(s: string, surface: string) {
-  const plain = s.replace(/`/g, "");
-  let cut = plain.split(/[;:]/)[0]!.trim();
-  const open = cut.lastIndexOf("(");
-  if (open > 0 && cut.indexOf(")", open) < 0) cut = cut.slice(0, open).trim();
-  if (cut.length > 150) cut = cut.slice(0, cut.lastIndexOf(" ", 146)) + "…";
-  // A bare condition on a parameter (a >= 1025) says nothing without the call it applies to,
-  // the last name in the surface cell's first clause: RandomState.zipf, geometric.
-  if (/^\w+\s*[<>=]/.test(cut)) {
-    const call = surface.replace(/`/g, "").split(",")[0]!.trim().split(/\s+/).pop()!.split(".").slice(-2).join(".");
-    return `${call} with ${cut}`;
-  }
-  // Capitalize a sentence, but not a name (fnp).
-  return /^fnp\b/.test(cut) ? cut : cut.charAt(0).toUpperCase() + cut.slice(1);
 }
 
 /** A ledger cell as HTML: escaped, with `code` spans set as code and 2^18 raised. */

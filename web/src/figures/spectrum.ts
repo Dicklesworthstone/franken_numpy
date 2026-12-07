@@ -37,7 +37,7 @@ function peaksOf(mag: Float64Array) {
  * height before the engine answers.
  */
 export function saidHtml(r: Reply, p: Signal | undefined) {
-  const ms = `<span class="on">●</span> fnp-ufunc · WebAssembly · ${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms`;
+  const ms = `<span class="on">●</span> fnp-ufunc · WebAssembly · <span class="tm">${r.ms < 0.1 ? "under 0.1" : r.ms.toFixed(2)} ms</span>`;
   const found = peaksOf(magnitudes(r));
   const where = found.length ? `Peaks at ${found.map((k) => `<b>${k}</b>`).join(", ")} cycles per 512 samples.` : "";
   if (!p) return `${where} ${ms}`;

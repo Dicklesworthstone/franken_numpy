@@ -4,6 +4,7 @@ import * as data from "./data";
 import { docs, docsIndex, missing, searchPage } from "./docs";
 import { home, homeNav } from "./home";
 import { DESCRIPTION, origin, shell, type Shell } from "./layout";
+import { fingerprintOracle } from "./verified";
 
 const root = resolve(import.meta.dir, "..");
 const out = resolve(root, process.env.OUT_DIR ?? "out");
@@ -40,6 +41,8 @@ const urls = {
   hostile: dataFile("hostile", data.oracle.hostile),
   // The rest of what the hero's console checks (client/verify.ts) beside the three files above.
   extra: dataFile("verify", { numpy: data.oracle.captured_with.numpy, promotion: data.oracle.promotion, hist: data.oracle.hist }),
+  // NumPy's SHA-256 of a million draws for each bit generator and method the fingerprint figure offers.
+  fingerprint: dataFile("fingerprint", fingerprintOracle),
 };
 export type Urls = typeof urls;
 
@@ -146,7 +149,7 @@ const HOME_ALT =
 // in place (from what home.ts kept on leaving: its Place and blocks()) as soon as the page is parsed, in the same task,
 // before anything is painted: home.ts runs only once its file has come, which may be a frame or two later, and until
 // then the page would show its top. home.ts then holds the block there while the figures start.
-const js = `<script>document.documentElement.classList.add("js");(function(){var p,d=document;try{p=performance.getEntriesByType("navigation")[0].type!=="navigate"&&JSON.parse(sessionStorage.getItem("fnp-place:"+history.state.fnpEntry))}catch(e){}p=p&&p[5]&&p;if(!p&&location.hash.length<2)return;var l=d.createElement("link");l.rel="expect";l.href="#fnp-parsed";l.setAttribute("blocking","render");d.head.append(l);if(p)d.addEventListener("readystatechange",function(){try{for(var s=d.querySelectorAll("link[rel=stylesheet]"),i=0;i<s.length;i++)if(!s[i].sheet)return;var b=[],n,e,t,y;d.querySelectorAll("main, body > footer").forEach(function(r){var w=d.createTreeWalker(r,1,{acceptNode:function(n){return n.parentElement.hasAttribute("data-fig")?2:1}});while(n=w.nextNode())b.push(n)});n=b[p[0]];if(b.length!==p[2]||!n||n.tagName!==p[3]||p[6]&&!(n=d.getElementById(p[6])))return scrollTo({top:p[4],behavior:"instant"});y=n.getBoundingClientRect().top-p[1];for(e=n;e;e=e.parentElement)if((t=getComputedStyle(e).transform)!=="none")y-=new DOMMatrixReadOnly(t).m42;scrollTo({top:scrollY+y,behavior:"instant"})}catch(e){}},{once:true})})()</script>`;
+const js = `<script>document.documentElement.classList.add("js");(function(){var p,d=document;try{p=performance.getEntriesByType("navigation")[0].type!=="navigate"&&JSON.parse(sessionStorage.getItem("fnp-place:"+history.state.fnpEntry))}catch(e){}p=p&&p[5]&&p;if(!p&&location.hash.length<2)return;var l=d.createElement("link");l.rel="expect";l.href="#fnp-parsed";l.setAttribute("blocking","render");d.head.append(l);if(p)d.addEventListener("readystatechange",function(){try{for(var s=d.querySelectorAll("link[rel=stylesheet]"),i=0;i<s.length;i++)if(!s[i].sheet)return;var b=[],n,y;d.querySelectorAll("main, body > footer").forEach(function(r){var w=d.createTreeWalker(r,1,{acceptNode:function(n){return n.parentElement.hasAttribute("data-fig")?2:1}});while(n=w.nextNode())b.push(n)});n=b[p[0]];if(b.length!==p[2]||!n||n.tagName!==p[3]||p[6]&&!(n=d.getElementById(p[6])))return scrollTo({top:p[4],behavior:"instant"});y=n.getBoundingClientRect().top-p[1];scrollTo({top:scrollY+y,behavior:"instant"})}catch(e){}},{once:true})})()</script>`;
 const homeHead = `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><link rel="preload" href="${engineUrl}" as="fetch" type="application/wasm" crossorigin><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`;
 const docsHead = `<link rel="stylesheet" href="${docsCss}">`;
 const page = (o: Omit<Shell, "version">) => emit(`${o.path}index.html`, shell({ ...o, version: asset }));

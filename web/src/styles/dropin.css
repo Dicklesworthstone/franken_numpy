@@ -262,166 +262,170 @@
   font-size: 0.8rem;
   color: inherit;
 }
-.r-map {
-  display: grid;
-  gap: 1.1rem;
-}
-.r-entry {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem 0.9rem;
-  padding: 0.8rem 1rem;
-  border: 1px solid var(--line-2);
-  border-radius: 0.9rem;
-  background: rgb(92 200 242 / 0.06);
-  font-size: 0.82rem;
-  color: var(--faint);
-}
-.r-entry code {
-  font-size: 0.9rem;
-}
-.r-lanes {
+/* The flow. From 760 px: one box of fixed height, the bands an SVG stretched to it, each node a bar at its column with
+   its words beside it (dropin.ts places both from the counts). On a phone: the nodes as an indented list, each with a
+   bar as long as its count, and no bands. FrankenNumPy's own objects are in the first blue, NumPy's own in the second. */
+.r-flow {
+  --fnp: var(--accent);
+  --own: var(--accent-2);
   position: relative;
   display: grid;
-  gap: 0.8rem;
+  gap: 0.5rem;
 }
-@media (min-width: 900px) {
-  .r-lanes {
-    grid-template-columns: 1.7fr 1fr 1fr;
+.r-bands,
+.r-percall {
+  display: none;
+}
+.rn {
+  --tone: var(--fnp);
+  display: grid;
+  gap: 0.3rem;
+  padding-left: calc(var(--lv) * 1rem);
+  transition: opacity 0.3s;
+}
+.rn.o {
+  --tone: var(--own);
+}
+.rn-bar {
+  display: block;
+  width: var(--w);
+  min-width: 0.5rem;
+  height: 0.42rem;
+  border-radius: 0.2rem;
+  background: var(--tone);
+}
+/* A per-call leaf has no count: a short dashed bar. */
+.rn.call .rn-bar {
+  width: 1.6rem;
+  background: repeating-linear-gradient(90deg, var(--tone) 0 4px, transparent 4px 7px);
+}
+.rn-l {
+  font-size: 0.84rem;
+  line-height: 1.4;
+  color: var(--soft);
+}
+.rn-l b {
+  margin-right: 0.3rem;
+  font-weight: 700;
+  color: #fff;
+}
+.rn:not(.call) .rn-l b {
+  font-family: var(--sans);
+  font-size: 1.05rem;
+  letter-spacing: -0.02em;
+}
+.rn-l code {
+  font-size: 0.78rem;
+}
+.rb {
+  fill: var(--fnp);
+  fill-opacity: 0.26;
+  transition: opacity 0.3s;
+}
+.rb.o {
+  fill: var(--own);
+}
+/* The last split is made call by call: dashed, lighter, the two the same height. */
+.rb.call {
+  fill-opacity: 0.12;
+  stroke: var(--fnp);
+  stroke-width: 1.2;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+}
+.rb.call.o {
+  stroke: var(--own);
+}
+@media (min-width: 760px) {
+  .r-flow {
+    display: block;
+    height: 26rem;
+    container-type: inline-size;
+  }
+  .r-bands {
+    display: block;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+  .rn {
+    position: absolute;
+    left: var(--x);
+    top: var(--y0);
+    width: 0;
+    height: calc(var(--y1) - var(--y0));
+    padding: 0;
+  }
+  .rn-bar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 1.1cqw;
+    min-width: 0;
+    height: auto;
+    min-height: 3px;
+    border-radius: 2px;
+    box-shadow: 0 0 12px -2px var(--tone);
+  }
+  .rn.call .rn-bar {
+    width: 1.1cqw;
+    background: var(--tone);
+  }
+  .rn-l {
+    position: absolute;
+    top: 50%;
+    left: calc(1.1cqw + 0.5rem);
+    width: max-content;
+    max-width: 21cqw;
+    padding: 0.3rem 0.55rem 0.35rem;
+    border: 1px solid transparent;
+    border-radius: 0.6rem;
+    background: rgb(5 10 18 / 0.84);
+    transform: translateY(-50%);
+    font-size: 0.8rem;
+    line-height: 1.35;
+    transition: border-color 0.3s;
+  }
+  .rn-l b {
+    display: block;
+    margin: 0;
+    font-size: 0.9rem;
+  }
+  .rn:not(.call) .rn-l b {
+    font-size: 1.25rem;
+    line-height: 1.15;
+  }
+  .r-percall {
+    display: block;
+    position: absolute;
+    left: 56%;
+    bottom: 0;
+    font: 500 0.66rem/1 var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--faint);
   }
 }
-/* A short stem from the import into each lane. */
-.r-lane {
-  --lane: var(--accent);
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
-  padding: 1.1rem 1.15rem 1.2rem;
-  border: 1px solid var(--line-2);
-  border-radius: 1rem;
-  background: var(--raise);
-  transition:
-    opacity 0.3s,
-    border-color 0.3s;
+/* The chosen call: its path stays bright, the rest steps back. */
+.route[data-on] :is(.rb, .rn) {
+  opacity: 0.32;
 }
-.r-lane::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: -1.1rem;
-  width: 1px;
-  height: 1.1rem;
-  background: var(--line-3);
-}
-.r-lane[data-lane="b"] {
-  --lane: #4ade80;
-}
-.r-lane[data-lane="c"] {
-  --lane: var(--numpy);
-}
-.r-head {
-  display: flex;
-  align-items: baseline;
-  gap: 0.55rem;
-  font-size: 0.92rem;
-  font-weight: 600;
-  color: #fff;
-}
-.r-head b {
-  font-family: var(--sans);
-  font-size: 1.7rem;
-  font-weight: 750;
-  letter-spacing: -0.04em;
-  color: var(--lane);
-}
-.r-q {
-  font-size: 0.86rem;
-  line-height: 1.5;
-  color: var(--muted);
-}
-.r-leaves {
-  display: grid;
-  gap: 0.6rem;
-  margin-top: auto;
-}
-.r-lane[data-lane="a"] .r-leaves {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.r-leaf {
-  position: relative;
-  display: grid;
-  gap: 0.2rem;
-  padding: 0.75rem 0.85rem 0.8rem;
-  border: 1px dashed var(--line-2);
-  border-radius: 0.75rem;
-  transition:
-    border-color 0.3s,
-    background-color 0.3s,
-    box-shadow 0.3s;
-}
-.r-leaf b {
-  font-size: 0.95rem;
-  font-weight: 700;
-  color: var(--soft);
-}
-.r-leaf small {
-  font-size: 0.78rem;
-  line-height: 1.4;
-  color: var(--faint);
-}
-.r-tag {
-  justify-self: start;
-  padding: 0.05rem 0.45rem;
-  border-radius: 99rem;
-  border: 1px solid var(--line-2);
-  font: 600 0.68rem/1.4 var(--mono);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--faint);
-}
-/* The chosen call: its lane stays bright, its leaf lights up, the rest steps back. */
-.route[data-on] .r-lane {
-  opacity: 0.6;
-}
-.route[data-on^="a"] .r-lane[data-lane="a"],
-.route[data-on^="b"] .r-lane[data-lane="b"],
-.route[data-on^="c"] .r-lane[data-lane="c"] {
+.route[data-on="kernel"] [data-p~="kernel"],
+.route[data-on="fallback"] [data-p~="fallback"],
+.route[data-on="native"] [data-p~="native"],
+.route[data-on="same"] [data-p~="same"] {
   opacity: 1;
-  border-color: color-mix(in srgb, var(--lane) 55%, transparent);
 }
-.route[data-on="a-kernel"] [data-leaf="a-kernel"],
-.route[data-on="a-numpy"] [data-leaf="a-numpy"],
-.route[data-on="b-native"] [data-leaf="b-native"],
-.route[data-on="c-numpy"] [data-leaf="c-numpy"] {
-  border-style: solid;
-  border-color: var(--lane);
-  background: color-mix(in srgb, var(--lane) 12%, transparent);
-  box-shadow: 0 0 22px color-mix(in srgb, var(--lane) 22%, transparent);
+.route[data-on="kernel"] [data-node="kernel"] .rn-l,
+.route[data-on="fallback"] [data-node="fallback"] .rn-l,
+.route[data-on="native"] [data-node="native"] .rn-l,
+.route[data-on="same"] [data-node="same"] .rn-l {
+  border-color: color-mix(in srgb, var(--tone) 60%, transparent);
 }
-.route[data-on="a-numpy"] [data-leaf="a-numpy"] {
-  --lane: var(--numpy);
-}
-.route[data-on="a-kernel"] [data-leaf="a-kernel"] b,
-.route[data-on="a-numpy"] [data-leaf="a-numpy"] b,
-.route[data-on="b-native"] [data-leaf="b-native"] b,
-.route[data-on="c-numpy"] [data-leaf="c-numpy"] b {
-  color: #fff;
-}
-.route[data-on="a-kernel"] [data-leaf="a-kernel"] small,
-.route[data-on="a-numpy"] [data-leaf="a-numpy"] small,
-.route[data-on="b-native"] [data-leaf="b-native"] small,
-.route[data-on="c-numpy"] [data-leaf="c-numpy"] small {
-  color: var(--soft);
-}
-.route[data-on="a-kernel"] [data-leaf="a-kernel"] .r-tag,
-.route[data-on="a-numpy"] [data-leaf="a-numpy"] .r-tag {
-  border-color: var(--lane);
-  color: var(--lane);
-}
-html:not(.js) .route[data-on] .r-lane {
+html:not(.js) .route[data-on] :is(.rb, .rn) {
   opacity: 1;
 }
 .r-said {
@@ -439,23 +443,19 @@ html:not(.js) .r-said,
 html:not(.js) .r-calls {
   display: none;
 }
-@media (max-width: 899px) {
-  /* On a phone: the calls in one strip that scrolls sideways, and the answer right under them,
-     before the lanes, so it is in view when a call is pressed. */
-  .r-calls {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding-bottom: 0.3rem;
-    scrollbar-width: thin;
-  }
+@media (max-width: 759px) {
   .r-calls .preset {
-    flex: none;
+    padding: 0.4rem 0.7rem;
   }
+  .r-calls code {
+    font-size: 0.72rem;
+  }
+  /* On a phone the answer sits right under the calls, before the flow, so it is in view when a call is pressed. */
   .r-said {
     order: 1;
     min-height: 0;
   }
-  .r-map {
+  .r-flow {
     order: 2;
   }
 }

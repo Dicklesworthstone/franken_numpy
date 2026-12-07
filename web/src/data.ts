@@ -160,6 +160,37 @@ export const fuzz = (() => {
   return { crates: manifests.length, targets };
 })();
 
+/** `#[test]` functions in the files a glob names, from the repository root. */
+function testsIn(pattern: string) {
+  let n = 0;
+  for (const f of new Bun.Glob(pattern).scanSync({ cwd: root })) n += readFileSync(join(root, f), "utf8").match(/^\s*#\[test\]/gm)?.length ?? 0;
+  return n;
+}
+/**
+ * The four layers of the README's conformance methodology, each counted from the files that hold it: the differential
+ * layer as the fnp_python parity shards run against a live NumPy (crates/fnp-python/tests/conformance_*.rs), the
+ * metamorphic layer as each crate's tests/metamorphic_*.rs, the adversarial layer as the fuzz targets, and the witness
+ * layer as each crate's tests/golden_*.rs, the pinned outputs. The build stops if a layer's files have moved.
+ */
+export const conformanceLayers = (() => {
+  const layers = {
+    differential: testsIn("crates/fnp-python/tests/conformance_*.rs"),
+    metamorphic: testsIn("crates/*/tests/metamorphic_*.rs"),
+    adversarial: fuzz.targets,
+    witness: testsIn("crates/*/tests/golden_*.rs"),
+  };
+  const empty = Object.entries(layers).filter(([, n]) => !n);
+  if (empty.length) throw Error(`The ${empty.map(([k]) => k).join(", ")} conformance layer counted no tests: its files have moved`);
+  return layers;
+})();
+
+/** The CPython versions the frankennumpy wheel declares, from pyproject.toml's classifiers: ["3.13", "3.14"]. */
+export const pythons = (() => {
+  const found = [...read("pyproject.toml").matchAll(/"Programming Language :: Python :: (3\.\d+)"/g)].map((m) => m[1]!);
+  if (!found.length) throw Error("pyproject.toml declares no CPython 3.x version");
+  return found;
+})();
+
 /* ---------- NumPy's own test suite with fnp_python swapped in ---------- */
 interface DropinModule {
   module: string;
@@ -248,39 +279,11 @@ export const wholeJobs = (() => {
       if (!workload || ratios.length < 2 || ratios.some((r) => !(r > 0)) || at.length !== ratios.length) throw Error(`${doc}: cannot read the row "${l}"`);
       return { workload, ratios, sizes: at };
     });
-  return { date, jobs };
+  // The thread count each library was held to, as the section's contract states it ("... threads = 4").
+  const threads = Number(section.match(/threads = (\d+)/)?.[1]);
+  if (!threads) throw Error(`${doc} does not say how many threads its whole jobs ran on`);
+  return { date, jobs, threads };
 })();
-
-interface LossCell {
-  name: string;
-  n: number;
-  operands: string;
-  fnp_over_numpy: number;
-  null_numpy_over_numpy: number;
-}
-const lossmap = (which: "pool" | "serial") => {
-  const raw = json<{ provenance: any; functions: number; cells: LossCell[]; loss_threshold: number }>(
-    `artifacts/loss-map-2026-10-08-${which}.json`,
-  );
-  return {
-    /** The callables the sweep tried: every numpy.__all__ function fnp_python implements itself. */
-    functions: raw.functions,
-    /** Those with at least one timed cell: the rest took none of the probed array operands. */
-    timed: new Set(raw.cells.map((c) => c.name)).size,
-    threshold: raw.loss_threshold,
-    cpu: raw.provenance.cpu_model as string,
-    cells: raw.cells.map((c) => [c.name, c.n, c.operands, Math.round(c.fnp_over_numpy * 1e4) / 1e4] as const),
-  };
-};
-export const lossPool = lossmap("pool");
-export const lossSerial = lossmap("serial");
-export function lossSummary(cells: readonly (readonly [string, number, string, number])[]) {
-  const n = cells.length;
-  const faster = cells.filter((c) => c[3] < 0.9).length;
-  const slower = cells.filter((c) => c[3] > 1.1).length;
-  const worse = cells.filter((c) => c[3] > 1.4).length;
-  return { n, faster, parity: n - faster - slower, slower, worse };
-}
 
 /* ---------- The divergence ledger ---------- */
 export interface Divergence {
@@ -321,6 +324,18 @@ export function hardenedError(id: string, fill: Record<string, string>) {
   });
   return `${said[1]}: ${message}`;
 }
+
+/**
+ * A fact a ledger row states, read from one of its cells with a pattern whose first group is the fact: the admission
+ * cap's default (`default (\d+) GiB` in the affected cell gives "4"). The build stops if the row or the fact is gone.
+ */
+export function ledgerFact(id: string, cell: keyof Divergence, pattern: RegExp) {
+  const found = divergences.find((d) => d.id === id)?.[cell].match(pattern)?.[1];
+  if (!found) throw Error(`docs/DIVERGENCES.md: ${id}'s ${cell} cell no longer matches ${pattern}`);
+  return found;
+}
+/** The hardened admission cap's default, in GiB, as its ledger row states it. */
+export const admissionCapGiB = Number(ledgerFact("DIV-HARDENED-ADMISSION-CAP", "affected", /default (\d+) GiB/));
 
 /* ---------- NumPy's answers ---------- */
 export const oracle = JSON.parse(readFileSync(join(import.meta.dir, "oracle/numpy.json"), "utf8")) as {

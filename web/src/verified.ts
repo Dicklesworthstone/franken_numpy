@@ -53,6 +53,36 @@ export const draws = (() => {
   return { total: rng.reduce((n, c) => n + c.size, 0), same: rng.filter((c) => results.get(c.id)).reduce((n, c) => n + c.size, 0), streams: rng.length };
 })();
 
+/**
+ * The million-draw fingerprints (figures/fingerprint.ts): for each bit generator and method the figure offers, whether
+ * fnp-random's SHA-256 of the million draws from the oracle's seed equals NumPy's. Von Mises and Laplace sit out, as in
+ * the checks above. One batch; the pictures are asked for at one pixel, since only the draws' hash is compared here.
+ */
+export interface FingerprintOracle {
+  seed: number;
+  n: number;
+  thumb: number;
+  hashes: Record<string, { sha256: string; thumb_sha256: string }>;
+}
+/** NumPy's fingerprints for the bit generators and methods the figure offers (the page's data file carries these). */
+export const fingerprintOracle: FingerprintOracle = (() => {
+  const fp = (oracle as unknown as { fingerprint: FingerprintOracle }).fingerprint;
+  const hashes = Object.fromEntries(Object.entries(fp.hashes).filter(([k]) => !["vonmises", "laplace"].includes(k.split("/")[1]!)));
+  return { ...fp, hashes };
+})();
+export const fingerprints = await (async () => {
+  const fp = fingerprintOracle;
+  const keys = Object.keys(fp.hashes);
+  const r = await answer(
+    "batch",
+    { requests: keys.map((k) => ({ op: "fingerprint", bitgen: k.split("/")[0], dist: k.split("/")[1], seed: fp.seed, n: fp.n, thumb: 1 })) },
+    0,
+  );
+  if (!r.ok || !Array.isArray(r.replies) || r.replies.length !== keys.length) throw Error(`The engine did not answer the fingerprints: ${r.error?.message ?? "no replies"}`);
+  const same = keys.filter((k, i) => (r.replies[i] as Reply).sha256 === fp.hashes[k]!.sha256);
+  return { keys, same: same.length, total: keys.length, n: fp.n, seed: fp.seed };
+})();
+
 /** fnp-io's verdict on each crafted file, in the oracle's order: refused with a reason code, or loaded. */
 export const hostile = hostileIds.map((id, i) => {
   const r = replies[requests.length + i]!;

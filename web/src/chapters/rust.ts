@@ -174,14 +174,24 @@ export function renderRust(urls: Urls) {
       id: "engine",
       eyebrow: "In this page",
       title: "The same crates, *running in your browser*.",
-      kicker: `Every live figure on this page is FrankenNumPy’s own code: ${engine.crates.length} crates, unchanged, compiled to one WebAssembly file that your browser downloads once.`,
       more: ["Workspace and crate map", docHref("workspace-and-crate-map")],
-      body: `<ol class="engine-flow reveal">
-<li><p class="micro">The crates</p><p class="ef-chips">${engine.crates.map((c) => `<code>${c}</code>`).join("")}</p><p class="ef-note">The source the Python module and crates.io ship.</p></li>
-<li><p class="micro">Compiled</p><p class="ef-cmd"><code>cargo build --target wasm32-wasip1</code></p><p class="ef-note">The crates are built as they are; a small wrapper reads one request and writes one answer.</p></li>
-<li class="ef-big"><p class="micro">Downloaded once</p><p class="ef-size"><b class="num">${Math.round(engine.gzip / 1024)}</b> KB</p><p class="ef-note">Compressed, and cached for a year: ${grouped(Math.round(engine.bytes / 1024))} KB of WebAssembly once unpacked.</p></li>
-<li><p class="micro">Run here</p><ul class="ef-uses">${liveFigures.map(([label, href]) => `<li><a href="${href}">${label}</a></li>`).join("")}</ul></li>
-</ol>`,
+      body: figure({
+        name: "calls",
+        result: `*${engine.crates.length}* crates, unchanged · one WebAssembly file · *${Math.round(engine.gzip / 1024)} KB*`,
+        hint: "Play with any figure; watch the count climb.",
+        kind: "live",
+        source: ["tree"],
+        body: `<div class="engine"><ol class="engine-flow">
+<li><p class="micro"><span class="ef-n">1</span>The crates</p><p class="ef-chips">${engine.crates.map((c) => `<code>${c}</code>`).join("")}</p><p class="ef-note">the source PyPI and crates.io ship</p></li>
+<li><p class="micro"><span class="ef-n">2</span>Compiled</p><p class="ef-cmd"><code><span>cargo build</span> <span>--target wasm32-wasip1</span></code></p><p class="ef-note">one request in, one answer out</p></li>
+<li class="ef-big"><p class="micro"><span class="ef-n">3</span>Downloaded once</p><p class="ef-size"><b class="num">${Math.round(engine.gzip / 1024)}</b> KB</p><p class="ef-note">compressed · ${grouped(Math.round(engine.bytes / 1024))} KB unpacked</p></li>
+<li><p class="micro"><span class="ef-n">4</span>Runs here</p><ul class="ef-uses">${liveFigures.map(([label, href]) => `<li><a href="${href}">${label}</a></li>`).join("")}</ul></li>
+</ol>
+<p class="ef-count"><span class="ef-live" aria-hidden="true"></span><span class="ef-n2 num" data-js><span data-calls>0</span></span><span class="ef-what" data-js>requests answered by fnp crates on this page, in a worker of your browser</span><span class="ef-what" data-nojs>With JavaScript on, every live figure here runs these crates in your browser.</span></p></div>`,
+        caption: "Every live figure on this page runs these crates.",
+        chips: ["wasm32-wasip1", toolchain, "one Web Worker", "cached a year"],
+        how: `The engine is \`web/engine\`: ${engine.crates.join(", ")}, unchanged, built for \`wasm32-wasip1\` on the pinned \`${toolchain}\` toolchain, with a small wrapper that reads one JSON request on stdin and writes one answer. The page downloads it once (${grouped(engine.gzip)} bytes compressed, ${grouped(engine.bytes)} unpacked, measured when this page was built) and runs it in a Web Worker. The count is every request the crates have answered since this page opened, each request of a batch counted once.`,
+      }),
     }) +
     chapterClose
   );

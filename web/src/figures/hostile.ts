@@ -1,21 +1,38 @@
 /**
- * Crafted files: each one's bytes, the bytes that matter highlighted, fnp-io's verdict computed
- * live in the page, and NumPy's outcome as recorded on the oracle when the page was built. The
- * reader can also open a file of their own: fnp-io reads it in the tab, and nothing is uploaded.
+ * The hostile-file showdown. Three parts, all read by fnp-io in the tab:
+ *
+ * - Crafted files as cards, verdict first: what NumPy did with each file's bytes (src/oracle/capture.py recorded it on
+ *   the oracle host, numpy.json) against fnp-io's refusal, live, with its reason code and time. A card opens on a
+ *   click to show the bytes that matter, highlighted, and the header they spell.
+ * - An X-ray for any .npy: a real sample (static/samples, public-domain and CC0 sources) or the reader's own file,
+ *   read in the tab and never uploaded. fnp-io's checks before it allocates, the shape and dtype, and a preview.
+ * - The build draws the memory picture above them (hardened.ts); it has no script.
+ *
+ * The cards' verdicts and the first sample are read when the figure mounts, about a viewport before it is seen, and
+ * each is written in one update.
  */
 import { call, type Reply, warm } from "../client/engine";
-import { $, $$, embedded, escape, failure, fmtShape, grouped, quietUntilUsed, reduced } from "./lib";
+import { $, $$, embedded, escape, failure, fmtShape, grouped, quietUntilUsed } from "./lib";
 
 export interface Recorded {
   hex: string;
-  /** A file the reader opened: its bytes as they are, and as base64 for the engine. */
-  bytes?: Uint8Array;
-  b64?: string;
-  /** What NumPy did with the file on the oracle; none for a file the reader opened. */
-  numpy?: { loaded: boolean; summary?: string; exception?: string; message?: string };
+  /** What NumPy did with the file on the oracle. */
+  numpy: { loaded: boolean; summary?: string; exception?: string; message?: string };
 }
-/** Below this width in pixels the dump shows 8 bytes a row instead of 16 (hardened.css picks the build's dump by it too). */
-const ROW_BREAK = 560;
+/** fnp-io's budgets, read from crates/fnp-io/src/lib.rs when the page is built (hardened.ts). */
+export interface Budgets {
+  header: number;
+  rank: number;
+  members: number;
+  archive: number;
+}
+/** A sample file's name on the button, and its file under /samples/. */
+export interface Sample {
+  file: string;
+  label: string;
+  bytes: number;
+}
+
 /** The largest file of their own a reader can open here (the engine takes up to 64 MiB). */
 const OWN_LIMIT = 32 * 1024 * 1024;
 /** A file's bytes as base64, by way of a data URL, which the browser builds without a string per byte. */
@@ -26,7 +43,7 @@ const base64 = (file: Blob) =>
     reader.onerror = () => fail(reader.error);
     reader.readAsDataURL(file);
   });
-/** A dark-to-bright ramp for the heatmap, after matplotlib's inferno. */
+/** A dark-to-bright ramp for a 2-D array of numbers, after matplotlib's inferno. */
 const ramp = (t: number) => {
   const stops: [number, number, number][] = [
     [6, 7, 28],
@@ -38,7 +55,7 @@ const ramp = (t: number) => {
   const i = Math.min(stops.length - 2, Math.floor(x));
   const f = x - i;
   const [a, b] = [stops[i]!, stops[i + 1]!];
-  return `rgb(${Math.round(a[0] + (b[0] - a[0]) * f)} ${Math.round(a[1] + (b[1] - a[1]) * f)} ${Math.round(a[2] + (b[2] - a[2]) * f)})`;
+  return [Math.round(a[0] + (b[0] - a[0]) * f), Math.round(a[1] + (b[1] - a[1]) * f), Math.round(a[2] + (b[2] - a[2]) * f)];
 };
 type Role = "magic" | "len" | "hot" | "sig";
 interface Span {
@@ -48,10 +65,7 @@ interface Span {
   label: string;
 }
 
-const ICON_OK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
-const ICON_NO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>';
-
-const bytesOf = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (h) => parseInt(h, 16));
+export const bytesOf = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (h) => parseInt(h, 16));
 const ascii = (b: number) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : "·");
 
 function find(bytes: Uint8Array, needle: number[], from = 0) {
@@ -70,6 +84,14 @@ function npyLayout(bytes: Uint8Array) {
   let end = start;
   while (end < bytes.length && bytes[end] !== 0x0a) end++;
   return { lenBytes, start, end: Math.min(end, bytes.length) };
+}
+
+/** The header length a .npy file's length field gives (little-endian, 2 bytes in version 1, 4 after). */
+function headerLength(bytes: Uint8Array) {
+  const { lenBytes } = npyLayout(bytes);
+  let n = 0;
+  for (let i = lenBytes - 1; i >= 0; i--) n = n * 256 + (bytes[8 + i] ?? 0);
+  return n;
 }
 
 /** The bytes in the header text that follow `key`: the value of 'shape' or 'descr'. */
@@ -133,10 +155,10 @@ const roleAt = (spans: Span[], i: number) => {
 };
 
 /**
- * The hex dump: the first 160 bytes, plus every row that holds a highlighted byte. Gaps are
+ * The hex dump, 8 bytes a row: the first 160 bytes, plus every row that holds a highlighted byte. Gaps are
  * collapsed, and so are rows of nothing but the spaces that pad a header to 64 bytes.
  */
-function dump(bytes: Uint8Array, spans: Span[], perRow: number) {
+function dump(bytes: Uint8Array, spans: Span[], perRow = 8) {
   const rows = Math.ceil(bytes.length / perRow);
   const shown = new Set<number>();
   const padding = (from: number, to: number) => {
@@ -198,8 +220,24 @@ function headerText(bytes: Uint8Array, spans: Span[]) {
   return `<p class="hdr"><span class="micro">Header dictionary</span><code>${body}</code></p>`;
 }
 
+/** A card's bytes, as its disclosure shows them once a reader opens it: the header, then the dump. */
+export function bytesHtml(id: string, hex: string) {
+  const bytes = bytesOf(hex);
+  const spans = spansFor(id, bytes);
+  const legend = [
+    ["magic", bytes[0] === 0x93 ? "Magic and version" : ""],
+    ["sig", bytes[0] === 0x93 ? "" : "ZIP signatures"],
+    ["len", spans.some((s) => s.role === "len") ? "Header length" : ""],
+    ["hot", "The bytes in question"],
+  ].filter(([, t]) => t);
+  const described = spans.filter((s) => s.role === "hot").map((s) => s.label);
+  return `${headerText(bytes, spans)}<div class="hx-box"><p class="sr">A hex dump of the file’s ${bytes.length} bytes. Highlighted: ${escape(described.join("; ") || "the magic string, version and header length")}.</p><div class="hexdump" aria-hidden="true">${dump(bytes, spans)}</div><ul class="legend hx-legend" aria-hidden="true">${legend
+    .map(([k, t]) => `<li class="hk-${k}">${t}</li>`)
+    .join("")}</ul></div>`;
+}
+
 /** What the two outcomes mean side by side, written from the recorded NumPy message and the live verdict. */
-const NOTES: Record<string, (fnpRefused: boolean, numpyLoaded: boolean) => string | null> = {
+export const NOTES: Record<string, (fnpRefused: boolean, numpyLoaded: boolean) => string | null> = {
   valid: (f, n) => (!f && n ? "Both read it: the same shape and dtype." : null),
   header_bomb: (f, n) =>
     f && !n ? "NumPy took the length field at its word and asked for 200,000,000 bytes of header; only 74 followed. fnp-io checks the field against its 65,536-byte budget before it reads the header." : null,
@@ -217,285 +255,267 @@ const NOTES: Record<string, (fnpRefused: boolean, numpyLoaded: boolean) => strin
     f && n ? "NumPy opened the archive and read the 160-byte member. fnp-io budgets an archive by its declared decoded size, 2 GiB at most, and refuses before it inflates anything." : null,
 };
 
-function numpyPanel(r: Recorded, numpyName: string) {
-  const n = r.numpy;
-  // The reader's own file has no recorded NumPy outcome: its panel shows what is inside instead.
-  if (!n) return `<div class="verdict-panel wait preview" data-preview><p class="who">Inside the file</p><p class="state">Reading…</p></div>`;
-  return n.loaded
-    ? `<div class="verdict-panel ok"><p class="who">${numpyName} <span>(recorded)</span></p><p class="state">${ICON_OK}Loaded</p><p class="detail">${escape(n.summary ?? "")}</p></div>`
-    : `<div class="verdict-panel refuse"><p class="who">${numpyName} <span>(recorded)</span></p><p class="state">${ICON_NO}Raised ${escape(n.exception ?? "an error")}</p><p class="detail"><code>${escape(n.message ?? "")}</code></p></div>`;
-}
-
-/** The figure's name for NumPy, with the version that recorded the outcomes. */
-export const numpyNameOf = (version: string) => `NumPy ${escape(version)}`.trim();
-
 /**
- * What the figure shows for a file (`meta` is its id, name and line): its bytes at `perRow` a row, its header, NumPy's
- * recorded outcome, and fnp-io's panel while it reads, or `fnp` once it has answered. `note` fills the line that sets
- * the two outcomes side by side, or with null hides it. The build writes this for the first file into the page
- * (hardened.ts), unseen, so the figure has its height before fnp-io answers.
+ * NumPy's outcome in a few words, from its own recorded message: `trusted` when NumPy took the file at its word (it
+ * loaded a lying archive, or asked for what the header claimed), not when it refused the file as fnp-io did.
  */
-export function fileHtml(meta: [string, string, string], rec: Recorded, perRow: number, numpyName: string, fnp?: string, note?: string | null) {
-  const bytes = rec.bytes ?? bytesOf(rec.hex);
-  const spans = spansFor(meta[0], bytes);
-  const legend = [
-    ["magic", bytes[0] === 0x93 ? "Magic and version" : ""],
-    ["sig", bytes[0] === 0x93 ? "" : "ZIP signatures"],
-    ["len", spans.some((s) => s.role === "len") ? "Header length" : ""],
-    ["hot", "The bytes in question"],
-  ].filter(([, t]) => t);
-  const described = spans.filter((s) => s.role === "hot").map((s) => s.label);
-  return `<p class="what"><b>${escape(meta[1])}.</b> ${escape(meta[2])}</p>
-<div class="hx-box"><p class="sr">A hex dump of the file’s ${bytes.length} bytes. Highlighted: ${escape(described.join("; ") || "the magic string, version and header length")}.</p><div class="hexdump" aria-hidden="true">${dump(bytes, spans, perRow)}</div>
-<ul class="legend hx-legend" aria-hidden="true">${legend.map(([k, t]) => `<li class="hk-${k}">${t}</li>`).join("")}<li class="size">${grouped(bytes.length)} bytes</li></ul></div>
-${headerText(bytes, spans)}
-<div class="verdicts-2">${fnp ?? `<div class="verdict-panel wait" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">Reading…</p></div>`}${numpyPanel(rec, numpyName)}</div>
-<p class="contrast" data-compare${note === null ? " hidden" : ""}>${note ? escape(note) : ""}</p>`;
-}
-
-/**
- * fnp-io's answer for a file, as its panel, the words the one-line verdict uses for it, and the note that sets it
- * beside NumPy's recorded outcome, if there is one.
- */
-export function verdictOf(id: string, rec: Recorded, r: Reply) {
-  let html: string;
-  let refused = true;
-  let fnpSaid: string;
-  // Browsers coarsen performance.now(), so a very fast run reads as zero.
-  const ms = !Number.isFinite(r.ms) ? "" : r.ms < 0.1 ? "under 0.1 ms" : r.ms < 1 ? `${r.ms.toFixed(2)} ms` : `${r.ms.toFixed(1)} ms`;
-  const foot = `<p class="ms">fnp_io::load_auto · WebAssembly${ms ? ` · ${ms}` : ""}</p>`;
-  if (r.ok) {
-    refused = false;
-    const what =
-      r.format === "npz"
-        ? `an .npz archive with ${r.members.length} member${r.members.length === 1 ? "" : "s"}${r.members.length ? `: ${r.members.map((m: any) => `${escape(m.name)} ${fmtShape(m.shape)} ${escape(m.descr)}`).join(", ")}` : ""}`
-        : `shape ${fmtShape(r.shape)}, dtype <code>${escape(r.descr)}</code>, ${grouped(r.payload_bytes)} payload bytes`;
-    // What fnp-io verified before it trusted the file enough to allocate for it.
-    const checks =
-      r.format === "npz"
-        ? ["End record and member count, at most 4,096", "Declared size, at most 2 GiB decoded", "Each member’s .npy header, as below"]
-        : ["Magic string and format version", "Header length, at most 64 KiB", "Header dictionary and dtype", "Rank, at most 32", "Element count, overflow-checked", "Payload length against the shape"];
-    html = `<div class="verdict-panel ok" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">${ICON_OK}Loaded</p><p class="detail">${what}</p><ul class="checks">${checks
-      .map((c) => `<li>${ICON_OK}${c}</li>`)
-      .join("")}</ul>${foot}</div>`;
-    fnpSaid = "fnp-io loaded it";
-  } else if (r.error?.kind === "engine") {
-    html = `<div class="verdict-panel wait" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">The engine did not run</p><p class="detail">${escape(failure(r, "fnp-io"))}</p></div>`;
-    fnpSaid = "the engine did not run";
-  } else {
-    const e = r.error ?? { kind: "unknown", message: "no reason given" };
-    html = `<div class="verdict-panel refuse" data-fnp><p class="who">fnp-io <span>(in this tab)</span></p><p class="state">${ICON_NO}Refused</p><p class="detail"><code>${escape(e.kind).replace("::", "::<wbr>")}</code>${e.code ? ` <span class="code">${escape(e.code)}</span>` : ""}</p><p class="detail msg">${escape(e.message)}</p>${foot}</div>`;
-    fnpSaid = `fnp-io refused it${e.code ? ` with ${e.code}` : ""}`;
+export function numpySaid(n: Recorded["numpy"]) {
+  const msg = n.message ?? "";
+  if (n.loaded) return { what: "opens it", why: (n.summary ?? "").replace(/(\d+) (\w+)\(s\)/g, (_, k, w) => `${k} ${w}${k === "1" ? "" : "s"}`), trusted: true };
+  const alloc = /Unable to allocate ([\d.]+ \w+)/.exec(msg);
+  if (alloc) return { what: `asks for ${alloc[1]}`, why: n.exception ?? "", trusted: true };
+  const header = /reading array header, expected (\d+) bytes/.exec(msg);
+  if (header) {
+    const b = Number(header[1]);
+    return { what: `expects a ${b % 1e6 === 0 ? `${grouped(b / 1e6)} MB` : `${grouped(b)}-byte`} header`, why: n.exception ?? "", trusted: true };
   }
-  const note = rec.numpy ? NOTES[id]?.(refused, rec.numpy.loaded) : null;
-  return { html, fnpSaid, note: note ?? null };
+  return { what: "refuses it too", why: n.exception ?? "", trusted: false };
 }
 
-/** The request that has fnp-io read a file. */
-export const request = (rec: Recorded) => (rec.b64 ? { b64: rec.b64, allow_pickle: false } : { hex: rec.hex, allow_pickle: false });
+/** A time as a card prints it; browsers coarsen performance.now(), so a very fast run reads as zero. */
+const took = (ms: number) => (!Number.isFinite(ms) ? "" : ms < 0.1 ? "under 0.1 ms" : ms < 1 ? `${ms.toFixed(2)} ms` : `${ms.toFixed(1)} ms`);
+
+/** fnp-io's line on a card, from its reply: refused with a reason code, loaded, or not run. */
+export function fnpLine(r: Reply) {
+  const head = `<span class="hc-who">fnp-io</span>`;
+  if (r.error?.kind === "engine") return `${head}<span class="hc-what">did not run</span><code class="hc-code">${escape(failure(r, "fnp-io"))}</code>`;
+  if (r.ok) return `${head}<span class="hc-what">loaded it</span><span class="tm">${took(r.ms)}</span><code class="hc-code">${escape(r.format ?? "")}</code>`;
+  // A narrow card wraps a long reason code at its underscores, not in the middle of a word.
+  const code = escape(r.error?.code ?? r.error?.kind ?? "").replaceAll("_", "_<wbr>");
+  return `${head}<span class="hc-what">refused it</span><span class="tm">${took(r.ms)}</span><code class="hc-code">${code}</code>`;
+}
+
+/** A crafted file's card. `fnp` is fnp-io's line (the build writes it unseen; the script writes the tab's own). */
+export function cardHtml(id: string, label: string, rec: Recorded, fnp: string) {
+  const n = numpySaid(rec.numpy);
+  const note = NOTES[id]?.(true, rec.numpy.loaded) ?? "";
+  return `<li><details class="hc${n.trusted ? " trusted" : ""}" data-file="${id}"><summary><span class="hc-top"><span class="hc-name">${escape(label)}</span><span class="hc-size">${grouped(rec.hex.length / 2)} B</span></span><span class="hc-row np"><span class="hc-who">NumPy</span><span class="hc-what">${escape(n.what)}</span><span class="hc-why">${escape(n.why)}</span></span><span class="hc-row fnp" data-fnp>${fnp}</span><span class="hc-more">See the bytes</span></summary><div class="hc-body"><p class="hc-note">${escape(note)}</p><div data-bytes></div></div></details></li>`;
+}
+
+/* ---------- The X-ray ---------- */
+
+/** NumPy's dtype name for a .npy descriptor such as "<f8" or "|u1". */
+const dtypeOf = (descr: string) => {
+  const m = /^[<>|=]?([biufc])(\d+)$/.exec(descr);
+  if (!m) return descr;
+  const size = Number(m[2]) * 8;
+  return { b: "bool", i: `int${size}`, u: `uint${size}`, f: `float${size}`, c: `complex${size}` }[m[1] as "b"];
+};
+const itemsize = (descr: string) => Number(/(\d+)$/.exec(descr)?.[1] ?? NaN);
+/** A byte budget as the checklist prints it: 64 KiB, 2 GiB. */
+const size = (b: number) => (b >= 2 ** 30 && b % 2 ** 30 === 0 ? `${b / 2 ** 30} GiB` : b >= 1024 && b % 1024 === 0 ? `${b / 1024} KiB` : `${grouped(b)} bytes`);
+const shortNum = (v: unknown) => {
+  const x = Number(v);
+  return Number.isFinite(x) ? String(Number(x.toPrecision(6))) : String(v);
+};
+
+/**
+ * What the X-ray says about a file fnp-io read (`r`): its name and size, shape and dtype, the checks fnp-io made before
+ * it allocated, and the numbers fnp-ufunc computed from it. Always the same lines, so the panel never changes height.
+ */
+export function xrayHtml(name: string, bytes: Uint8Array, r: Reply, b: Budgets) {
+  const ok = (t: string) => `<li class="ok">${t}</li>`;
+  const no = (t: string) => `<li class="no">${t}</li>`;
+  const blank = "<li>&nbsp;</li>";
+  const top = `<p class="xr-name"><b>${escape(name)}</b><span>${grouped(bytes.length)} bytes</span></p>`;
+  // One line that never wraps (hardened.css), so the time needs no box of its own.
+  const time = (verb: string) => `<p class="xr-time">${verb} in <span class="tm">${took(r.ms)}</span>, in this tab</p>`;
+  if (r.error?.kind === "engine")
+    return `${top}<p class="xr-shape bad">The engine did not run</p><ul class="xr-checks">${no(escape(failure(r, "fnp-io")))}${blank}${blank}${blank}</ul><p class="xr-stats">&nbsp;</p><p class="xr-time">&nbsp;</p>`;
+  if (!r.ok)
+    return `${top}<p class="xr-shape bad">Refused: <code>${escape(r.error?.code ?? r.error?.kind ?? "")}</code></p><ul class="xr-checks">${no(escape(r.error?.message ?? ""))}${no("Nothing allocated for the array")}${no("Nothing decoded")}${blank}</ul><p class="xr-stats">&nbsp;</p>${time("fnp-io refused it")}`;
+  if (r.format === "npz") {
+    const members = (r.members as { name: string; shape: number[]; descr: string }[]) ?? [];
+    return `${top}<p class="xr-shape">.npz archive, ${members.length} member${members.length === 1 ? "" : "s"}</p><ul class="xr-checks">${ok(`${members.length} members, at most ${grouped(b.members)}`)}${ok(`Declared size within ${size(b.archive)} decoded`)}${ok(
+      escape(members.slice(0, 3).map((m) => `${m.name} ${fmtShape(m.shape)} ${m.descr}`).join(", ") || "no members"),
+    )}${blank}</ul><p class="xr-stats">&nbsp;</p>${time("fnp-io read it")}`;
+  }
+  if (r.format !== "npy") return `${top}<p class="xr-shape">${escape(String(r.format))}</p><ul class="xr-checks">${blank}${blank}${blank}${blank}</ul><p class="xr-stats">&nbsp;</p>${time("fnp-io read it")}`;
+  const shape = r.shape as number[];
+  const each = itemsize(r.descr);
+  const st = r.stats;
+  return `${top}<p class="xr-shape">shape ${fmtShape(shape)} · ${escape(dtypeOf(r.descr) ?? r.descr)} <code>${escape(r.descr)}</code></p><ul class="xr-checks">${ok(
+    `Magic string, format version ${(r.version as number[]).join(".")}`,
+  )}${ok(`Header ${grouped(headerLength(bytes))} bytes, budget ${size(b.header)}`)}${ok(`Rank ${shape.length}, at most ${b.rank}`)}${ok(
+    Number.isFinite(each) ? `${grouped(r.count)} × ${each} byte${each === 1 ? "" : "s"} = ${grouped(r.payload_bytes)}-byte payload` : `${grouped(r.payload_bytes)}-byte payload, as the shape says`,
+  )}</ul><p class="xr-stats">${st ? `min ${escape(shortNum(st.min))} · max ${escape(shortNum(st.max))} · mean ${escape(shortNum(st.mean))}` : "&nbsp;"}</p>${time("fnp-io read it")}`;
+}
+
+/** The X-ray's picture of what fnp-io decoded: a 2-D uint8 array as an image, 1-D as a waveform, a table otherwise. */
+function preview(canvas: HTMLCanvasElement, table: HTMLElement, r: any, w: number, h: number) {
+  const ratio = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.round(w * ratio));
+  canvas.height = Math.max(1, Math.round(h * ratio));
+  const ctx = canvas.getContext("2d")!;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  table.innerHTML = "";
+  if (r && !r.ok && r.error?.kind !== "engine") table.innerHTML = `<p class="xr-none">0 bytes allocated</p>`;
+  if (!r?.ok) return;
+  const W = canvas.width;
+  const H = canvas.height;
+  const grey = r.descr === "|u1" || r.descr === "u1";
+  const shape0 = (r.shape as number[] | undefined) ?? [];
+  // A picture for an 8-bit image or any array wide enough in both directions to look like one; a table of a few
+  // columns (342 penguins × 4 measurements) reads better as its numbers.
+  if (r.grid?.values && (grey || Math.min(shape0[0] ?? 0, shape0[1] ?? 0) >= 16)) {
+    // A picture of the array: grey for 8-bit values, a heatmap otherwise; block means, at most 96 × 96 (the engine's).
+    const { rows, cols, values, channels } = r.grid as { rows: number; cols: number; values: (number | null)[]; channels?: number };
+    const img = new ImageData(cols, rows);
+    for (let i = 0; i < rows * cols; i++) {
+      let rgb: number[];
+      if (channels === 3) rgb = [0, 1, 2].map((c) => Math.round((values[i * 3 + c] ?? 0) * 255));
+      else if (grey) rgb = [0, 0, 0].map(() => Math.round((values[i] ?? 0) * 255));
+      else rgb = ramp(values[i] ?? 0);
+      img.data.set([...rgb, values[i] === null ? 0 : 255], i * 4);
+    }
+    const shape = (r.shape as number[]) ?? [rows, cols];
+    const scale = Math.min(W / (shape[1] ?? cols), H / (shape[0] ?? rows));
+    const dw = (shape[1] ?? cols) * scale;
+    const dh = (shape[0] ?? rows) * scale;
+    // Through a bitmap of its own so it scales smoothly.
+    const small = new OffscreenCanvas(cols, rows);
+    small.getContext("2d")!.putImageData(img, 0, 0);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(small, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    return;
+  }
+  if (r.line?.points?.length > 1) {
+    // A 1-D array as a waveform, from the engine's block means.
+    const pts = (r.line.points as (number | null)[]).map((p) => p ?? 0);
+    const lo = Math.min(0, ...pts);
+    const hi = Math.max(0, ...pts);
+    const y = (v: number) => H - 4 * ratio - ((v - lo) / (hi - lo || 1)) * (H - 8 * ratio);
+    ctx.fillStyle = "#fb7185";
+    const bw = W / pts.length;
+    pts.forEach((p, i) => {
+      const a = y(0);
+      const b = y(p);
+      ctx.fillRect(i * bw, Math.min(a, b), Math.max(1, bw * 0.8), Math.max(1, Math.abs(b - a)));
+    });
+    return;
+  }
+  // Anything else: its first values, as NumPy prints them, in the array's own rows.
+  const first = (r.preview as string[] | undefined) ?? [];
+  const shape = r.shape as number[];
+  const cols = shape.length === 2 ? Math.min(shape[1]!, 6) : Math.min(first.length, 4);
+  const per = shape.length === 2 ? shape[1]! : cols;
+  let rows = "";
+  for (let i = 0; i < 6 && i * per < first.length; i++)
+    rows += `<tr>${first
+      .slice(i * per, i * per + cols)
+      .map((v) => `<td>${escape(v)}</td>`)
+      .join("")}</tr>`;
+  table.innerHTML = rows ? `<table><tbody>${rows}</tbody></table>` : "";
+}
 
 export default async function hostile(root: HTMLElement) {
   warm();
   const box = $(root, "[data-hostile]");
-  const out = $(box, "[data-out]");
-  // The dump is rebuilt on every choice; only this one-line verdict is announced.
   const said = $(box, "[data-said]");
   quietUntilUsed(root, said);
-  const numpyName = numpyNameOf(box.dataset.numpy ?? "");
-  const files = embedded<[string, string, string][]>(root, "files");
-  const buttons = $$<HTMLButtonElement>(box, "[data-file]");
-  const recorded: Record<string, Recorded> = await (await fetch(box.dataset.src!)).json();
+  const budgets = embedded<Budgets>(root, "budgets");
+  const recorded: Promise<Record<string, Recorded>> = fetch(box.dataset.src!).then((r) => r.json());
+  const cards = $$<HTMLDetailsElement>(box, "details.hc");
 
-  let current = buttons.find((b) => b.getAttribute("aria-pressed") === "true")?.dataset.file ?? files[0]![0];
+  /* ---------- The cards: every crafted file through fnp-io, then every card's line in one update ---------- */
+  async function verdicts() {
+    const files = await recorded;
+    const lines: [HTMLElement, string][] = [];
+    for (const card of cards) {
+      const rec = files[card.dataset.file!];
+      if (!rec) continue;
+      // `call` never rejects: a missing or crashed engine comes back as an error of kind "engine".
+      const r = await call("npy_load", { hex: rec.hex, allow_pickle: false });
+      lines.push([$(card, "[data-fnp]"), fnpLine(r)]);
+    }
+    for (const [el, html] of lines) el.innerHTML = html;
+  }
+  // A card's bytes are drawn the first time it opens.
+  for (const card of cards)
+    card.addEventListener("toggle", async () => {
+      const at = $(card, "[data-bytes]");
+      if (!card.open || at.childElementCount) return;
+      const rec = (await recorded)[card.dataset.file!];
+      if (rec) at.innerHTML = bytesHtml(card.dataset.file!, rec.hex);
+      const fnp = $(card, "[data-fnp]");
+      const code = fnp.querySelector(".hc-code")?.textContent;
+      said.textContent = `${$(card, ".hc-name").textContent}: NumPy ${$(card, ".hc-row.np .hc-what").textContent}; fnp-io ${fnp.querySelector(".hc-what")?.textContent ?? ""}${code ? ` with ${code}` : ""}.`;
+    });
+
+  /* ---------- The X-ray ---------- */
+  const xr = $(box, "[data-xray]");
+  const facts = $(xr, "[data-xr]");
+  const canvas = $<HTMLCanvasElement>(xr, "[data-xr-pic]");
+  const table = $(xr, "[data-xr-table]");
+  const samples = $$<HTMLButtonElement>(xr, "[data-sample]");
+  const ownInput = $<HTMLInputElement>(xr, "[data-own-input]");
+  let picW = 0;
+  let picH = 0;
+  let shown: any;
+  new ResizeObserver(([e]) => {
+    if (!e) return;
+    picW = e.contentRect.width;
+    picH = e.contentRect.height;
+    if (shown) preview(canvas, table, shown, picW, picH);
+  }).observe(canvas);
   let revision = 0;
-  let verdict = "";
-  let lastWidth = 0;
-
-  const perRow = () => (out.clientWidth < ROW_BREAK ? 8 : 16);
-
-  function render(id: string) {
-    const rec = recorded[id];
-    const meta = files.find((f) => f[0] === id);
-    if (!rec || !meta) return;
-    lastWidth = out.clientWidth;
-    out.innerHTML = fileHtml(meta, rec, perRow(), numpyName);
-    if (verdict) fill(id, verdict);
-  }
-
-  function fill(id: string, html: string) {
-    const panel = out.querySelector<HTMLElement>("[data-fnp]");
-    if (panel) panel.outerHTML = html;
-  }
-
-  const strip = $(box, ".files");
-  /** On narrow screens the list is a strip that scrolls sideways: keep the chosen file in view, without moving the page. */
-  function reveal(button: HTMLElement) {
-    if (strip.scrollWidth <= strip.clientWidth + 1) return;
-    const s = strip.getBoundingClientRect();
-    const b = button.getBoundingClientRect();
-    if (b.left >= s.left && b.right <= s.right) return;
-    strip.scrollTo({ left: strip.scrollLeft + b.left - s.left - 16, behavior: reduced() ? "auto" : "smooth" });
-  }
-
-  /**
-   * Shows a file and has fnp-io read it. The first file's view, as it stands once fnp-io answers, is in the page
-   * already, unseen (hardened.ts): it is written once, when the answer comes, so the figure does not change height.
-   */
-  async function select(id: string, first = false) {
-    current = id;
-    verdict = "";
-    for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.file === id));
-    const chosen = buttons.find((b) => b.dataset.file === id);
-    if (chosen) reveal(chosen);
-    if (first) lastWidth = out.clientWidth;
-    else render(id);
+  /** Reads bytes through fnp-io and writes the X-ray, all in one update. */
+  async function read(name: string, bytes: Uint8Array, b64: string) {
     const mine = ++revision;
-    const rec = recorded[id]!;
-    // `call` never rejects: a missing or crashed engine comes back as an error of kind "engine".
-    const r = await call("npy_load", request(rec));
+    const r = await call("npy_load", { b64, allow_pickle: false });
     if (mine !== revision) return;
-    const { html, fnpSaid, note } = verdictOf(id, rec, r);
-    verdict = html;
-    if (first) render(id);
-    else fill(id, html);
-    const compare = out.querySelector<HTMLElement>("[data-compare]");
-    if (compare) {
-      compare.textContent = note ?? "";
-      compare.hidden = !note;
-    }
-    if (!rec.numpy) preview(r);
-    const meta = files.find((f) => f[0] === id);
-    const numpySaid = !rec.numpy ? "" : rec.numpy.loaded ? `; ${numpyName} loaded it` : `; ${numpyName} raised ${rec.numpy.exception ?? "an error"}`;
-    said.textContent = `${meta?.[1] ?? id}: ${fnpSaid}${numpySaid}.`;
+    shown = r;
+    facts.innerHTML = xrayHtml(name, bytes, r, budgets);
+    if (picW) preview(canvas, table, r, picW, picH);
+    said.textContent = r.ok
+      ? `${name}: fnp-io loaded it${r.shape ? `, shape ${fmtShape(r.shape)}, ${dtypeOf(r.descr)}` : ""}.`
+      : `${name}: ${r.error?.kind === "engine" ? "the engine did not run" : `fnp-io refused it with ${r.error?.code ?? r.error?.kind}`}.`;
   }
-
-  /** What is inside a file the reader opened: its numbers, a picture of a 2-D array, the first values. */
-  function preview(r: any) {
-    const panel = out.querySelector<HTMLElement>("[data-preview]");
-    if (!panel) return;
-    if (!r.ok) {
-      panel.outerHTML = `<div class="verdict-panel refuse preview" data-preview><p class="who">Inside the file</p><p class="state">Nothing read</p><p class="detail">fnp-io stopped before allocating anything, so no part of the file was trusted.</p></div>`;
+  const press = (file: string | null) => {
+    for (const s of samples) s.setAttribute("aria-pressed", String(s.dataset.sample === file));
+  };
+  async function sample(file: string) {
+    press(file);
+    const res = await fetch(`/samples/${file}`);
+    if (!res.ok) {
+      said.textContent = `${file} did not load.`;
       return;
     }
-    const st = r.stats;
-    const short = (v: unknown) => {
-      const x = Number(v);
-      return Number.isFinite(x) ? String(Number(x.toPrecision(6))) : String(v);
-    };
-    const stats = st ? `<dl class="pv-stats"><div><dt>min</dt><dd>${escape(short(st.min))}</dd></div><div><dt>max</dt><dd>${escape(short(st.max))}</dd></div><div><dt>mean</dt><dd>${escape(short(st.mean))}</dd></div></dl>` : "";
-    const first = (r.preview as string[] | undefined)?.slice(0, 12) ?? [];
-    panel.outerHTML = `<div class="verdict-panel ok preview" data-preview><p class="who">Inside the file <span>(decoded in this tab)</span></p>${
-      r.grid?.values || r.line ? `<canvas class="pv-map" data-map role="img" aria-label="${r.grid ? "A picture of the array’s values" : "The array’s values as a line"}"></canvas>` : ""
-    }${stats}${first.length ? `<p class="detail pv-first"><code>${first.map(escape).join(", ")}${(r.preview?.length ?? 0) > first.length ? ", …" : ""}</code></p>` : ""}</div>`;
-    const canvas = out.querySelector<HTMLCanvasElement>("[data-map]");
-    if (r.grid?.values && canvas) {
-      // A 2-D array as a heatmap, or an RGB image in its own colours; block means, at most 96 × 96.
-      const { rows, cols, values, channels } = r.grid as { rows: number; cols: number; values: number[]; channels?: number };
-      const rgb = channels === 3;
-      canvas.width = cols;
-      canvas.height = rows;
-      // Drawn at the array's own proportions, which the downsampled grid may not keep.
-      const shape = (r.shape as number[] | undefined) ?? [rows, cols];
-      const [h, w] = [shape[0] ?? rows, shape[1] ?? cols];
-      canvas.style.aspectRatio = `${w} / ${h}`;
-      canvas.style.width = `min(100%, ${(15 * w) / h}rem)`;
-      const ctx = canvas.getContext("2d")!;
-      for (let y = 0; y < rows; y++)
-        for (let x = 0; x < cols; x++) {
-          const i = y * cols + x;
-          ctx.fillStyle = rgb
-            ? `rgb(${Math.round(values[i * 3]! * 255)} ${Math.round(values[i * 3 + 1]! * 255)} ${Math.round(values[i * 3 + 2]! * 255)})`
-            : ramp(values[i]!);
-          ctx.fillRect(x, y, 1, 1);
-        }
-    } else if (r.line?.points?.length > 1 && canvas) {
-      // A 1-D array as a line, from block means of at most 512 points.
-      const pts = r.line.points as number[];
-      canvas.width = 640;
-      canvas.height = 200;
-      canvas.style.aspectRatio = "16 / 5";
-      canvas.style.width = "100%";
-      canvas.style.imageRendering = "auto";
-      const ctx = canvas.getContext("2d")!;
-      const lo = Math.min(...pts);
-      const hi = Math.max(...pts);
-      ctx.strokeStyle = "#ed6925";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      pts.forEach((p, i) => {
-        const x = (i / (pts.length - 1)) * 636 + 2;
-        const y = 196 - ((p - lo) / (hi - lo || 1)) * 192;
-        if (i) ctx.lineTo(x, y);
-        else ctx.moveTo(x, y);
-      });
-      ctx.stroke();
-    } else canvas?.remove();
+    const blob = await res.blob();
+    await read(file, new Uint8Array(await blob.arrayBuffer()), await base64(blob));
   }
+  for (const s of samples) s.addEventListener("click", () => void sample(s.dataset.sample!));
 
-  /* ---------- A file of the reader's own ---------- */
-  const ownInput = box.querySelector<HTMLInputElement>("[data-own-input]");
+  /* ---------- A file of the reader's own: read in this tab, never sent anywhere ---------- */
   async function openOwn(file: File) {
+    press(null);
     if (file.size > OWN_LIMIT) {
+      ++revision;
+      shown = undefined;
+      facts.innerHTML = `<p class="xr-name"><b>${escape(file.name)}</b><span>${grouped(file.size)} bytes</span></p><p class="xr-shape bad">Larger than the ${OWN_LIMIT / 1024 / 1024} MiB this page reads</p><ul class="xr-checks"><li>fnp_io itself takes far larger files from Rust or Python.</li><li>&nbsp;</li><li>&nbsp;</li><li>&nbsp;</li></ul><p class="xr-stats">&nbsp;</p><p class="xr-time">&nbsp;</p>`;
+      if (picW) preview(canvas, table, undefined, picW, picH);
       said.textContent = `${file.name} is ${grouped(file.size)} bytes; this page opens files up to ${grouped(OWN_LIMIT)} bytes.`;
-      out.innerHTML = `<p class="what"><b>${escape(file.name)}.</b> ${grouped(file.size)} bytes: larger than the ${OWN_LIMIT / 1024 / 1024} MiB this demo reads. fnp_io itself takes far larger files from Rust or Python.</p>`;
       return;
     }
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    recorded.own = { hex: "", bytes, b64: await base64(file) };
-    const entry: [string, string, string] = ["own", file.name, `${grouped(bytes.length)} bytes of your own, read by fnp-io in this tab. Nothing is uploaded.`];
-    const at = files.findIndex((f) => f[0] === "own");
-    if (at >= 0) files[at] = entry;
-    else files.push(entry);
-    for (const b of buttons) b.setAttribute("aria-pressed", "false");
-    await select("own");
+    await read(file.name, new Uint8Array(await file.arrayBuffer()), await base64(file));
   }
-  ownInput?.addEventListener("change", () => {
+  ownInput.addEventListener("change", () => {
     const file = ownInput.files?.[0];
     if (file) void openOwn(file);
     ownInput.value = "";
   });
-  // Drop a file anywhere on the figure.
-  box.addEventListener("dragover", (e) => {
+  xr.addEventListener("dragover", (e) => {
     e.preventDefault();
-    box.dataset.drop = "";
+    xr.dataset.drop = "";
   });
-  box.addEventListener("dragleave", () => delete box.dataset.drop);
-  box.addEventListener("drop", (e) => {
+  xr.addEventListener("dragleave", () => delete xr.dataset.drop);
+  xr.addEventListener("drop", (e) => {
     e.preventDefault();
-    delete box.dataset.drop;
+    delete xr.dataset.drop;
     const file = e.dataTransfer?.files?.[0];
     if (file) void openOwn(file);
   });
 
-  for (const b of buttons) b.addEventListener("click", () => void select(b.dataset.file!));
-  // Arrow keys move between files, as in a list of options.
-  box.querySelector(".files")!.addEventListener("keydown", (e) => {
-    const k = (e as KeyboardEvent).key;
-    if (k !== "ArrowDown" && k !== "ArrowUp" && k !== "ArrowLeft" && k !== "ArrowRight") return;
-    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    if (i < 0) return;
-    e.preventDefault();
-    const next = buttons[(i + (k === "ArrowDown" || k === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length]!;
-    next.focus();
-    void select(next.dataset.file!);
-  });
-
-  // Re-lay the dump when its width crosses the row-length threshold.
-  let timer = 0;
-  new ResizeObserver(() => {
-    clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      if ((out.clientWidth < ROW_BREAK) !== (lastWidth < ROW_BREAK)) {
-        const note = out.querySelector<HTMLElement>("[data-compare]")?.textContent ?? "";
-        render(current);
-        const compare = out.querySelector<HTMLElement>("[data-compare]");
-        if (compare) {
-          compare.textContent = note;
-          compare.hidden = !note;
-        }
-      }
-    }, 120);
-  }).observe(out);
-
-  await select(current, true);
+  const first = samples.find((s) => s.getAttribute("aria-pressed") === "true")?.dataset.sample;
+  await Promise.all([verdicts(), first ? sample(first) : Promise.resolve()]);
 }

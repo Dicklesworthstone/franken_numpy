@@ -1,7 +1,7 @@
 /**
  * The two sections between the hero and the first chapter: what FrankenNumPy is, as a strip of four steps and six
- * cards drawn from the same data the chapters use, and the jobs it changes, each told as how it goes today and how
- * it goes with FrankenNumPy.
+ * cards drawn from the same data the chapters use, and the jobs it changes, all in one grid: each job's row puts how
+ * it goes with NumPy beside how it goes with FrankenNumPy.
  */
 import { dropin } from "./chapters/dropin";
 import { exact } from "./chapters/exact";
@@ -9,9 +9,10 @@ import { hardened } from "./chapters/hardened";
 import { live } from "./chapters/live";
 import { rust } from "./chapters/rust";
 import { speed } from "./chapters/speed";
-import { best, code, crateStats, divergences, dropin as suite, oracle, perf, tiers } from "./data";
+import { admissionCapGiB, best, code, crateStats, divergences, dropin as suite, oracle, perf, tiers } from "./data";
 import { escape } from "./layout";
-import { copy, grouped, icon, title } from "./parts";
+import { copy, grouped, icon, ICONS, title } from "./parts";
+import * as verified from "./verified";
 
 /* ---------- Numbers the cards and jobs quote ---------- */
 const cell = (name: string) => {
@@ -30,9 +31,11 @@ const isin = cell("isin f64 16M x 65,536");
 const translate = cell("strings.translate U16 x 65,536");
 const owned = Object.values(tiers).filter((t) => t === "fnp").length;
 const passRate = ((suite.swapPass / suite.numpyPass) * 100).toFixed(1);
+/** The crafted file whose shape multiplies past 2^64: its size, and what NumPy asked for when it read it. */
 const overflow = oracle.hostile.size_overflow;
-const overflowAsk = overflow?.numpy.message?.match(/allocate ([\d.]+ \w+)/)?.[1] ?? "96.0 GiB";
-const overflowBytes = (overflow?.hex.length ?? 288) / 2;
+const overflowAsk = overflow?.numpy.message?.match(/allocate ([\d.]+ \w+)/)?.[1];
+if (!overflow || !overflowAsk) throw Error("The oracle has no NumPy allocation message for the size-overflow file");
+const overflowBytes = overflow.hex.length / 2;
 /** The divergence ledger's rows by kind: hardened-mode guards, the other deliberate rows (rounding), and NumPy bugs fixed. */
 const hardenedOnly = divergences.filter((d) => d.id.startsWith("DIV-HARDENED-")).length;
 const deliberate = divergences.filter((d) => d.disposition === "intentional").length;
@@ -300,172 +303,132 @@ const bento = `<ul class="bento">${cards
   )
   .join("")}</ul>`;
 
-/* ---------- The jobs ---------- */
+/* ---------- The jobs: one row each, NumPy today beside FrankenNumPy, all in view ---------- */
+/** The pictures beside a job's few words: what it takes today, and what changes. Drawn on a 24-unit grid. */
+const JOB_ICONS = {
+  rewrite: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
+  swap: '<path d="M4 8h14m0 0-3-3m3 3-3 3"/><path d="M20 16H6m0 0 3-3m-3 3 3 3"/>',
+  python: ICONS.python,
+  crab: ICONS.crab,
+  alert: '<path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.3"/>',
+  shield: ICONS.shield,
+  hourglass: '<path d="M7 3h10M7 21h10M8 3c0 5 8 5 8 9s-8 4-8 9M16 3c0 5-8 5-8 9s8 4 8 9"/>',
+  gauge: ICONS.gauge,
+  table: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 10h16M10 10v9"/>',
+  bug: '<path d="M8.5 9.5a3.5 3.5 0 0 1 7 0V14a3.5 3.5 0 0 1-7 0z"/><path d="M12 10.5V17M5 12.5h3.5M15.5 12.5H19M6 7.5l2.6 2M18 7.5l-2.6 2M6 18l2.6-2M18 18l-2.6-2"/>',
+  ledger: ICONS.ledger,
+};
+/** One side of a job that is not a timing: its picture and a few words. */
+type Said = [icon: keyof typeof JOB_ICONS, text: string];
 interface Job {
   name: string;
+  /** Where the evidence is. */
   href: string;
-  today: string;
-  after: string;
+  /** The call or the case, in a few words (`code` allowed). */
+  what: string;
+  /** NumPy's side and FrankenNumPy's: the two times in µs of a measured call, or what happens, in a few words. */
+  numpy: number | Said;
+  fnp: number | Said;
   big: string;
   small: string;
-  /** A picture of the difference: two timings, or the lines that show it. */
-  show: string;
 }
-
-/** NumPy's time and FrankenNumPy's, as two bars on one linear scale. */
-const race = (numpyUs: number, fnpUs: number) =>
-  `<div class="race" role="img" aria-label="NumPy ${took(numpyUs)}, FrankenNumPy ${took(fnpUs)}"><div class="lane"><span>NumPy</span><i style="--w:100%"></i><b class="num">${took(numpyUs)}</b></div><div class="lane fnp"><span>FrankenNumPy</span><i style="--w:${Math.max(0.6, (fnpUs / numpyUs) * 100).toFixed(2)}%"></i><b class="num">${took(fnpUs)}</b></div></div>`;
-/** Lines of a session, escaped; a leading `# ` or `// ` line is a comment. */
-const lines = (label: string, ...rows: string[]) =>
-  `<pre class="code job-code" tabindex="0" aria-label="${escape(label)}">${rows
-    .map((r) => (/^(#|\/\/) /.test(r) ? `<span class="c">${escape(r)}</span>` : r.startsWith("! ") ? `<span class="bad">${escape(r.slice(2))}</span>` : r.startsWith("= ") ? `<span class="good">${escape(r.slice(2))}</span>` : escape(r)))
-    .join("\n")}</pre>`;
-/** The value a float64 draw's bits hold, as Python prints it. */
-const drawn = (hex: string) => {
-  const v = new DataView(new ArrayBuffer(8));
-  v.setBigUint64(0, BigInt(`0x${hex}`));
-  return String(v.getFloat64(0));
+/** A scorecard cell's name as the page sets it: `matmul f16 256×256`. */
+const opName = (c: { cell: string }) => c.cell.replace(/(\d)x(\d)/g, "$1×$2").replace(/ x /g, " × ");
+/** A timed job: NumPy's time and FrankenNumPy's, the two bars on one scale. "Same bytes" is the scorecard's own check. */
+const timed = (name: string, href: string, c: { cell: string; numpyUs: number; fnpUs: number; speedup: number; equal: boolean }): Job => {
+  if (!c.equal) throw Error(`The perf scorecard does not record equal outputs for "${c.cell}"`);
+  return { name, href, what: opName(c), numpy: c.numpyUs, fnp: c.fnpUs, big: times(c.speedup), small: "faster, same bytes" };
 };
-const firstDraws = (oracle.rng.series["PCG64DXSM/12345"]?.standard_normal ?? []).slice(0, 3).map(drawn);
-const ledgerBar = [
-  ["Safety guards", hardenedOnly, "h"],
-  ["Reproducible rounding", deliberate - hardenedOnly, "r"],
-  ["NumPy bugs, fixed", divergences.length - deliberate, "u"],
-] as const;
+/** The hardened mode's example call, `np.zeros(10**ZEROS_EXP)`: float64 elements of 8 bytes each. */
+const ZEROS_EXP = 10;
+const zerosGB = (10 ** ZEROS_EXP * 8) / 1e9;
+const crafted = verified.hostile.filter((h) => h.id !== "valid");
+const refusedFiles = crafted.filter((h) => h.refused).length;
+const promotionChecked = verified.kinds.promotion;
 const jobs: Job[] = [
   {
     name: "Try it without porting anything",
     href: "#suite",
-    today: "Moving to another array library means rewriting code against a new API, then learning its quirks in production.",
-    after: `Change one import. All ${oracle.surface.length} names in \`numpy.__all__\` answer, and ${grouped(suite.swapPass)} of the ${grouped(suite.numpyPass)} NumPy tests that pass on NumPy pass with the swap made.`,
+    what: "`import fnp_python as np`",
+    numpy: ["rewrite", "Rewrite for a new API"],
+    fnp: ["swap", "Change one import"],
     big: `${passRate}%`,
-    small: "of NumPy’s own tests pass with the swap",
-    show: `${lines("The one-line change", "! - import numpy as np", "= + import fnp_python as np")}<div class="meter" role="img" aria-label="${grouped(suite.swapPass)} of ${grouped(suite.numpyPass)} tests pass"><i style="--w:${passRate}%"></i></div><p class="meter-cap"><b class="num">${grouped(suite.swapPass)}</b> of ${grouped(suite.numpyPass)} NumPy tests, across ${suite.modules} test modules</p>`,
+    small: `${grouped(suite.swapPass)}/${grouped(suite.numpyPass)} tests`,
   },
-  {
-    name: "Run float16 math at full speed",
-    href: "#scorecard",
-    today: `NumPy has no BLAS for float16, so \`np.matmul\` on two 256 × 256 float16 matrices runs a generic loop: ${took(fp16.numpyUs)}.`,
-    after: `fnp_python’s Rust kernel takes ${took(fp16.fnpUs)} and returns the same bytes.`,
-    big: times(fp16.speedup),
-    small: "float16 matmul, 256 × 256",
-    show: race(fp16.numpyUs, fp16.fnpUs),
-  },
-  {
-    name: "Multiply integer matrices",
-    href: "#scorecard",
-    today: `BLAS has no integer routines. An int64 256 × 256 \`np.matmul\` takes ${took(i64.numpyUs)} in NumPy.`,
-    after: `A Rust integer kernel takes ${took(i64.fnpUs)}, with exact integer results.`,
-    big: times(i64.speedup),
-    small: "int64 matmul, 256 × 256",
-    show: race(i64.numpyUs, i64.fnpUs),
-  },
-  {
-    name: "Test membership in big arrays",
-    href: "#scorecard",
-    today: `\`np.isin\` on 16 million float64 values against 65,536 takes ${took(isin.numpyUs)}.`,
-    after: `fnp_python returns the same boolean mask in ${took(isin.fnpUs)}.`,
-    big: times(isin.speedup),
-    small: "isin, 16M against 65,536",
-    show: race(isin.numpyUs, isin.fnpUs),
-  },
-  {
-    name: "Transform strings in bulk",
-    href: "#scorecard",
-    today: `\`np.strings.translate\` over 65,536 strings of 16 characters takes ${took(translate.numpyUs)}.`,
-    after: `The Rust kernel takes ${took(translate.fnpUs)}, character for character the same.`,
-    big: times(translate.speedup),
-    small: "strings.translate",
-    show: race(translate.numpyUs, translate.fnpUs),
-  },
+  timed("Run float16 math at full speed", "#scorecard", fp16),
+  timed("Multiply integer matrices", "#scorecard", i64),
+  timed("Test membership in big arrays", "#scorecard", isin),
+  timed("Transform strings in bulk", "#scorecard", translate),
   {
     name: "Reproduce a random stream anywhere",
     href: "#rng",
-    today: "A seeded NumPy stream can only be drawn again by NumPy. A Rust service, or a second implementation, draws other numbers.",
-    after: `fnp-random draws NumPy’s streams bit for bit for all ${oracle.rng.bitgens.length} bit generators, from Python or from pure Rust.`,
-    big: "64 / 64",
-    small: "bits per draw, compared",
-    show: lines(
-      "The same stream from Python and from Rust",
-      "# Python, with NumPy or fnp_python",
-      "np.random.Generator(np.random.PCG64DXSM(12345)).standard_normal(3)",
-      "// Rust, with fnp-random and no Python",
-      "Generator::from_pcg64_dxsm(12345)?.standard_normal(3)",
-      `= ${firstDraws.join(", ")}`,
-    ),
+    what: `${oracle.rng.bitgens.length} bit generators, any seed`,
+    numpy: ["python", "Drawn by NumPy alone"],
+    fnp: ["crab", "Python or pure Rust"],
+    big: verified.draws.same === verified.draws.total ? grouped(verified.draws.total) : `${grouped(verified.draws.same)}/${grouped(verified.draws.total)}`,
+    small: verified.draws.same === verified.draws.total ? "draws, bit-identical" : "draws bit-identical",
   },
   {
     name: "Open .npy files you didn’t write",
     href: "#hostile",
-    today: `\`np.load\` takes the header at its word. A crafted ${overflowBytes}-byte file asked NumPy for ${overflowAsk}.`,
-    after: "fnp-io checks the header length, rank, element count and payload size before it allocates, and refuses with a named reason. Hardened mode puts the same checks in front of `np.load`. Try it with a file of your own: it is read in this tab and never uploaded.",
-    big: overflowAsk,
-    small: `asked for by a ${overflowBytes}-byte file`,
-    show: lines(
-      "The same crafted file, read by each library",
-      "# NumPy",
-      ">>> numpy.load(f, allow_pickle=False)",
-      `! ${overflow?.numpy.exception ?? "MemoryError"}: ${overflow?.numpy.message ?? ""}`,
-      "// fnp-io",
-      "fnp_io::load_auto(&bytes)",
-      "= Err(HeaderSchemaInvalid(\"shape element-count overflowed\"))",
-    ),
+    what: `a ${overflowBytes}-byte crafted .npy`,
+    numpy: ["alert", `Asks for ${overflowAsk}`],
+    fnp: ["shield", "Refused, reason named"],
+    big: `${refusedFiles}/${crafted.length}`,
+    small: "crafted files refused",
   },
   {
     name: "Cap memory in a long-running service",
     href: "#modes",
-    today: "`np.zeros(10**10)` asks the OS for 80 GB. Under Linux overcommit that usually succeeds, and the process dies later, when the pages are touched.",
-    after: "In hardened mode the call raises MemoryError at once, naming the cap and the variable that sets it, `FNP_HARDENED_MAX_ARRAY_BYTES`.",
-    big: "4 GiB",
-    small: "default admission cap",
-    show: lines(
-      "The same call in hardened mode",
-      ">>> import fnp_python as np",
-      '>>> np.set_runtime_mode("hardened")',
-      ">>> np.zeros(10**10)",
-      "! MemoryError: zeros: requested array of 80000000000 bytes exceeds the hardened admission cap of 4294967296 bytes (FNP_HARDENED_MAX_ARRAY_BYTES)",
-    ),
+    what: `\`np.zeros(10**${ZEROS_EXP})\`, hardened mode`,
+    numpy: ["hourglass", `Asks the OS for ${zerosGB} GB`],
+    fnp: ["gauge", "MemoryError, cap named"],
+    big: `${admissionCapGiB} GiB`,
+    small: "default cap, adjustable",
   },
   {
     name: "Use NumPy’s rules from Rust",
     href: "#code",
-    today: "Rust array crates pick their own broadcasting and promotion rules, so matching NumPy means re-deriving its tables by hand.",
-    after: `\`broadcast_shape\`, \`promote\` and \`fnp_io::save\` give NumPy’s shapes, its ${oracle.promotion.dtypes.length ** 2}-pair promotion table and numpy.save’s bytes, with no Python.`,
-    big: `${oracle.promotion.dtypes.length ** 2} / ${oracle.promotion.dtypes.length ** 2}`,
+    what: "`broadcast_shape` · `promote` · `save`",
+    numpy: ["table", "Re-derive its tables"],
+    fnp: ["crab", "Call them from Rust"],
+    big: `${promotionChecked.same}/${promotionChecked.total}`,
     small: "promotion pairs match",
-    show: lines(
-      "NumPy's rules as Rust functions",
-      "// fnp-ndarray and fnp-dtype, no Python",
-      "assert_eq!(broadcast_shape(&[3, 1, 5], &[4, 5])?, vec![3, 4, 5]);",
-      "assert_eq!(promote(DType::U64, DType::I8), DType::F64);",
-    ),
   },
   {
     name: "Get NumPy’s answers, minus its bugs",
     href: "#ledger",
-    today: "A compatible library either copies the original’s bugs or drifts from it in ways you find out about later.",
-    after: `Every deliberate change from NumPy’s behavior is a ledger row that CI checks: ${hardenedOnly} safety guards, ${deliberate - hardenedOnly} rules that give the same bytes on every machine, and ${divergences.length - deliberate} NumPy bugs fixed.`,
+    what: "every change on the record",
+    numpy: ["bug", "Its bugs come along"],
+    fnp: ["ledger", "Fixed, held by CI"],
     big: String(divergences.length - deliberate),
-    small: "NumPy bugs fixed, on the record",
-    show: `<div class="ledger-bar" role="img" aria-label="${ledgerBar.map(([l, n]) => `${n} ${l}`).join(", ")}">${ledgerBar
-      .map(([, n, k]) => `<i class="lb-${k}" style="flex:${n}">${n}</i>`)
-      .join("")}</div><ul class="legend ledger-key">${ledgerBar.map(([l, , k]) => `<li class="lb-${k}">${l}</li>`).join("")}</ul>`,
+    small: "NumPy bugs fixed",
   },
 ];
-
-const jobsFigure = `<div class="fig jobfig reveal" id="fig-jobs" data-fig="jobs"><div class="job-rail"><ol class="job-list">${jobs
-  .map(
-    (j, i) =>
-      `<li><a href="${j.href}" data-job="${i}"${i ? "" : ' aria-current="true"'}><span class="num">${String(i + 1).padStart(2, "0")}</span><b>${escape(j.name)}</b><small>${escape(j.big)}</small></a></li>`,
-  )
-  .join("")}</ol></div><div class="job-stage">${jobs
-  .map(
-    (j, i) =>
-      `<article class="job${i ? "" : " on"}" data-panel="${i}" aria-labelledby="job-${i}"><div class="job-top"><h3 id="job-${i}">${escape(j.name)}</h3><p class="job-big"><b class="num">${escape(j.big)}</b><span>${escape(j.small)}</span></p></div><div class="ba"><div class="before"><p class="micro">Today</p><p>${copy(j.today)}</p></div><div class="after"><p class="micro">With FrankenNumPy</p><p>${copy(j.after)}</p></div></div><div class="job-show">${j.show}</div><a class="more" href="${j.href}">See the evidence${icon("right")}</a></article>`,
-  )
-  .join(
-    "",
-  )}<div class="job-nav"><button type="button" class="btn sm" data-prev>${icon("left")}Previous</button><span class="num" data-at>1 of ${jobs.length}</span><button type="button" class="btn sm" data-next>Next${icon("right")}</button></div></div></div>`;
+const jobIcon = (k: keyof typeof JOB_ICONS) =>
+  `<span class="jg-i" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${JOB_ICONS[k]}</svg></span>`;
+/**
+ * One side of a job: for a measured call, its time as a bar on the row's own scale (NumPy's time is the full width);
+ * otherwise its picture and a few words. Each side names whose it is: on a phone that name shows, and from 760 px the
+ * grid's column heads say it.
+ */
+function side(who: "np" | "fnp", v: number | Said, numpyUs: number) {
+  const name = `<span class="jg-who">${who === "np" ? "NumPy" : "FrankenNumPy"}</span>`;
+  if (typeof v === "number")
+    return `<p class="jg-side ${who} t">${name}<span class="jg-bar" aria-hidden="true"><i style="--w:${Math.max(0.6, (v / numpyUs) * 100).toFixed(2)}%"></i></span><span class="jg-t num">${took(v)}</span></p>`;
+  return `<p class="jg-side ${who} s">${name}${jobIcon(v[0])}<span class="jg-s">${escape(v[1])}</span></p>`;
+}
+/**
+ * The grid: every job in view at once, each row's id (`job-3`) kept from the jobs' earlier list so a link to one lands.
+ * It is marked `data-fig` so the page treats it as one figure (held whole while a link lands), but it has no script:
+ * the build writes it complete, and with no `src/figures/jobs.ts` the page has nothing to start for it.
+ */
+const jobsFigure = `<div class="fig jobgrid" id="fig-jobs" data-fig="jobs"><p class="jg-cols" aria-hidden="true"><span>The job</span><span>NumPy</span><span>With FrankenNumPy</span><span>Gain</span></p><ol class="jg">${jobs
+  .map((j, i) => {
+    const numpyUs = typeof j.numpy === "number" ? j.numpy : 0;
+    return `<li class="jg-row" id="job-${i}"><a class="jg-name" href="${j.href}"><span class="num">${String(i + 1).padStart(2, "0")}</span><b>${escape(j.name)}${icon("right")}</b><small>${copy(j.what)}</small></a>${side("np", j.numpy, numpyUs)}${side("fnp", j.fnp, numpyUs)}<p class="jg-gain"><b class="num">${escape(j.big)}</b><small>${escape(j.small)}</small></p></li>`;
+  })
+  .join("")}</ol></div>`;
 
 export const intro = () => `
 <section class="why" id="why" aria-labelledby="why-title"><div class="wrap">
@@ -475,5 +438,5 @@ ${strip}${bento}</div></section>
 <section class="why jobs-sec" id="for-you" aria-labelledby="for-you-title"><div class="wrap">
 <div class="sec-head reveal"><p class="kick small"><span class="joint on" aria-hidden="true"></span>What changes for you</p>
 <h2 class="d2" id="for-you-title">${title(`${["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"][jobs.length]} jobs it’s *built for*.`)}</h2>
-<p class="kicker">Everyday NumPy problems, how they go today, and how they go with FrankenNumPy. Each one links to the measurement behind it.</p></div>
+<p class="kicker">Each one today, and with FrankenNumPy, linked to its evidence.</p></div>
 ${jobsFigure}</div></section>`;

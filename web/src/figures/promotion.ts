@@ -1,6 +1,7 @@
 /**
  * The numeric promotion table: fnp-dtype's `promote` for every pair, computed in the page,
- * beside `numpy.result_type` for the same pair, captured on the CI oracle.
+ * beside `numpy.result_type` for the same pair, recorded by src/oracle/capture.py on the oracle host and shipped in
+ * numpy.json.
  */
 import { call, warm } from "../client/engine";
 import { $, dtypeKind, embedded, escape, failure, powers, quietUntilUsed } from "./lib";

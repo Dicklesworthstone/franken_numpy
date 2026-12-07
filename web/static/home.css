@@ -1,23 +1,7 @@
-/* The page keeps the reader's place itself while figures change height (src/client/home.ts); the browser's own scroll
-   anchoring would move the page a second time. Without the script, nothing changes height and the browser's stays. */
-html.js {
-  overflow-anchor: none;
-}
-
-/* ---------- Motion on scroll ---------- */
-@media (prefers-reduced-motion: no-preference) {
-  .js .reveal {
-    opacity: 0;
-    transform: translateY(26px);
-    transition:
-      opacity 0.9s var(--ease),
-      transform 0.9s var(--ease);
-  }
-  .js .reveal.seen {
-    opacity: 1;
-    transform: none;
-  }
-}
+/* Blocks have no entrance animation. Fading and sliding each block in as it came into view started a new GPU layer
+   mid-scroll, which the screen then waited to paint (measured in a real Chrome: 4-frame stalls), moved content
+   against the reader's scroll, and turned off the browser's scroll anchoring. The browser's anchoring now keeps the
+   reader's place on its own (src/client/home.ts). */
 
 .pill {
   display: inline-flex;
@@ -1004,6 +988,14 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 .engine-line .on {
   color: var(--ok);
 }
+/* A time measured in the reader's tab (hostile, linalg, spectrum, npy): a box as wide as the longest time these lines
+   print, "under 0.1 ms" in the line's monospace, so where the line wraps, and the figure's height, never depend on
+   what the reader's machine measured. Printed inline as is, a longer time wrapped a line at narrow widths. */
+.tm {
+  display: inline-block;
+  min-width: 12ch;
+  white-space: nowrap;
+}
 
 /* ---------- Stats ---------- */
 .stats {
@@ -1292,17 +1284,12 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 .op-k.here {
   --k: #86efac;
 }
-/* Motion: each picture's animations run only while it carries .on (figures/_opener.ts), and are declared only when
-   motion is welcome and JavaScript runs, so without either the picture stands in its finished state. */
-.js .op-vis:not(.on) .op-art *,
-.js .op-vis:not(.on) .op-art ::before {
+/* Motion: three pictures loop, each on one small layer, and only while the picture carries .on (figures/_opener.ts).
+   Each loop's first frame is the picture as it stands, so starting it changes nothing on screen; nothing animates as
+   an entrance when a picture scrolls into view. The loops are declared only when motion is welcome and JavaScript
+   runs; without either the picture simply stands. */
+.js .op-vis:not(.on) .op-art * {
   animation-play-state: paused;
-}
-@keyframes op-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
 }
 
 /* 01 Drop-in: 499 squares. Each row is one element; its squares are a repeating background, a whole number of
@@ -1322,24 +1309,22 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   gap: 2px;
   width: calc(31 * var(--p));
 }
-/* A row: FrankenNumPy's squares in the first blue, NumPy's in the second, cut into squares by a repeating mask. */
+/* A row, or a segment of one: --n squares, FrankenNumPy's (.f) in the first blue, NumPy's (.o) in the second. */
 .op-dropin i {
+  display: flex;
+  height: calc(var(--p) - 2px);
+}
+.op-dropin .f,
+.op-dropin .o {
   width: calc(var(--n) * var(--p));
   height: calc(var(--p) - 2px);
-  background: linear-gradient(90deg, #5cc8f2 calc(var(--f) * var(--p)), #6f95ff 0);
-  mask: linear-gradient(90deg, #000 calc(100% - 2px), transparent 0) 0 0 / var(--p) 100% repeat-x;
+  background: linear-gradient(90deg, var(--c) calc(100% - 2px), transparent 0) 0 0 / var(--p) 100% repeat-x;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .js .op-dropin i {
-    transform-origin: left;
-    animation: dg-fill 0.6s var(--ease) calc(0.25s + var(--r) * 60ms) both;
-  }
+.op-dropin .f {
+  --c: #5cc8f2;
 }
-@keyframes dg-fill {
-  from {
-    opacity: 0;
-    transform: scaleX(0.12);
-  }
+.op-dropin .o {
+  --c: #6f95ff;
 }
 
 /* 02 Live: the plane, bent by the matrix as a transform. The bent state is the picture's own; the loop unbends it. */
@@ -1349,7 +1334,13 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   width: 100%;
   height: 100%;
 }
-.lv-plane {
+/* The bending layer: a box 2.4 units square at the view's centre, the view being 4 × --half units wide and 2 × --half
+   tall, so the layer is the unit circle's neighbourhood, not the whole picture. */
+.op-live .lv-plane {
+  inset: 0;
+  width: calc(2.4 / (4 * var(--half)) * 100%);
+  height: calc(2.4 / (2 * var(--half)) * 100%);
+  margin: auto;
   transform-origin: 50% 50%;
 }
 .lv-axis {
@@ -1402,6 +1393,9 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 @media (prefers-reduced-motion: no-preference) {
   .js .lv-plane {
     animation: lv-bend 9s cubic-bezier(0.85, 0, 0.5, 1) infinite;
+    /* On its own small layer from the start, painted with the page as it comes near, so the loop's start is only a
+       timing change on the compositor. Made at the start, the layer had to be painted mid-scroll: a dropped frame. */
+    will-change: transform;
   }
 }
 @keyframes lv-bend {
@@ -1511,24 +1505,26 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
     font-size: 0.74rem;
   }
 }
+/* The race again and again: NumPy's bar starts full, as it stands, empties, and fills at an even rate, while
+   FrankenNumPy's, 1/201 of it, is already done. Only NumPy's bar moves: one layer about 300 × 11 px. */
 @media (prefers-reduced-motion: no-preference) {
-  .js .op-speed .sp-track i {
-    animation: sp-grow var(--t) linear 0.45s both;
-  }
-  .js .op-speed .np b {
-    animation: op-in 0.35s var(--ease) calc(0.45s + var(--np-t)) both;
-  }
-  .js .op-speed .fnp b {
-    animation: op-in 0.35s var(--ease) 0.5s both;
-  }
-  .js .op-speed .sp-x,
-  .js .op-speed .sp-strip {
-    animation: op-in 0.6s var(--ease) calc(0.55s + var(--np-t)) both;
+  .js .op-speed .np .sp-track i {
+    animation: sp-race 4.2s linear infinite;
+    /* A layer of its own from the start (see .lv-plane). */
+    will-change: transform;
   }
 }
-@keyframes sp-grow {
-  from {
+@keyframes sp-race {
+  0%,
+  14% {
+    transform: none;
+  }
+  18% {
     transform: scaleX(0);
+  }
+  80%,
+  100% {
+    transform: none;
   }
 }
 
@@ -1558,11 +1554,30 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   width: 19ch;
   color: #86efac;
 }
+/* The window fades out at top and bottom under two still overlays in the picture's own background colour, rather than
+   a mask over the moving text. */
 .ex-win {
   position: relative;
   flex: 1;
   overflow: hidden;
-  mask-image: linear-gradient(transparent, #000 16%, #000 80%, transparent);
+}
+.ex-win::before,
+.ex-win::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  height: 18%;
+  pointer-events: none;
+}
+.ex-win::before {
+  top: 0;
+  background: linear-gradient(#040910, transparent);
+}
+.ex-win::after {
+  bottom: 0;
+  background: linear-gradient(transparent, #040910);
 }
 .ex-roll {
   margin: 0;
@@ -1577,6 +1592,8 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 @media (prefers-reduced-motion: no-preference) {
   .js .ex-roll {
     animation: ex-roll calc(var(--n) * 1.7s) linear infinite;
+    /* A layer of its own from the start (see .lv-plane). */
+    will-change: transform;
   }
 }
 @keyframes ex-roll {
@@ -1585,7 +1602,7 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   }
 }
 
-/* 05 Hardened: a counter that steps up as each crafted file arrives with fnp-io's reason code. */
+/* 05 Hardened: the count of refusals, and each crafted file with fnp-io's reason code. */
 .op-hardened {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -1613,17 +1630,6 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--refuse);
-}
-.hd-n {
-  display: inline-block;
-  height: 1em;
-  overflow: hidden;
-}
-.hd-n::before {
-  content: "0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9";
-  display: block;
-  white-space: pre;
-  transform: translateY(calc(var(--d) * -1em));
 }
 .hd-rows {
   display: grid;
@@ -1676,25 +1682,6 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   }
   .hd-rows span {
     display: none;
-  }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .js .hd-rows li {
-    animation: hd-in 0.45s var(--ease) calc(0.35s + var(--i) * 0.17s) both;
-  }
-  .js .hd-n::before {
-    animation: hd-count calc(var(--steps) * 0.17s) steps(var(--steps), end) 0.35s both;
-  }
-}
-@keyframes hd-in {
-  from {
-    opacity: 0;
-    transform: translateX(-10px);
-  }
-}
-@keyframes hd-count {
-  from {
-    transform: translateY(0);
   }
 }
 
@@ -1755,18 +1742,6 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
   }
   .pf-funnel em {
     font-size: clamp(0.66rem, 2.4cqi, 0.86rem);
-  }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .js .pf-funnel li,
-  .js .pf-gates {
-    animation: pf-drop 0.5s var(--ease) calc(0.3s + var(--i) * 0.15s) both;
-  }
-}
-@keyframes pf-drop {
-  from {
-    opacity: 0;
-    transform: translateY(-12px);
   }
 }
 
@@ -1832,17 +1807,6 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
     padding: 0;
   }
 }
-@media (prefers-reduced-motion: no-preference) {
-  .js .rs-c {
-    animation: rs-drop 0.5s var(--ease) calc(0.25s + var(--i) * 70ms) both;
-  }
-}
-@keyframes rs-drop {
-  from {
-    opacity: 0;
-    transform: translateY(-16px);
-  }
-}
 .kick .num {
   color: var(--chapter);
   letter-spacing: 0.04em;
@@ -1854,54 +1818,10 @@ html:not(.js) :is(.tally-head, .tally-keys b) {
 .chapter em.g {
   color: var(--chapter);
 }
-/* The chapter's three sections, each as the number it stands on, which rolls up the first time the tiles are seen
-   (client/home.ts marks a revealed block .seen, once). */
+/* The chapter's three sections, each as the number it stands on. */
 .opener-facts {
   display: grid;
   gap: 0.8rem;
-}
-/* The tiles' numbers: parts.ts `odo`, the hero's .odo in fewer bytes. Each digit is an <i> whose column of 0–9 slides
-   to the digit; the digits further right start a little later. */
-.odo-t {
-  display: inline-flex;
-}
-.odo-t i,
-.odo-t b {
-  display: inline-block;
-  height: 1em;
-  overflow: hidden;
-  font: inherit;
-  line-height: 1;
-  white-space: pre;
-}
-.odo-t i::before {
-  content: "0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9";
-  display: block;
-  white-space: pre;
-  transform: translateY(calc(var(--d) * -1em));
-}
-@media (prefers-reduced-motion: no-preference) {
-  .odo-t i::before {
-    animation: odo 1.4s cubic-bezier(0.16, 0.84, 0.24, 1) 0.25s both;
-  }
-  .odo-t :nth-child(2)::before {
-    animation-delay: 0.33s;
-  }
-  .odo-t :nth-child(3)::before {
-    animation-delay: 0.41s;
-  }
-  .odo-t :nth-child(4)::before {
-    animation-delay: 0.49s;
-  }
-  .odo-t :nth-child(5)::before {
-    animation-delay: 0.57s;
-  }
-  .odo-t :nth-child(n + 6)::before {
-    animation-delay: 0.65s;
-  }
-  .js .opener-facts:not(.seen) .odo-t i::before {
-    animation-play-state: paused;
-  }
 }
 @media (min-width: 720px) {
   .opener-facts {
@@ -2617,68 +2537,180 @@ pre.code .t {
   max-width: 46rem;
   margin-top: 1.4rem;
 }
-.get {
+/* The install card beside what runs today; under them, six badges and the links out. */
+.close-grid {
   display: grid;
-  gap: 1.2rem;
-  margin-top: clamp(2.4rem, 5vw, 3.6rem);
+  gap: 1rem;
+  margin-top: clamp(2.2rem, 4.6vw, 3.2rem);
 }
 @media (min-width: 1000px) {
-  .get {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .close-grid {
+    grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+    gap: 1.2rem;
   }
 }
-.get > div {
+/* The install card: two radio buttons as tabs (they work without a script), and the two panes in one grid cell, so the
+   card is the taller pane's height whichever tab is chosen; the other pane is hidden, not removed. */
+.inst {
   min-width: 0;
-  padding: 1.4rem var(--inset) 1.5rem;
   border: 1px solid var(--line-2);
   border-radius: 1.3rem;
   background: rgb(5 10 18 / 0.8);
+  overflow: clip;
 }
-.get h3 {
+.inst-bar {
   display: flex;
+  gap: 0.3rem;
+  padding: 0.55rem 0.6rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.inst-bar label {
+  display: inline-flex;
   align-items: center;
-  gap: 0.6rem;
-  font-size: 1.2rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem 0.7rem;
+  border-bottom: 2px solid transparent;
+  font-size: 0.95rem;
+  font-weight: 650;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    color 0.2s,
+    border-color 0.2s;
+}
+.inst-bar label:hover {
   color: #fff;
 }
-.get h3 svg {
-  width: 1.35rem;
-  height: 1.35rem;
+.inst-bar svg {
+  width: 1.2rem;
+  height: 1.2rem;
   color: var(--accent);
 }
-.get .crab {
+.inst-bar .crab svg {
   color: var(--rust);
 }
-.get p {
-  margin: 0.6rem 0 1rem;
-  font-size: 0.93rem;
-  line-height: 1.6;
-  color: var(--muted);
+#inst-py:checked ~ .inst-bar [for="inst-py"],
+#inst-rs:checked ~ .inst-bar [for="inst-rs"] {
+  border-bottom-color: var(--accent);
+  color: #fff;
 }
-/* What you get: six promises, each a link to the section that shows it. */
+#inst-py:focus-visible ~ .inst-bar [for="inst-py"],
+#inst-rs:focus-visible ~ .inst-bar [for="inst-rs"] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 0.5rem 0.5rem 0 0;
+}
+.inst-panes {
+  display: grid;
+  padding: 1.1rem var(--inset) 1.2rem;
+}
+.inst-pane {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+#inst-py:checked ~ .inst-panes .rs,
+#inst-rs:checked ~ .inst-panes .py {
+  visibility: hidden;
+}
+.inst-code {
+  position: relative;
+}
+/* The lines wrap rather than scroll sideways (a sideways scroller is a box a swipe can stop in), clear of the copy
+   button. */
+.inst-code pre.code {
+  padding-right: 3.6rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: clamp(0.76rem, 1.1vw, 0.86rem);
+  line-height: 1.8;
+}
+.inst-code .copy-btn {
+  position: absolute;
+  top: 0.6rem;
+  right: 0.6rem;
+  background: rgb(5 10 18 / 0.9);
+}
+.inst-chips {
+  margin-top: 0.85rem;
+}
+/* What runs today: a short list of facts, each with a tick. */
+.today {
+  min-width: 0;
+  padding: 1.2rem 1.3rem 1.25rem;
+  border: 1px solid rgb(74 222 128 / 0.28);
+  border-radius: 1.3rem;
+  background: linear-gradient(180deg, rgb(74 222 128 / 0.06), transparent 60%), rgb(5 10 18 / 0.8);
+}
+.today .micro {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--ok);
+}
+.live-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 10px var(--ok);
+}
+.today ul {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.9rem;
+}
+.today li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.65rem;
+  font-size: 0.92rem;
+  line-height: 1.4;
+  color: var(--soft);
+}
+.today b {
+  font-weight: 700;
+  color: #fff;
+}
+.today .tick {
+  display: grid;
+  place-items: center;
+  width: 1.2rem;
+  height: 1.2rem;
+  border-radius: 50%;
+  background: rgb(74 222 128 / 0.14);
+  color: var(--ok);
+  transform: translateY(0.18rem);
+}
+.today .tick svg {
+  width: 0.75rem;
+  height: 0.75rem;
+  stroke-width: 2.6;
+}
+/* What you get: six badges, a picture and three words each, each a link to the section that shows it. */
 .gets {
   display: grid;
-  gap: 0.7rem;
-  margin-top: clamp(2.2rem, 4.6vw, 3.2rem);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.55rem;
+  margin-top: 1rem;
 }
 @media (min-width: 640px) {
-  .gets {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-@media (min-width: 1000px) {
   .gets {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+@media (min-width: 1000px) {
+  .gets {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 0.7rem;
+  }
+}
 .gets a {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 0.2rem 0.85rem;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
   height: 100%;
-  padding: 1rem 1.1rem 1.05rem;
+  padding: 0.75rem 0.85rem;
   border: 1px solid var(--line);
   border-radius: 1rem;
   background: linear-gradient(180deg, rgb(92 200 242 / 0.05), transparent 70%), var(--raise);
@@ -2691,31 +2723,27 @@ pre.code .t {
   border-color: rgb(92 200 242 / 0.45);
   transform: translateY(-2px);
 }
-.gets .tick {
-  grid-row: span 2;
+.gets .gi {
+  flex: none;
   display: grid;
   place-items: center;
-  width: 1.9rem;
-  height: 1.9rem;
-  border-radius: 50%;
-  background: rgb(74 222 128 / 0.14);
-  color: var(--ok);
+  width: 2.1rem;
+  height: 2.1rem;
+  border-radius: 0.7rem;
+  background: rgb(92 200 242 / 0.12);
+  color: var(--accent);
 }
-.gets .tick svg {
-  width: 1rem;
-  height: 1rem;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2.4;
+.gets .gi svg {
+  width: 1.1rem;
+  height: 1.1rem;
 }
 .gets b {
-  font-size: 1rem;
-  font-weight: 700;
-  letter-spacing: -0.015em;
+  font-size: 0.88rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
   color: #fff;
 }
-.gets span:not(.tick) {
-  font-size: 0.88rem;
-  line-height: 1.5;
-  color: var(--muted);
+.close .cta {
+  margin-top: clamp(1.8rem, 3.6vw, 2.6rem);
 }

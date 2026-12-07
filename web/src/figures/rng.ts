@@ -1,9 +1,11 @@
 /**
- * Random streams, bit for bit: fnp-random draws in the page, beside NumPy's draws for the same
- * generator, seed and method, recorded by src/oracle/capture.py and shipped with the page.
+ * Random streams, bit for bit: fnp-random's first draws in the page, beside NumPy's draws for the same
+ * generator, seed and method, recorded by src/oracle/capture.py and shipped with the page. This is the "See the
+ * first 12 draws" part of the fingerprint figure (figures/fingerprint.ts), which owns the generator and method
+ * controls; the seed controls are its own. It is not a figure of its own any more.
  */
-import { call, fromHex, pyRepr, type Reply, warm } from "../client/engine";
-import { $, $$, escape, failure, pick, powers, quietUntilUsed, seg } from "./lib";
+import { call, fromHex, pyRepr, type Reply } from "../client/engine";
+import { $, $$, escape, failure, powers, quietUntilUsed } from "./lib";
 
 interface Oracle {
   seeds: number[];
@@ -14,7 +16,7 @@ interface Oracle {
 }
 
 /** The arguments each method takes in the Python line, with `n` last; the engine uses the same defaults. */
-const ARGS: Record<string, string> = {
+export const ARGS: Record<string, string> = {
   random: "",
   standard_normal: "",
   standard_exponential: "",
@@ -129,15 +131,20 @@ export function drawn(reply: Reply, theirs: string[] | undefined, numpy: string,
   return { rows: head + rows, tally };
 }
 
-export default async function mount(root: HTMLElement) {
-  warm();
-  const board = $(root, "[data-draws]");
-  const tally = $(root, "[data-tally]");
-  const callLine = $(root, "[data-call]");
-  const seedInput = $<HTMLInputElement>(root, "[data-seed-input]");
+/**
+ * The first draws, inside the closed disclosure `details`: nothing is fetched or drawn until a reader opens it. `root`
+ * is the figure, which quiets the live regions until it is used. Returns the setter the figure's generator and method
+ * controls call.
+ */
+export function firstDraws(root: HTMLElement, details: HTMLDetailsElement) {
+  const board = $(details, "[data-draws]");
+  const tally = $(details, "[data-tally]");
+  const callLine = $(details, "[data-call]");
+  const seedInput = $<HTMLInputElement>(details, "[data-seed-input]");
   const seedField = seedInput.closest<HTMLElement>(".field")!;
-  const seedButtons = $$<HTMLButtonElement>(root, "[data-seed]");
-  const oracle: Oracle = await (await fetch(board.dataset.src!)).json();
+  const seedButtons = $$<HTMLButtonElement>(details, "[data-seed]");
+  let loading: Promise<Oracle> | undefined;
+  let oracle: Oracle | undefined;
 
   const state = { ...FIRST };
   /** The last preset pressed: where an emptied seed field goes back to. */
@@ -155,7 +162,21 @@ export default async function mount(root: HTMLElement) {
   };
 
   async function draw() {
+    if (!details.open) return;
     const mine = ++revision;
+    if (!oracle) {
+      try {
+        oracle = await (loading ??= fetch(board.dataset.src!).then((r) => {
+          if (!r.ok) throw Error(`${r.status}`);
+          return r.json() as Promise<Oracle>;
+        }));
+      } catch {
+        loading = undefined;
+        tally.textContent = "NumPy’s draws did not load. Closing and opening this again tries once more.";
+        return;
+      }
+      if (mine !== revision) return;
+    }
     const { bitgen, dist, seed } = state;
     callLine.innerHTML = callHtml(state, oracle.draws);
     const reply = await call(...request(state, oracle.draws));
@@ -174,14 +195,7 @@ export default async function mount(root: HTMLElement) {
     tally.innerHTML = said;
   }
 
-  seg(root, "bitgen", (v) => {
-    state.bitgen = v;
-    void draw();
-  });
-  pick(root, "dist", (v) => {
-    state.dist = v;
-    void draw();
-  });
+  details.addEventListener("toggle", () => void draw());
   let timer = 0;
   const seedOk = () => {
     delete seedField.dataset.bad;
@@ -225,5 +239,9 @@ export default async function mount(root: HTMLElement) {
     }, 220);
   });
 
-  await draw();
+  return (bitgen: string, dist: string) => {
+    state.bitgen = bitgen;
+    state.dist = dist;
+    void draw();
+  };
 }

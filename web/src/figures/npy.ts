@@ -1,6 +1,6 @@
 /**
  * A .npy file, written by fnp-io in the page and compared byte for byte with what
- * numpy.save wrote for the same array on the CI oracle.
+ * numpy.save wrote for the same array, recorded by src/oracle/capture.py on the oracle host and shipped in numpy.json.
  */
 import { call, warm } from "../client/engine";
 import { $, $$, escape, failure, pick, quietUntilUsed, seg } from "./lib";
@@ -113,10 +113,10 @@ export function drawn(ours: Uint8Array, theirs: Uint8Array, ms: number, per: num
     }`,
     verdict:
       differ === 0
-        ? `<b class="all"><span aria-hidden="true">✓</span> ${same} of ${n} bytes identical to numpy.save</b> <span class="ms">fnp-io in WebAssembly, ${took(ms)}</span>`
+        ? `<b class="all"><span aria-hidden="true">✓</span> ${same} of ${n} bytes identical to numpy.save</b> <span class="ms">fnp-io in WebAssembly, <span class="tm">${took(ms)}</span></span>`
         : `<b class="some"><span aria-hidden="true">≠</span> ${differ} of ${n} bytes differ from numpy.save</b>${
             ours.length !== theirs.length ? `; fnp-io wrote ${ours.length} bytes and NumPy ${theirs.length}` : ""
-          }. The differing bytes are marked. <span class="ms">fnp-io in WebAssembly, ${took(ms)}</span>`,
+          }. The differing bytes are marked. <span class="ms">fnp-io in WebAssembly, <span class="tm">${took(ms)}</span></span>`,
   };
 }
 

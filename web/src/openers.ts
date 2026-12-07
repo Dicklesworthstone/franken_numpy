@@ -10,11 +10,8 @@
  * into view. Without JavaScript, and under reduced motion, every picture stands still. The words a picture shows are
  * in its label for screen readers, which read the picture as one image.
  */
-import { Glob } from "bun";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { answer } from "./answers";
-import { best, code, crateStats, engine, fuzz, oracle, perf, root, tiers } from "./data";
+import { best, code, conformanceLayers, crateStats, engine, fuzz, oracle, perf, tiers } from "./data";
 import { escape } from "./layout";
 import { grouped } from "./parts";
 import * as verified from "./verified";
@@ -184,26 +181,18 @@ export function hardenedArt(labels: [id: string, label: string][]) {
 }
 
 /* ---------- 06 Proof: four layers of tests, as a funnel, with their counts ---------- */
-/** `#[test]` functions in the files a glob names, from the repository root. */
-function tests(pattern: string) {
-  let n = 0;
-  for (const f of new Glob(pattern).scanSync({ cwd: root })) n += readFileSync(join(root, f), "utf8").match(/^\s*#\[test\]/gm)?.length ?? 0;
-  return n;
-}
 /**
- * The layers the README's conformance methodology names, each counted from the files that hold it: the differential
- * layer as the fnp_python parity shards run against a live NumPy (crates/fnp-python/tests/conformance_*.rs), the
- * metamorphic layer as each crate's tests/metamorphic_*.rs, the adversarial layer as its fuzz targets (data.ts), and
- * the witness layer as each crate's tests/golden_*.rs, the pinned outputs. Then the CI gates.
+ * The layers the README's conformance methodology names, each with its count from data.ts (`conformanceLayers`): the
+ * parity shards against live NumPy, the metamorphic identity tests, the fuzz targets and the pinned golden outputs.
+ * Then the CI gates.
  */
 export function proofArt(gates: number) {
   const layers: [name: string, n: number, unit: string][] = [
-    ["Differential", tests("crates/fnp-python/tests/conformance_*.rs"), "tests against live NumPy"],
-    ["Metamorphic", tests("crates/*/tests/metamorphic_*.rs"), "identity tests"],
-    ["Adversarial", fuzz.targets, "fuzz targets"],
-    ["Witness", tests("crates/*/tests/golden_*.rs"), "pinned outputs"],
+    ["Differential", conformanceLayers.differential, "tests against live NumPy"],
+    ["Metamorphic", conformanceLayers.metamorphic, "identity tests"],
+    ["Adversarial", conformanceLayers.adversarial, "fuzz targets"],
+    ["Witness", conformanceLayers.witness, "pinned outputs"],
   ];
-  if (layers.some(([, n]) => !n)) throw Error("A conformance layer counted no tests: its files have moved");
   return panel(
     "proof",
     "A bug has to pass all four",

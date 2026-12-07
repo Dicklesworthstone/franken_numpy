@@ -143,33 +143,10 @@ md.renderer.rules.table_open = (tokens, i, _options, raw) => {
 md.renderer.rules.table_close = () => "</table></div>";
 md.renderer.rules.image = (tokens, i) => `<span class="img-note">[image: ${escape(tokens[i]!.content)}]</span>`;
 
-const plain = (s: string) =>
-  s
-    .replace(/```[\s\S]*?```/g, "")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-/** The section's first sentence-bearing paragraph; for a section that is only a table or a list, its first row or item. */
-function summary(body: string) {
-  const prose = body.replace(/```[\s\S]*?```/g, "");
-  const blocks = prose.split(/\n\s*\n/).map((p) => p.trim());
-  let para = blocks.find((p) => /^[A-Za-z*`"]/.test(p) && !/^(#|\||[-*] |\d+\.)/.test(p)) ?? "";
-  if (!para) {
-    // A table's first data row: the line after the |---|---| separator, not the header above it.
-    const all = prose.split("\n");
-    const sep = all.findIndex((l) => /^\|\s*:?-{3,}/.test(l));
-    const row = sep > 0 ? all[sep + 1] : undefined;
-    const item = all.find((l) => /^\s*([-*]|\d+\.)\s/.test(l));
-    para = row && row.startsWith("|") ? row.split("|").map((c) => c.trim()).filter(Boolean).join(" · ") : (item ?? "").replace(/^\s*([-*]|\d+\.)\s/, "");
-  }
-  const text = plain(para);
-  return text.length > 180 ? text.slice(0, text.lastIndexOf(" ", 176)) + "…" : text;
-}
 /**
- * One line per page, shorter than its first sentence: under each title in the docs index and on
- * the page's share card. Keyed by the page's address; a page without one shows its summary.
+ * One line per page: under its title on the page and in the docs index, as its description for search engines and
+ * link previews, and on its share card. Keyed by the page's address. Every page needs one: the build stops without
+ * it (`describe`), and src/check.ts checks each built page's description against it.
  */
 export const taglines: Record<string, string> = {
   "the-problem": "Scientific Python rests on 30 years of C and Cython",
@@ -178,7 +155,7 @@ export const taglines: Record<string, string> = {
   "why-frankennumpy": "NumPy and FrankenNumPy, side by side",
   "quick-example": "A first program, start to finish",
   "more-worked-examples": "Stride tricks and other worked examples",
-  "design-philosophy": "Parity debt, not feature cuts",
+  "design-philosophy": "Full parity, fail-closed, checked against NumPy",
   installation: "Build the workspace on the pinned nightly",
   "api-surface": "What the crates and fnp_python expose",
   architecture: "The layers, from the user API down to dtypes",
@@ -199,29 +176,29 @@ export const taglines: Record<string, string> = {
   "sce-invariants-in-detail": "The Stride Calculus Engine’s five contracts",
   "nan-semantics-cheat-sheet": "How each operation treats NaN",
   "memory-footprint-and-allocation-patterns": "Bytes per element, and when memory is allocated",
-  "how-to-investigate-a-parity-issue": "A runbook for when the two disagree",
+  "how-to-investigate-a-parity-issue": "A step-by-step runbook, with the oracle in hand",
   "numpy-submodule-coverage-matrix": "How each numpy.* submodule is answered",
   cookbook: "Recipes for common Rust tasks",
   "migrating-from-numpy": "A checklist for moving a codebase over",
-  "common-pitfalls": "What looks broken but isn’t, and the reverse",
+  "common-pitfalls": "The behaviors worth knowing before you ship",
   "reading-the-evidence-ledger": "The audit trail of every runtime decision",
   "security-model": "More than memory safety",
   "threat-model": "Each threat class, mapped to its control",
   "phase2c-extraction-packets": "Nine packets, one domain of NumPy each",
   "test-coverage": "Where the tests are, crate by crate",
-  "conformance-methodology-deep-dive": "Four layers that catch different bugs",
+  "conformance-methodology-deep-dive": "Four layers, each catching its own kind of bug",
   "ci-gate-topology": "Nine gates, from formatting to the wheel",
   "conformance-pipeline": "Capture real NumPy, then compare",
   performance: "Measured against NumPy, lever by lever",
   "artifact-durability": "RaptorQ sidecars for the evidence",
-  "divergence-ledger": "Every known difference from NumPy, written down",
+  "divergence-ledger": "Where FrankenNumPy is deliberately safer, more reproducible or more correct",
   fuzzing: "Fuzz crates, targets and their seed corpora",
   "parity-status": "Parity with NumPy, family by family",
   "comparison-with-other-rust-array-libraries": "ndarray, nalgebra, polars, burn and candle",
   "repository-layout": "Where everything lives",
   limitations: "Today’s scope, and what comes next",
   roadmap: "The Phase 3 streams after full surface parity",
-  "anti-goals": "What FrankenNumPy deliberately is not",
+  "anti-goals": "Design boundaries, chosen on purpose",
   "performance-levers-applied-so-far": "Each optimization, and what it bought",
   "what-clean-room-means-here": "What was read, and what was written new",
   "f-order-vs-c-order-in-practice": "Row-major, column-major and the strides between",
@@ -236,13 +213,13 @@ export const taglines: Record<string, string> = {
 };
 
 /**
- * A page's description: its summary, unless that is a lead-in cut off at its colon or a table
- * row, in which case its tagline; or a plain sentence for a section that is only code.
+ * A page's description, for its meta tags: its tagline, as the page's deck prints it. The README's own first lines
+ * are written for a reader already on the page, not for a link preview.
  */
-const describe = (slug: string, heading: string, body: string) => {
-  const s = summary(body);
-  if (s && !/:$/.test(s) && !s.includes(" · ")) return s;
-  return taglines[slug] ? `${taglines[slug]}.` : s || `${heading}, from the FrankenNumPy README.`;
+const describe = (slug: string, heading: string) => {
+  const tagline = taglines[slug];
+  if (!tagline) throw Error(`The docs page "${heading}" (/docs/${slug}/) has no tagline in src/docs.ts`);
+  return `${tagline}.`;
 };
 
 const parts = PARTS.map(([, name]) => ({ name, pages: sections.filter((s) => s.part === name) }));
@@ -259,6 +236,7 @@ const rail = (current?: Section) =>
 export const docs = sections.map((s, i) => {
   const prev = sections[i - 1];
   const next = sections[i + 1];
+  const deck = describe(s.slug, s.heading);
   const toc = s.subs.length
     ? `<nav class="rail toc" aria-label="On this page"><p class="micro">On this page</p><ul>${s.subs
         .map((sub) => `<li><a href="#${escape(sub.id)}">${escape(sub.text)}</a></li>`)
@@ -266,7 +244,7 @@ export const docs = sections.map((s, i) => {
     : `<div class="rail toc"></div>`;
   const html = `<div class="reader wrap">${rail(s)}
 <article class="reading" data-pagefind-body data-pagefind-meta="part:${escape(s.part)}" style="--part:${partColour[s.part] ?? "#5cc8f2"}"><p class="crumb"><a href="/docs/">Docs</a><span>/</span><b class="part">${escape(s.part)}</b><span>·</span>§${sections.indexOf(s) + 1}</p>
-<h1 class="d3">${escape(s.heading)}</h1>${taglines[s.slug] ? `<p class="deck">${escape(taglines[s.slug]!)}.</p>` : ""}${
+<h1 class="d3">${escape(s.heading)}</h1><p class="deck">${escape(deck)}</p>${
     s.subs.length
       ? `<details class="toc-m"><summary>On this page <span>${s.subs.length} sections</span></summary><ul>${s.subs
           .map((sub) => `<li><a href="#${escape(sub.id)}">${escape(sub.text)}</a></li>`)
@@ -275,7 +253,7 @@ export const docs = sections.map((s, i) => {
   }${md.render(s.body, {})}
 <p class="source"><a class="txt" href="${repo}#${escape(anchor(s.heading))}">This section in the README on GitHub</a></p>
 <nav class="turn" aria-label="Previous and next">${prev ? `<a href="${prev.url}" class="prev"><small>${icon("left")}Previous</small><b>${escape(prev.heading)}</b></a>` : "<span></span>"}${next ? `<a href="${next.url}" class="next"><small>Next${icon("right")}</small><b>${escape(next.heading)}</b></a>` : "<span></span>"}</nav></article>${toc}</div>`;
-  return { url: s.url, title: s.heading, summary: describe(s.slug, s.heading, s.body), html };
+  return { url: s.url, title: s.heading, summary: deck, html };
 });
 
 /** Each page's place in the book, for its share card (src/stills.ts): its address, part and number. */
@@ -283,17 +261,23 @@ export const pages = sections.map((s, i) => ({ slug: s.slug, heading: s.heading,
 /** The names of the book's parts, in order. */
 export const partNames = PARTS.map(([, name]) => name);
 
+/** A page's card in the docs index: its number, title and tagline. Outside its part's shelf it carries the part's colour. */
+const card = (s: Section, away = false) =>
+  `<li><a class="card" href="${s.url}"${away ? ` style="--part:${partColour[s.part] ?? "#5cc8f2"}"` : ""}><small class="n">§${sections.indexOf(s) + 1}</small><b>${escape(s.heading)}</b><span>${escape(taglines[s.slug]!)}</span></a></li>`;
+/** The pages a newcomer reads first, shown above the parts. The build stops if the README renames one. */
+const START = ["quick-example", "installation", "why-frankennumpy", "cookbook"].map((slug) => {
+  const s = sections.find((x) => x.slug === slug);
+  if (!s) throw Error(`The docs have no page /docs/${slug}/ for "Start here"`);
+  return s;
+});
+
 export const docsIndex = `<div class="docs-home wrap"><p class="kick"><span class="joint on" aria-hidden="true"></span>The README, as a book</p><h1 class="d2">Docs</h1>
-<p class="lede">Every section of the FrankenNumPy README, ${sections.length} pages in ${parts.length} parts. The README in the repository is the source; these pages are rebuilt from it with each deploy. Press <kbd>/</kbd> to search them.</p>
+<p class="lede">Everything about FrankenNumPy, from the first import to the stride engine’s invariants: ${sections.length} pages in ${parts.length} parts. Press <kbd>/</kbd> to search them.</p>
+<section class="shelf" style="--part:${partColour.Overview}"><h2 class="micro">Start here<span>${START.length} pages</span></h2><ul class="cards">${START.map((s) => card(s, true)).join("")}</ul></section>
 ${parts
   .map(
     (p) =>
-      `<section class="shelf" style="--part:${partColour[p.name] ?? "#5cc8f2"}"><h2 class="micro">${escape(p.name)}<span>${p.pages.length} pages</span></h2><ul class="cards">${p.pages
-        .map(
-          (s) =>
-            `<li><a class="card" href="${s.url}"><small class="n">§${sections.indexOf(s) + 1}</small><b>${escape(s.heading)}</b><span>${escape(taglines[s.slug] ?? docs[sections.indexOf(s)]!.summary)}</span></a></li>`,
-        )
-        .join("")}</ul></section>`,
+      `<section class="shelf" style="--part:${partColour[p.name] ?? "#5cc8f2"}"><h2 class="micro">${escape(p.name)}<span>${p.pages.length} pages</span></h2><ul class="cards">${p.pages.map((s) => card(s)).join("")}</ul></section>`,
   )
   .join("")}</div>`;
 
