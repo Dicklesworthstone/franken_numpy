@@ -188,6 +188,9 @@ fn set_global_registry<F>(registry: F) -> Result<&'static Arc<Registry>, ThreadP
 where
     F: FnOnce() -> Result<Arc<Registry>, ThreadPoolBuildError>,
 {
+    // Claim ownership before entering Once, even for an explicit build_global.
+    #[cfg(unix)]
+    crate::fork::inherited_pool();
     let mut result = Err(ThreadPoolBuildError::new(
         ErrorKind::GlobalPoolAlreadyInitialized,
     ));

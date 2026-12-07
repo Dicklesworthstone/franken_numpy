@@ -89,5 +89,5 @@ version = "0.4"
 [dev-dependencies.scoped-tls]
 version = "1.0"
 
-[target."cfg(unix)".dev-dependencies.libc]
+[target."cfg(unix)".dependencies.libc]
 version = "0.2"

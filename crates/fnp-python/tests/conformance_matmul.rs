@@ -17,6 +17,59 @@ fn numpy_oracle(script: &str) -> Result<String, String> {
 mod support;
 use support::fnp_script;
 
+#[cfg(unix)]
+#[test]
+fn parallel_kernels_survive_warm_parent_fork() -> Result<(), String> {
+    let script = fnp_script(
+        r#"
+import multiprocessing as mp
+import signal
+
+def check_kernels(offset):
+    # The reported worker allocates with ones before multiplying. Exercise the
+    # parallel fill separately so BLAS dispatch cannot hide a broken pool.
+    filled = fnp.ones((1 << 21,), dtype=np.float64)
+    np.testing.assert_array_equal(filled, 1.0)
+
+    values = np.arange(128 * 128, dtype=np.float64).reshape(128, 128) + offset
+    identity = np.eye(128)
+    # PyNdArray's @ goes directly to the Rust f64 GEMM at this size.
+    product = fnp.PyNdArray(values) @ fnp.PyNdArray(identity)
+    np.testing.assert_array_equal(np.asarray(product), values)
+    # The top-level integer GEMM uses a separate parallel Python binding kernel.
+    integers = values.astype(np.int32)
+    np.testing.assert_array_equal(fnp.matmul(integers, identity.astype(np.int32)), integers)
+
+signal.alarm(90)
+ctx = mp.get_context("fork")
+for warm in (False, True):
+    if warm:
+        check_kernels(1)
+    with ctx.Pool(2) as pool:
+        try:
+            pool.map_async(check_kernels, range(4)).get(timeout=30)
+        except mp.TimeoutError as error:
+            raise AssertionError(f"forked kernels timed out (parent warmed={warm})") from error
+check_kernels(2)
+signal.alarm(0)
+"#
+        .into(),
+    );
+    let output = support::python_command()
+        .env("RAYON_NUM_THREADS", "2")
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .args(["-c", &script])
+        .output()
+        .map_err(|error| error.to_string())?;
+    assert!(
+        output.status.success(),
+        "fork regression failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 #[test]
 fn matmul_2d_matrices() -> Result<(), String> {
     let script = fnp_script(

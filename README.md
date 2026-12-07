@@ -1124,6 +1124,8 @@ No public function in the implementation crates returns `Result<T, Box<dyn Error
 
 ## Threading and Concurrency Model
 
+On Unix, a worker forked after FrankenNumPy has initialized its Rayon pool runs native numeric kernels on the calling thread. The parent continues to use its pool. Workers created with `spawn`, and workers forked before the first pool use, can initialize their own parallel kernels.
+
 FrankenNumPy parallelizes per operation rather than globally: an op runs `rayon`-parallel when measurement showed a win at that size and dtype, and serial otherwise (see §Limitations for the policy). The choice merits precise description. Two integration test files exercise the model: `crates/fnp-ufunc/tests/concurrency_safety.rs` (verifies `UFuncArray` `Send`/`Sync` and parallel reduce/elementwise variants) and `crates/fnp-conformance/tests/concurrency_safety.rs` (verifies fnp-conformance's 4+ static `Mutex`/`OnceLock` combinations are thread-safe + deadlock-free).
 
 **`Send` / `Sync` for the core types.** `UFuncArray` owns its `Vec<f64>` and is `Send + Sync`; you can move an array between threads or share it behind an `Arc` for concurrent reads. `MaskedArray` and `StringArray` follow the same pattern. Datetime/timedelta arrays are `UFuncArray` instances and inherit the same `Send + Sync`.

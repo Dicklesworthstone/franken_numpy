@@ -28,6 +28,8 @@ classifiers = [
 Repository = "https://github.com/Dicklesworthstone/franken_numpy"
 
 [tool.maturin]
+# Cargo's transitive scheduler patch is also needed when building from sdist.
+include = [{ path = "vendor/rayon-core/**/*", format = "sdist" }]
 # The crate is a workspace member; its [lib] is named fnp_python with
 # crate-type = ["cdylib", "rlib"], and `python-extension` turns on
 # pyo3/extension-module so the cdylib does not link libpython.

@@ -14,6 +14,7 @@ members = [
   "crates/fnp-python",
 ]
 exclude = [
+  "vendor/rayon-core",
   "crates/fnp-dtype/fuzz",
   "crates/fnp-ndarray/fuzz",
   "crates/fnp-iter/fuzz",
@@ -51,6 +52,11 @@ asupersync = { version = "=0.7.0", default-features = false }
 # Safe-Rust data parallelism (work-stealing pool) for compute-bound numeric
 # kernels (e.g. the register-tiled GEMM). Pure safe Rust — no C BLAS linkage.
 rayon = "1.12.0"
+
+# Keep numeric kernels, including unconditional parallel iterators and sorts,
+# on the same fork-aware scheduler. See vendor/rayon-core/FORK.md.
+[patch.crates-io]
+rayon-core = { path = "vendor/rayon-core" }
 
 # Performance-optimized release profile (explicit opt-level = 3).
 [profile.release]

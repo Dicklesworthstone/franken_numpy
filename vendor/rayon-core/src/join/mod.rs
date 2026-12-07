@@ -129,6 +129,18 @@ where
         move |migrated| f(FnContext::new(migrated))
     }
 
+    #[cfg(unix)]
+    if crate::fork::inherited_pool() {
+        // Also covers unconditionally parallel iterators and slice sorts. Run
+        // both closures even on panic, preserving join's panic precedence.
+        let a = unwind::halt_unwinding(call_a(oper_a, false));
+        let b = unwind::halt_unwinding(call_a(oper_b, false));
+        return match (a, b) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(err), _) | (_, Err(err)) => unwind::resume_unwinding(err),
+        };
+    }
+
     registry::in_worker(|worker_thread, injected| unsafe {
         // Create virtual wrapper for task b; this all has to be
         // done here so that the stack frame can keep it all live

@@ -72,6 +72,8 @@ use std::thread;
 mod private;
 
 mod broadcast;
+#[cfg(unix)]
+mod fork;
 mod job;
 mod join;
 mod latch;
@@ -134,6 +136,10 @@ pub fn max_num_threads() -> usize {
 ///
 /// [snt]: ThreadPoolBuilder::num_threads
 pub fn current_num_threads() -> usize {
+    #[cfg(unix)]
+    if fork::inherited_pool() {
+        return 1;
+    }
     crate::registry::Registry::current_num_threads()
 }
 
