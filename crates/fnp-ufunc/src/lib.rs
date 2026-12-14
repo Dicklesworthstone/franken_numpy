@@ -2754,12 +2754,25 @@ pub fn plan_binary_dispatch_with_registry(
                 | "logical_or"
                 | "logical_xor"
         );
-    let out_shape = if complex_boolean {
+    let complex_arithmetic = (lhs.dtype().is_complex() || rhs.dtype().is_complex())
+        && matches!(
+            ufunc_name.trim(),
+            "add"
+                | "subtract"
+                | "multiply"
+                | "divide"
+                | "true_divide"
+                | "minimum"
+                | "maximum"
+                | "fmin"
+                | "fmax"
+        );
+    let out_shape = if complex_boolean || complex_arithmetic {
         for operand in [lhs, rhs] {
             if !(operand.dtype().is_numeric() || operand.dtype() == DType::Bool) {
                 return Err(UFuncError::TypeResolutionInvalid {
                     detail: format!(
-                        "ufunc '{ufunc_name}' cannot compare complex and {:?} operands",
+                        "ufunc '{ufunc_name}' cannot combine complex and {:?} operands",
                         operand.dtype()
                     ),
                 });
@@ -7317,7 +7330,14 @@ impl UFuncArray {
         }
         if matches!(
             op,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+            BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Minimum
+                | BinaryOp::Maximum
+                | BinaryOp::Fmin
+                | BinaryOp::Fmax
         ) && (self.uses_complex_interleaved_storage() || rhs.uses_complex_interleaved_storage())
         {
             return self.elementwise_complex_binary_with_dtype(rhs, op, selection.plan.out_dtype);
@@ -8834,7 +8854,31 @@ impl UFuncArray {
         let rhs_shape = rhs.complex_logical_shape(op.name())?;
         let out_shape = broadcast_shape(&lhs_shape, &rhs_shape).map_err(UFuncError::Shape)?;
         let out_count = element_count(&out_shape).map_err(UFuncError::Shape)?;
-
+        let component_count = out_count
+            .checked_mul(2)
+            .ok_or(UFuncError::Shape(ShapeError::Overflow))?;
+        let mut out_values = try_zeroed_f64(component_count, op.name())?;
+        let mut physical_shape = out_shape.clone();
+        physical_shape.push(2);
+        // Empty broadcasts do not visit input strides, even when an unused
+        // dimension is too large to form a nonempty contiguous layout.
+        if out_count == 0 {
+            return Self::new(physical_shape, out_values, out_dtype);
+        }
+        let extrema = matches!(
+            op,
+            BinaryOp::Minimum | BinaryOp::Maximum | BinaryOp::Fmin | BinaryOp::Fmax
+        );
+        let typed_inputs = if extrema {
+            // Normalize the source dtype before promotion, retaining exact
+            // integer sources and complete complex payloads.
+            Some((
+                self.complex_reduction_values(out_dtype)?,
+                rhs.complex_reduction_values(out_dtype)?,
+            ))
+        } else {
+            None
+        };
         let lhs_strides = contiguous_strides_elems(&lhs_shape);
         let rhs_strides = contiguous_strides_elems(&rhs_shape);
         let lhs_axis_steps =
@@ -8845,14 +8889,26 @@ impl UFuncArray {
         let mut out_multi = vec![0usize; out_shape.len()];
         let mut lhs_flat = 0usize;
         let mut rhs_flat = 0usize;
-        let mut out_values = Vec::with_capacity(out_count.saturating_mul(2));
-
-        for flat in 0..out_count {
-            let (lhs_re, lhs_im) = self.logical_complex_value(lhs_flat);
-            let (rhs_re, rhs_im) = rhs.logical_complex_value(rhs_flat);
-            let (out_re, out_im) = apply_complex_binary_op(op, lhs_re, lhs_im, rhs_re, rhs_im);
-            out_values.push(out_re);
-            out_values.push(out_im);
+        for (flat, output) in out_values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let (out_re, out_im) = if let Some((lhs_values, rhs_values)) = &typed_inputs {
+                let lhs = lhs_values[lhs_flat];
+                let rhs = rhs_values[rhs_flat];
+                if Self::complex_extrema_prefers(
+                    rhs,
+                    lhs,
+                    matches!(op, BinaryOp::Maximum | BinaryOp::Fmax),
+                    matches!(op, BinaryOp::Fmin | BinaryOp::Fmax),
+                ) {
+                    rhs
+                } else {
+                    lhs
+                }
+            } else {
+                let (lhs_re, lhs_im) = self.logical_complex_value(lhs_flat);
+                let (rhs_re, rhs_im) = rhs.logical_complex_value(rhs_flat);
+                apply_complex_binary_op(op, lhs_re, lhs_im, rhs_re, rhs_im)
+            };
+            *output = [out_re, out_im];
 
             if flat + 1 == out_count || out_shape.is_empty() {
                 continue;
@@ -8873,8 +8929,6 @@ impl UFuncArray {
             }
         }
 
-        let mut physical_shape = out_shape;
-        physical_shape.push(2);
         Self::new(physical_shape, out_values, out_dtype)
     }
 
@@ -56626,6 +56680,9 @@ pub fn arctan2(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncErro
 /// maxima. If one of the elements being compared is a NaN, then the non-nan
 /// element is returned. NumPy equivalent: `np.fmax(x1, x2)`.
 pub fn fmax(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncError> {
+    if x1.dtype.is_complex() || x2.dtype.is_complex() {
+        return x1.elementwise_binary(x2, BinaryOp::Fmax);
+    }
     let bc = UFuncArray::broadcast_arrays(&[x1, x2])?;
     let (x1_bc, x2_bc) = (&bc[0], &bc[1]);
     let values: Vec<f64> = x1_bc
@@ -56657,6 +56714,9 @@ pub fn fmax(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncError> 
 /// minima. If one of the elements being compared is a NaN, then the non-nan
 /// element is returned. NumPy equivalent: `np.fmin(x1, x2)`.
 pub fn fmin(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncError> {
+    if x1.dtype.is_complex() || x2.dtype.is_complex() {
+        return x1.elementwise_binary(x2, BinaryOp::Fmin);
+    }
     let bc = UFuncArray::broadcast_arrays(&[x1, x2])?;
     let (x1_bc, x2_bc) = (&bc[0], &bc[1]);
     let values: Vec<f64> = x1_bc
@@ -56688,6 +56748,9 @@ pub fn fmin(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncError> 
 /// maxima. If one of the elements being compared is a NaN, then that element
 /// is returned (NaN propagation). NumPy equivalent: `np.maximum(x1, x2)`.
 pub fn maximum(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncError> {
+    if x1.dtype.is_complex() || x2.dtype.is_complex() {
+        return x1.elementwise_binary(x2, BinaryOp::Maximum);
+    }
     let bc = UFuncArray::broadcast_arrays(&[x1, x2])?;
     let (x1_bc, x2_bc) = (&bc[0], &bc[1]);
     let values: Vec<f64> = x1_bc
@@ -56719,6 +56782,9 @@ pub fn maximum(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncErro
 /// minima. If one of the elements being compared is a NaN, then that element
 /// is returned (NaN propagation). NumPy equivalent: `np.minimum(x1, x2)`.
 pub fn minimum(x1: &UFuncArray, x2: &UFuncArray) -> Result<UFuncArray, UFuncError> {
+    if x1.dtype.is_complex() || x2.dtype.is_complex() {
+        return x1.elementwise_binary(x2, BinaryOp::Minimum);
+    }
     let bc = UFuncArray::broadcast_arrays(&[x1, x2])?;
     let (x1_bc, x2_bc) = (&bc[0], &bc[1]);
     let values: Vec<f64> = x1_bc
