@@ -5848,3 +5848,82 @@ result = (cells, bad)
         Ok(())
     });
 }
+
+/// Evidence probe for `DIV-RANDOM-PYCLASS-INTEROP` in `docs/DIVERGENCES.md`:
+/// `fnp_python.random.Generator`, `RandomState`, and bit generators are standalone PyO3
+/// `#[pyclass]` types (not subclasses/instances of NumPy's RNG classes), do not expose a
+/// NumPy `.capsule` (`PyCapsule`), and `fnp_python.random.seed()` updates FrankenNumPy's
+/// internal `_rand` without mutating `numpy.random.mtrand._rand`. One-way consumption of a
+/// NumPy bit generator by `fnp_python.random.Generator` remains supported.
+#[test]
+fn random_pyclass_interop_divergence_is_isolated_from_numpy_types() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let (cells, bad) = run_sweep(
+            py,
+            &module,
+            &numpy,
+            r#"
+bad, cells = [], 0
+def check(label, cond):
+    global cells
+    cells += 1
+    if not cond:
+        bad.append(label)
+
+fnp_gen = fnp.random.default_rng(0)
+fnp_rs = fnp.random.RandomState(0)
+check("Generator is not numpy.random.Generator", not isinstance(fnp_gen, np.random.Generator))
+check("RandomState is not numpy.random.RandomState", not isinstance(fnp_rs, np.random.RandomState))
+
+for bg_name in ("PCG64", "PCG64DXSM", "MT19937", "Philox", "SFC64"):
+    bg = getattr(fnp.random, bg_name)(0)
+    check(f"{bg_name} is not numpy.random.BitGenerator", not isinstance(bg, np.random.BitGenerator))
+    check(f"{bg_name} exposes no capsule", not hasattr(bg, "capsule"))
+    try:
+        np.random.Generator(bg)
+        check(f"numpy.random.Generator({bg_name}) raises AttributeError", False)
+    except AttributeError as exc:
+        check(f"numpy.random.Generator({bg_name}) mentions capsule", "capsule" in str(exc))
+
+# One-way consumption works: fnp Generator accepts a NumPy BitGenerator and matches its draw.
+check(
+    "fnp Generator consumes numpy PCG64 bit-identically",
+    fnp.random.Generator(np.random.PCG64(0)).random() == np.random.Generator(np.random.PCG64(0)).random(),
+)
+
+# fnp.random.seed() updates fnp's internal _rand without mutating numpy.random.mtrand._rand.
+saved_np_state = np.random.get_state()
+saved_fnp_state = fnp.random.get_state()
+try:
+    np.random.seed(20261214)
+    np_state_before = np.random.get_state()
+    expected_np_draw = np.random.random_sample(3).tobytes()
+    np.random.set_state(np_state_before)
+
+    fnp.random.seed(0)
+    _ = fnp.random.random_sample(3)
+
+    actual_np_draw = np.random.random_sample(3).tobytes()
+    check("fnp.random.seed does not mutate numpy.random.mtrand._rand", actual_np_draw == expected_np_draw)
+finally:
+    np.random.set_state(saved_np_state)
+    fnp.random.set_state(saved_fnp_state)
+
+# Documented workaround: NumPy's own RNG constructors satisfy isinstance checks.
+check("workaround default_rng satisfies isinstance", isinstance(np.random.default_rng(0), np.random.Generator))
+check("workaround RandomState satisfies isinstance", isinstance(np.random.RandomState(0), np.random.RandomState))
+
+result = (cells, bad)
+"#,
+        )?;
+        assert_eq!(
+            cells, 21,
+            "random pyclass interop probe cell count drifted: {cells}"
+        );
+        assert!(
+            bad.is_empty(),
+            "random pyclass interop probe failed: {bad:#?}"
+        );
+        Ok(())
+    });
+}
