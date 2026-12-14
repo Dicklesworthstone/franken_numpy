@@ -639,6 +639,95 @@ for data in [1e300, 1e-300, complex(1e300, 1e-300), complex(1e10, 1e-300),
 }
 
 #[test]
+fn standalone_narrowing_validates_shape_before_reporting_scalar_casts() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import warnings
+
+def observe(run, mode):
+    calls = []
+    previous = np.geterrcall()
+    np.seterrcall(lambda name, mask: calls.append((name, mask)))
+    try:
+        with np.errstate(all=mode), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            try:
+                run()
+                error = None
+            except Exception as exception:
+                error = (type(exception), str(exception))
+        return error, [(w.category, str(w.message)) for w in caught], calls
+    finally:
+        np.seterrcall(previous)
+
+ragged = [
+    [[1e300], [1e300, 0.0]],
+    [[np.float64(1e-300)], [1.0, 2.0]],
+    [[np.complex128(complex(1e300, 1e-300))], [1.0, 2.0]],
+    [[np.float64(float('nan'))], [1.0, 2.0]],
+]
+for data in ragged:
+    for target in ['float16', 'float32', 'complex64', 'int32']:
+        for mode in ['warn', 'raise', 'call']:
+            expected = observe(lambda: np.array(data, dtype=target), mode)
+            actual = observe(lambda: fnp.PyNdArray(data, dtype=target), mode)
+            assert expected[0][0] is ValueError, (target, mode, expected)
+            assert actual[0][0] is ValueError, (target, mode, actual)
+            assert actual[1:] == expected[1:] == ([], []), (target, mode, actual, expected)
+
+# On a valid shape, the first scalar's overflow still precedes a later scalar
+# conversion error. Raising must stop at overflow; warn/call report it first.
+for target in ['float16', 'float32', 'complex64']:
+    for mode in ['warn', 'raise', 'call']:
+        expected = observe(lambda: np.array([1e300, 'bad'], dtype=target), mode)
+        actual = observe(lambda: fnp.PyNdArray([1e300, 'bad'], dtype=target), mode)
+        assert actual[1:] == expected[1:], (target, mode, actual, expected)
+        if mode == 'raise':
+            assert actual[0] == expected[0] == (FloatingPointError, 'overflow encountered in cast')
+        else:
+            assert expected[0][0] is ValueError
+            assert actual[0][0] in (TypeError, ValueError)
+
+class TracedFloat:
+    def __init__(self, value):
+        self.value = value
+    def __float__(self):
+        visits.append(self.value)
+        return float(self.value)
+
+for construct in [lambda data: np.array(data, dtype='float32'),
+                  lambda data: fnp.PyNdArray(data, dtype='float32')]:
+    visits = []
+    result = construct([[TracedFloat(1), TracedFloat(2)], [TracedFloat(3), TracedFloat(4)]])
+    assert result.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    assert visits == [1, 2, 3, 4]
+    visits = []
+    try:
+        construct([[TracedFloat(1)], [TracedFloat(2), TracedFloat(3)]])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('ragged shape was accepted')
+    assert visits == [], visits
+
+# Discovery retains leaves from one-pass iterators for the conversion phase.
+rows = (iter(row) for row in ((1.0, 2.0), (3.0, 4.0)))
+assert fnp.PyNdArray(rows, dtype='float32').tolist() == [[1.0, 2.0], [3.0, 4.0]]
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
 fn standalone_narrowing_casts_honor_python_warning_filters_without_numpy() {
     with_fnp_and_numpy(|py, module, numpy| {
         let locals = PyDict::new(py);

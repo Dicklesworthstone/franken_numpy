@@ -1652,12 +1652,27 @@ impl PyNdArray {
         Ok(integer)
     }
 
-    // Discover the rectangular shape while packing each scalar exactly once.
-    // A text scalar is a leaf even though Python strings are iterable.
+    // Validate the complete shape before scalar conversion can warn or raise.
+    // Retain leaves during discovery so iterators are consumed only once, then
+    // pack in their original order to preserve scalar-error precedence.
     fn parse_nested_python<'py>(
         obj: &Bound<'py, PyAny>,
         depth: usize,
         pack: &mut impl FnMut(&Bound<'py, PyAny>) -> PyResult<()>,
+    ) -> PyResult<Vec<usize>> {
+        let mut leaves = Vec::new();
+        let shape = Self::discover_nested_python(obj, depth, &mut leaves)?;
+        for leaf in leaves {
+            pack(&leaf)?;
+        }
+        Ok(shape)
+    }
+
+    // A text scalar is a leaf even though Python strings are iterable.
+    fn discover_nested_python<'py>(
+        obj: &Bound<'py, PyAny>,
+        depth: usize,
+        leaves: &mut Vec<Bound<'py, PyAny>>,
     ) -> PyResult<Vec<usize>> {
         if !obj.is_instance_of::<PyInt>()
             && !obj.is_instance_of::<pyo3::types::PyFloat>()
@@ -1666,13 +1681,18 @@ impl PyNdArray {
             && let Ok(items) = obj.try_iter()
         {
             if depth == 64 {
-                return Err(PyValueError::new_err("maximum array dimension of 64 exceeded"));
+                return Err(PyValueError::new_err(
+                    "maximum array dimension of 64 exceeded",
+                ));
             }
             let mut sub_shape = None;
             let mut count = 0;
             for item in items {
-                let shape = Self::parse_nested_python(&item?, depth + 1, pack)?;
-                if sub_shape.as_ref().is_some_and(|expected| expected != &shape) {
+                let shape = Self::discover_nested_python(&item?, depth + 1, leaves)?;
+                if sub_shape
+                    .as_ref()
+                    .is_some_and(|expected| expected != &shape)
+                {
                     return Err(PyValueError::new_err(
                         "setting an array element with a sequence (inhomogeneous shape)",
                     ));
@@ -1684,7 +1704,7 @@ impl PyNdArray {
             shape.extend(sub_shape.unwrap_or_default());
             return Ok(shape);
         }
-        pack(obj)?;
+        leaves.push(obj.clone());
         Ok(Vec::new())
     }
 
