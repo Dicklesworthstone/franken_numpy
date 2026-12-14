@@ -8872,7 +8872,7 @@ impl UFuncArray {
             op,
             BinaryOp::Minimum | BinaryOp::Maximum | BinaryOp::Fmin | BinaryOp::Fmax
         );
-        let typed_inputs = if extrema {
+        let typed_inputs = if extrema || op == BinaryOp::Div {
             // Normalize the source dtype before promotion, retaining exact
             // integer sources and complete complex payloads.
             Some((
@@ -8892,11 +8892,14 @@ impl UFuncArray {
         let mut out_multi = vec![0usize; out_shape.len()];
         let mut lhs_flat = 0usize;
         let mut rhs_flat = 0usize;
+        let mut flags = FloatErrorFlags::default();
         for (flat, output) in out_values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let (out_re, out_im) = if let Some((lhs_values, rhs_values)) = &typed_inputs {
                 let lhs = lhs_values[lhs_flat];
                 let rhs = rhs_values[rhs_flat];
-                if Self::complex_extrema_prefers(
+                if op == BinaryOp::Div {
+                    Self::complex_binary_divide(lhs, rhs, out_dtype, &mut flags)
+                } else if Self::complex_extrema_prefers(
                     rhs,
                     lhs,
                     matches!(op, BinaryOp::Maximum | BinaryOp::Fmax),
@@ -8932,6 +8935,7 @@ impl UFuncArray {
             }
         }
 
+        dispatch_float_error_flags(flags, op.name())?;
         Self::new(physical_shape, out_values, out_dtype)
     }
 
@@ -10386,12 +10390,134 @@ impl UFuncArray {
     }
 
     fn divide_reduction_by_count(self, count: usize) -> Result<Self, UFuncError> {
-        let values = self
-            .values
-            .into_iter()
-            .map(|value| value / count as f64)
-            .collect();
-        Self::from_values_with_dtype(self.shape, values, self.dtype)
+        self.divide_statistical_reduction(|_| count as f64, false)
+    }
+
+    fn divide_statistical_reduction(
+        mut self,
+        denominator: impl Fn(usize) -> f64,
+        suppress_invalid_divide: bool,
+    ) -> Result<Self, UFuncError> {
+        let mut flags = FloatErrorFlags::default();
+        if self.dtype.is_complex() {
+            for (index, parts) in self.values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let (value, status) = Self::divide_complex_value_with_flags(
+                    (parts[0], parts[1]),
+                    denominator(index),
+                    self.dtype,
+                );
+                *parts = [value.0, value.1];
+                flags = flags.merged(status);
+            }
+        } else {
+            for (index, value) in self.values.iter_mut().enumerate() {
+                let divisor = denominator(index);
+                let quotient = *value / divisor;
+                flags = flags.merged(Self::statistical_divide_flags(*value, divisor, quotient));
+                *value = quotient;
+            }
+            if self.dtype != DType::F64 {
+                let source = ArrayStorage::F64(self.values);
+                let converted = source
+                    .cast_to(self.dtype)
+                    .map_err(|err| UFuncError::Msg(format!("storage cast failed: {err}")))?;
+                flags = flags.merged(Self::numeric_cast_flags(&source, &converted));
+                self = Self::from_storage(self.shape, converted)?;
+            }
+        }
+        // nanmean/nanvar suppress these two categories inside _divide_by_count,
+        // while retaining the caller's overflow and underflow policy.
+        if suppress_invalid_divide {
+            flags.invalid = false;
+            flags.divide = false;
+        }
+        dispatch_float_error_flags(flags, "divide")?;
+        Ok(self)
+    }
+
+    fn statistical_float_parts(value: f64) -> (u128, i32) {
+        let bits = value.to_bits() & 0x7fff_ffff_ffff_ffff;
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let significand = u128::from(bits & ((1_u64 << 52) - 1));
+        if exponent == 0 {
+            (significand, -1074)
+        } else {
+            (significand | (1_u128 << 52), exponent - 1075)
+        }
+    }
+
+    fn statistical_compare_scaled(
+        (left, left_exponent): (u128, i32),
+        (right, right_exponent): (u128, i32),
+    ) -> std::cmp::Ordering {
+        if left == 0 || right == 0 {
+            return left.cmp(&right);
+        }
+        let left_bits = 128 - left.leading_zeros();
+        let right_bits = 128 - right.leading_zeros();
+        match (left_exponent + left_bits as i32).cmp(&(right_exponent + right_bits as i32)) {
+            std::cmp::Ordering::Equal if left_bits < right_bits => {
+                (left << (right_bits - left_bits)).cmp(&right)
+            }
+            std::cmp::Ordering::Equal => left.cmp(&(right << (left_bits - right_bits))),
+            order => order,
+        }
+    }
+
+    fn statistical_divide_flags(
+        numerator: f64,
+        denominator: f64,
+        quotient: f64,
+    ) -> FloatErrorFlags {
+        let mut flags = FloatErrorFlags::default();
+        if numerator.is_nan() || denominator.is_nan() {
+            return flags;
+        }
+        flags.invalid = (numerator == 0.0 && denominator == 0.0)
+            || (numerator.is_infinite() && denominator.is_infinite());
+        flags.divide = numerator.is_finite() && numerator != 0.0 && denominator == 0.0;
+        if numerator.is_finite() && denominator.is_finite() && denominator != 0.0 {
+            flags.over = quotient.is_infinite();
+            if numerator != 0.0 && quotient.abs() <= f64::MIN_POSITIVE {
+                let (n, ne) = Self::statistical_float_parts(numerator);
+                let (d, de) = Self::statistical_float_parts(denominator);
+                let (q, qe) = Self::statistical_float_parts(quotient);
+                // Compare exact binary values. Exact subnormal quotients are
+                // quiet; rounding a tiny result (even up to MIN_POSITIVE) is not.
+                let tiny = Self::statistical_compare_scaled(
+                    (n, ne),
+                    (d * ((1_u128 << 54) - 1), de - 1076),
+                ) == std::cmp::Ordering::Less;
+                flags.under = tiny
+                    && Self::statistical_compare_scaled((n, ne), (q * d, qe + de))
+                        != std::cmp::Ordering::Equal;
+            }
+        }
+        flags
+    }
+
+    fn statistical_multiply_flags(left: f64, right: f64, product: f64) -> FloatErrorFlags {
+        let mut flags = FloatErrorFlags::default();
+        if left.is_nan() || right.is_nan() {
+            return flags;
+        }
+        flags.invalid =
+            (left == 0.0 && right.is_infinite()) || (right == 0.0 && left.is_infinite());
+        if left.is_finite() && right.is_finite() {
+            flags.over = product.is_infinite();
+            if left != 0.0 && right != 0.0 && product.abs() <= f64::MIN_POSITIVE {
+                let (l, le) = Self::statistical_float_parts(left);
+                let (r, re) = Self::statistical_float_parts(right);
+                let exact = (l * r, le + re);
+                flags.under = Self::statistical_compare_scaled(exact, ((1_u128 << 54) - 1, -1076))
+                    == std::cmp::Ordering::Less
+                    && Self::statistical_compare_scaled(
+                        exact,
+                        Self::statistical_float_parts(product),
+                    ) != std::cmp::Ordering::Equal;
+            }
+        }
+        flags
     }
 
     pub fn reduce_mean(&self, axis: Option<isize>, keepdims: bool) -> Result<Self, UFuncError> {
@@ -10775,7 +10901,7 @@ impl UFuncArray {
             })?
             .divide_statistical_reduction_by_counts(&counts, 0.0)?;
         if self.dtype == DType::F16 && options.dtype.is_none() {
-            mean.cast_numeric_storage(DType::F16, false)
+            mean.cast_numeric_storage(DType::F16, true)
         } else {
             Ok(mean)
         }
@@ -10954,7 +11080,7 @@ impl UFuncArray {
     }
 
     fn divide_statistical_reduction_by_counts(
-        mut self,
+        self,
         counts: &[usize],
         correction: f64,
     ) -> Result<Self, UFuncError> {
@@ -10963,25 +11089,7 @@ impl UFuncArray {
             let value = count as f64 - correction;
             if value < 0.0 { 0.0 } else { value }
         };
-        if self.dtype.is_complex() {
-            for (parts, &count) in self.values.as_chunks_mut::<2>().0.iter_mut().zip(counts) {
-                let value = Self::divide_complex_value_by_denominator(
-                    (parts[0], parts[1]),
-                    divisor(count),
-                    self.dtype,
-                );
-                *parts = [value.0, value.1];
-            }
-            Ok(self)
-        } else {
-            let values = self
-                .values
-                .into_iter()
-                .zip(counts)
-                .map(|(value, &count)| value / divisor(count))
-                .collect();
-            Self::from_values_with_dtype(self.shape, values, self.dtype)
-        }
+        self.divide_statistical_reduction(|index| divisor(counts[index]), false)
     }
 
     fn squared_statistical_reduction_deviations(
@@ -11156,9 +11264,9 @@ impl UFuncArray {
         if self.dtype == DType::F16 {
             let widened =
                 Self::from_storage_with_dtype(self.shape.clone(), self.to_storage()?, DType::F32)?;
-            return Ok(widened
+            return widened
                 .reduce_real_mean_axes(axes, keepdims, true)?
-                .astype(DType::F16));
+                .cast_numeric_storage(DType::F16, true);
         }
         let norm_axes = normalize_reduction_axes(axes, self.shape.len())?;
         let out_dtype = promote_for_mean_reduction(self.dtype);
@@ -11292,25 +11400,8 @@ impl UFuncArray {
         keepdims: bool,
         ddof: usize,
     ) -> Result<Self, UFuncError> {
-        let mut var_result = self.reduce_var_axes(axes, keepdims, ddof)?;
-        match var_result.dtype {
-            DType::F16 => {
-                for v in &mut var_result.values {
-                    *v = f16::from_f32(f16::from_f64(*v).to_f32().sqrt()).to_f64();
-                }
-            }
-            DType::F32 => {
-                for v in &mut var_result.values {
-                    *v = f64::from((*v as f32).sqrt());
-                }
-            }
-            _ => {
-                for v in &mut var_result.values {
-                    *v = v.sqrt();
-                }
-            }
-        }
-        Ok(var_result)
+        self.reduce_var_axes(axes, keepdims, ddof)?
+            .sqrt_statistical_reduction()
     }
 
     /// Sum with a boolean mask (where parameter).
@@ -12554,25 +12645,8 @@ impl UFuncArray {
         if self.dtype.is_complex() {
             return self.reduce_complex_std(axis, keepdims, ddof, None);
         }
-        let mut var_result = self.reduce_var(axis, keepdims, ddof)?;
-        match var_result.dtype {
-            DType::F16 => {
-                for v in &mut var_result.values {
-                    *v = f16::from_f32(f16::from_f64(*v).to_f32().sqrt()).to_f64();
-                }
-            }
-            DType::F32 => {
-                for v in &mut var_result.values {
-                    *v = f64::from((*v as f32).sqrt());
-                }
-            }
-            _ => {
-                for v in &mut var_result.values {
-                    *v = v.sqrt();
-                }
-            }
-        }
-        Ok(var_result)
+        self.reduce_var(axis, keepdims, ddof)?
+            .sqrt_statistical_reduction()
     }
 
     /// Return the index of the minimum value along `axis` (matching `numpy.argmin`).
@@ -20169,17 +20243,10 @@ impl UFuncArray {
         buffered: bool,
     ) -> Result<Self, UFuncError> {
         let plan = AxesReductionPlan::new(&self.shape, axes, keepdims)?;
-        let mut values =
+        let values =
             Self::reduce_real_tuple_values(&self.values, &plan, self.dtype, false, buffered);
-        for value in &mut values {
-            let mean = *value / plan.reduction_count as f64;
-            *value = if self.dtype == DType::F32 {
-                f64::from(mean as f32)
-            } else {
-                mean
-            };
-        }
-        Self::new(plan.output_shape, values, self.dtype)
+        Self::new(plan.output_shape, values, self.dtype)?
+            .divide_reduction_by_count(plan.reduction_count)
     }
 
     fn reduce_real_var_axes(
@@ -20189,14 +20256,10 @@ impl UFuncArray {
         ddof: usize,
     ) -> Result<Self, UFuncError> {
         let plan = AxesReductionPlan::new(&self.shape, axes, keepdims)?;
-        let mut means =
-            Self::reduce_real_tuple_values(&self.values, &plan, self.dtype, false, false);
-        for mean in &mut means {
-            *mean /= plan.reduction_count as f64;
-            if self.dtype == DType::F32 {
-                *mean = f64::from(*mean as f32);
-            }
-        }
+        let means = Self::reduce_real_tuple_values(&self.values, &plan, self.dtype, false, false);
+        let means = Self::new(plan.output_shape.clone(), means, self.dtype)?
+            .divide_reduction_by_count(plan.reduction_count)?
+            .values;
         if self.dtype == DType::F64
             && axes.len() == 1
             && plan.contiguous_run_len == 1
@@ -20211,11 +20274,8 @@ impl UFuncArray {
             let outer = self.values.len() / (axis_len * inner);
             let mut values = vec![0.0; plan.output_count];
             reduce_var_axis_simd(&self.values, &means, axis_len, inner, outer, &mut values);
-            let denominator = plan.reduction_count.saturating_sub(ddof) as f64;
-            for value in &mut values {
-                *value /= denominator;
-            }
-            return Self::new(plan.output_shape, values, self.dtype);
+            return Self::new(plan.output_shape, values, self.dtype)?
+                .divide_reduction_by_count(plan.reduction_count.saturating_sub(ddof));
         }
         let squared: Vec<f64> = self
             .values
@@ -20232,17 +20292,9 @@ impl UFuncArray {
                 }
             })
             .collect();
-        let mut values = Self::reduce_real_tuple_values(&squared, &plan, self.dtype, false, false);
-        let denominator = plan.reduction_count.saturating_sub(ddof) as f64;
-        for value in &mut values {
-            let variance = *value / denominator;
-            *value = if self.dtype == DType::F32 {
-                f64::from(variance as f32)
-            } else {
-                variance
-            };
-        }
-        Self::new(plan.output_shape, values, self.dtype)
+        let values = Self::reduce_real_tuple_values(&squared, &plan, self.dtype, false, false);
+        Self::new(plan.output_shape, values, self.dtype)?
+            .divide_reduction_by_count(plan.reduction_count.saturating_sub(ddof))
     }
 
     fn reduce_complex_tuple_values(
@@ -20315,17 +20367,11 @@ impl UFuncArray {
         let plan = AxesReductionPlan::new(&logical_shape, axes, keepdims)?;
         let values = self.complex_reduction_values(self.dtype)?;
         let reduced = Self::reduce_complex_tuple_values(&values, &plan, self.dtype, false, false)?;
-        let values = reduced
-            .into_iter()
-            .flat_map(|value| {
-                let (re, im) =
-                    Self::divide_complex_value_by_count(value, plan.reduction_count, self.dtype);
-                [re, im]
-            })
-            .collect();
+        let values = reduced.into_iter().flat_map(|(re, im)| [re, im]).collect();
         let mut output_shape = plan.output_shape;
         output_shape.push(2);
-        Self::new(output_shape, values, self.dtype)
+        Self::new(output_shape, values, self.dtype)?
+            .divide_complex_reduction_by_count(plan.reduction_count)
     }
 
     fn reduce_complex_var_axes(
@@ -20339,9 +20385,17 @@ impl UFuncArray {
         let values = self.complex_reduction_values(self.dtype)?;
         let mut means =
             Self::reduce_complex_tuple_values(&values, &plan, self.dtype, false, false)?;
+        let mut flags = FloatErrorFlags::default();
         for mean in &mut means {
-            *mean = Self::divide_complex_value_by_count(*mean, plan.reduction_count, self.dtype);
+            let (value, status) = Self::divide_complex_value_with_flags(
+                *mean,
+                plan.reduction_count as f64,
+                self.dtype,
+            );
+            *mean = value;
+            flags = flags.merged(status);
         }
+        dispatch_float_error_flags(flags, "divide")?;
         let component_dtype = if self.dtype == DType::Complex64 {
             DType::F32
         } else {
@@ -20365,18 +20419,9 @@ impl UFuncArray {
             .collect();
         // Squared magnitudes use the real pairwise tree, independently of the
         // four-complex-lane / 64-leaf tree used to compute the mean.
-        let mut result =
-            Self::reduce_real_tuple_values(&squared, &plan, component_dtype, false, false);
-        let denominator = plan.reduction_count.saturating_sub(ddof) as f64;
-        for value in &mut result {
-            let variance = *value / denominator;
-            *value = if component_dtype == DType::F32 {
-                f64::from(variance as f32)
-            } else {
-                variance
-            };
-        }
-        Self::new(plan.output_shape, result, component_dtype)
+        let result = Self::reduce_real_tuple_values(&squared, &plan, component_dtype, false, false);
+        Self::new(plan.output_shape, result, component_dtype)?
+            .divide_reduction_by_count(plan.reduction_count.saturating_sub(ddof))
     }
 
     fn reduce_complex_sum_prod(
@@ -20501,16 +20546,8 @@ impl UFuncArray {
         }
     }
 
-    fn divide_complex_reduction_by_count(mut self, count: usize) -> Result<Self, UFuncError> {
-        if !self.dtype.is_complex() {
-            return self.divide_reduction_by_count(count);
-        }
-        for parts in self.values.as_chunks_mut::<2>().0 {
-            let value =
-                Self::divide_complex_value_by_count((parts[0], parts[1]), count, self.dtype);
-            *parts = [value.0, value.1];
-        }
-        Ok(self)
+    fn divide_complex_reduction_by_count(self, count: usize) -> Result<Self, UFuncError> {
+        self.divide_reduction_by_count(count)
     }
 
     fn divide_complex_value_by_count(
@@ -20526,19 +20563,63 @@ impl UFuncArray {
         denominator: f64,
         dtype: DType,
     ) -> (f64, f64) {
+        Self::divide_complex_value_with_flags((re, im), denominator, dtype).0
+    }
+
+    fn divide_complex_value_with_flags(
+        (re, im): (f64, f64),
+        denominator: f64,
+        dtype: DType,
+    ) -> ((f64, f64), FloatErrorFlags) {
         // An integer count promotes NumPy's division loop to complex128.
         // Even with a real denominator, complex division couples the
         // components through zero products, affecting NaNs and signed zero.
-        let (re, im) = if denominator == 0.0 {
-            (re / denominator, im / denominator)
+        let mut flags = FloatErrorFlags::default();
+        let (real, imaginary) = if denominator == 0.0 {
+            let real = re / denominator;
+            let imaginary = im / denominator;
+            flags = Self::statistical_divide_flags(re, denominator, real)
+                .merged(Self::statistical_divide_flags(im, denominator, imaginary));
+            (real, imaginary)
         } else {
             let reciprocal = 1.0 / denominator;
-            ((re + im * 0.0) * reciprocal, (im - re * 0.0) * reciprocal)
+            let imaginary_zero = im * 0.0;
+            let real_zero = re * 0.0;
+            let real_numerator = re + imaginary_zero;
+            let imaginary_numerator = im - real_zero;
+            let real = real_numerator * reciprocal;
+            let imaginary = imaginary_numerator * reciprocal;
+            flags = flags
+                .merged(Self::statistical_divide_flags(1.0, denominator, reciprocal))
+                .merged(Self::statistical_multiply_flags(im, 0.0, imaginary_zero))
+                .merged(Self::statistical_multiply_flags(re, 0.0, real_zero))
+                .merged(Self::statistical_multiply_flags(
+                    real_numerator,
+                    reciprocal,
+                    real,
+                ))
+                .merged(Self::statistical_multiply_flags(
+                    imaginary_numerator,
+                    reciprocal,
+                    imaginary,
+                ));
+            // Unlike real division, NumPy's complex division reports invalid
+            // for a NaN real denominator, even with finite input components.
+            flags.invalid |= denominator.is_nan();
+            (real, imaginary)
         };
         if dtype == DType::Complex64 {
-            (f64::from(re as f32), f64::from(im as f32))
+            let rounded = (f64::from(real as f32), f64::from(imaginary as f32));
+            let tiny_boundary = f64::from(f32::MIN_POSITIVE) - f64::from(f32::from_bits(1)) * 0.25;
+            for (before, after) in [(real, rounded.0), (imaginary, rounded.1)] {
+                if before.is_finite() {
+                    flags.over |= after.is_infinite();
+                    flags.under |= before != after && before.abs() < tiny_boundary;
+                }
+            }
+            (rounded, flags)
         } else {
-            (re, im)
+            ((real, imaginary), flags)
         }
     }
 
@@ -20671,6 +20752,10 @@ impl UFuncArray {
                 variance.dtype
             )));
         }
+        let flags = FloatErrorFlags {
+            invalid: variance.values.iter().any(|&value| value < 0.0),
+            ..FloatErrorFlags::default()
+        };
         let values = variance
             .values
             .iter()
@@ -20682,7 +20767,9 @@ impl UFuncArray {
                 _ => value.sqrt(),
             })
             .collect();
-        Self::from_values_with_dtype(variance.shape, values, variance.dtype)
+        dispatch_float_error_flags(flags, "sqrt")?;
+        Self::from_values_with_dtype(variance.shape, values, DType::F64)?
+            .cast_numeric_storage(variance.dtype, true)
     }
 
     fn try_complex_logical_unary(&self, op: UnaryOp) -> Option<Result<Self, UFuncError>> {
@@ -21213,6 +21300,106 @@ impl UFuncArray {
             }
         }
         result
+    }
+
+    fn complex_binary_divide(
+        numerator: (f64, f64),
+        denominator: (f64, f64),
+        dtype: DType,
+        flags: &mut FloatErrorFlags,
+    ) -> (f64, f64) {
+        let signaling_nan = |value: f64| {
+            let bits = value.to_bits();
+            bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000
+                && bits & 0x000f_ffff_ffff_ffff != 0
+                && bits & 0x0008_0000_0000_0000 == 0
+        };
+        if [numerator.0, numerator.1, denominator.0, denominator.1]
+            .into_iter()
+            .any(signaling_nan)
+        {
+            flags.note(FloatErrorKind::Invalid);
+        }
+        // Ratio scaling avoids squaring the denominator's magnitude. All
+        // intermediate values retain the selected complex loop precision.
+        let minimum = Self::complex_unary_min_normal(dtype);
+        let f32_tiny_boundary = f64::from(f32::MIN_POSITIVE) - f64::from(f32::from_bits(1)) * 0.25;
+        let multiply = |a: f64, b: f64, flags: &mut FloatErrorFlags| {
+            let result = Self::complex_unary_round(a * b, dtype);
+            Self::complex_unary_product_flags(flags, a, b, result, dtype);
+            if result.abs() == minimum {
+                // An inexact tiny product can round up to the first normal
+                // value. Widened f32 products fit exactly in f64; binary64
+                // uses the shared exact-significand comparison.
+                if dtype == DType::Complex64 {
+                    let exact = a * b;
+                    flags.under |= exact.abs() < f32_tiny_boundary && exact != result;
+                } else {
+                    *flags = flags.merged(Self::statistical_multiply_flags(a, b, result));
+                }
+            }
+            result
+        };
+        let divide = |a: f64, b: f64, flags: &mut FloatErrorFlags| {
+            let result = Self::complex_unary_divide(a, b, dtype, flags);
+            if result.abs() == minimum {
+                if dtype == DType::Complex64 {
+                    // Both products are exact for source-rounded f32 values.
+                    flags.under |= a.abs() < b.abs() * f32_tiny_boundary && result * b != a;
+                } else {
+                    *flags = flags.merged(Self::statistical_divide_flags(a, b, result));
+                }
+            }
+            result
+        };
+        let add = |a: f64, b: f64, flags: &mut FloatErrorFlags| {
+            let result = Self::complex_unary_round(a + b, dtype);
+            if !a.is_nan() && !b.is_nan() && result.is_nan() {
+                flags.note(FloatErrorKind::Invalid);
+            } else if a.is_finite() && b.is_finite() && result.is_infinite() {
+                flags.note(FloatErrorKind::Over);
+            }
+            result
+        };
+        let (real, imag) = denominator;
+        if real.is_nan() || imag.is_nan() {
+            // Comparing denominator magnitudes is unordered for NaNs.
+            flags.note(FloatErrorKind::Invalid);
+        }
+        if real == 0.0 && imag == 0.0 {
+            // NumPy divides each component by positive zero in this branch.
+            return (
+                divide(numerator.0, 0.0, flags),
+                divide(numerator.1, 0.0, flags),
+            );
+        }
+        let real_dominant = real.abs() >= imag.abs();
+        let (large, small) = if real_dominant {
+            (real, imag)
+        } else {
+            (imag, real)
+        };
+        let ratio = divide(small, large, flags);
+        let scaled_small = multiply(small, ratio, flags);
+        let divisor = add(large, scaled_small, flags);
+        let scale = divide(1.0, divisor, flags);
+        let scaled_real = multiply(numerator.0, ratio, flags);
+        let scaled_imag = multiply(numerator.1, ratio, flags);
+        let combined = if real_dominant {
+            (
+                add(numerator.0, scaled_imag, flags),
+                add(numerator.1, -scaled_real, flags),
+            )
+        } else {
+            (
+                add(scaled_real, numerator.1, flags),
+                add(scaled_imag, -numerator.0, flags),
+            )
+        };
+        (
+            multiply(combined.0, scale, flags),
+            multiply(combined.1, scale, flags),
+        )
     }
 
     fn complex_unary_reciprocal(
@@ -38176,15 +38363,14 @@ impl UFuncArray {
         let dtype = options.dtype.unwrap_or(self.dtype);
         self.validate_nan_statistical_dtype(dtype, "nanmean")?;
         let (axes, _, counts) = self.nan_statistical_selection_plan(options, dtype, "nanmean")?;
-        Ok(self
-            .nansum_with_options(ReductionOptions {
-                axes: Some(&axes),
-                keepdims: options.keepdims,
-                dtype: Some(dtype),
-                where_mask: options.where_mask,
-                initial: None,
-            })?
-            .divide_nan_reduction_by_counts(&counts, None))
+        self.nansum_with_options(ReductionOptions {
+            axes: Some(&axes),
+            keepdims: options.keepdims,
+            dtype: Some(dtype),
+            where_mask: options.where_mask,
+            initial: None,
+        })?
+        .divide_nan_reduction_by_counts(&counts, None)
     }
 
     /// NaN-aware variance with combined statistical reduction controls.
@@ -38227,12 +38413,12 @@ impl UFuncArray {
                     where_mask: options.where_mask,
                     initial: None,
                 })?
-                .divide_nan_reduction_by_counts(&counts, None);
+                .divide_nan_reduction_by_counts(&counts, None)?;
             (mean, plan)
         };
         let squared =
             self.squared_nan_reduction_deviations(&mean, |index| mean_plan.output_index(index))?;
-        Ok(squared
+        squared
             .reduce_sum_with_options(ReductionOptions {
                 axes: Some(&axes),
                 keepdims: options.keepdims,
@@ -38240,7 +38426,7 @@ impl UFuncArray {
                 where_mask: options.where_mask,
                 initial: None,
             })?
-            .divide_nan_reduction_by_counts(&counts, Some(correction)))
+            .divide_nan_reduction_by_counts(&counts, Some(correction))
     }
 
     /// NaN-aware standard deviation with combined statistical controls.
@@ -38348,7 +38534,7 @@ impl UFuncArray {
         // allocate per-lane counts for a requested complex accumulator.
         let sum = self.nansum_axes_with_dtype(axes, keepdims, dtype)?;
         let counts = self.nan_reduction_counts_axes(&plan);
-        Ok(sum.divide_nan_reduction_by_counts(&counts, None))
+        sum.divide_nan_reduction_by_counts(&counts, None)
     }
 
     /// Variance ignoring NaNs over a tuple of logical axes.
@@ -38527,9 +38713,8 @@ impl UFuncArray {
             return self.reduce_mean_with_dtype(axis, keepdims, dtype);
         }
         let counts = self.nan_reduction_counts(axis)?;
-        Ok(self
-            .nansum_with_dtype(axis, keepdims, dtype)?
-            .divide_nan_reduction_by_counts(&counts, None))
+        self.nansum_with_dtype(axis, keepdims, dtype)?
+            .divide_nan_reduction_by_counts(&counts, None)
     }
 
     /// `np.nanmean` — mean ignoring NaN values.
@@ -38552,44 +38737,8 @@ impl UFuncArray {
         } else {
             axis
         };
-        if self.dtype == DType::F64 && axis.is_none() {
+        if matches!(self.dtype, DType::F16 | DType::F32 | DType::F64) {
             return self.nanmean_with_dtype(axis, keepdims, self.dtype);
-        }
-        if matches!(self.dtype, DType::F16 | DType::F32) {
-            return match axis {
-                None => {
-                    let valid = self.values.iter().filter(|v| !v.is_nan()).count();
-                    let mut result = self.nansum(None, keepdims)?;
-                    let q = if valid == 0 {
-                        f64::NAN
-                    } else {
-                        result.values[0] / (valid as f64)
-                    };
-                    result.values[0] = round_narrow_float_or_nan(q, self.dtype);
-                    result.dtype = self.dtype;
-                    Ok(result)
-                }
-                Some(ax) => {
-                    let ax = normalize_axis(ax, self.shape.len())?;
-                    let axis_len = self.shape[ax];
-                    if axis_len == 0 {
-                        return self.nan_empty_axis_result(ax, keepdims, self.dtype);
-                    }
-                    let (filled, nan_counts) = self.nan_fill_for_axis(ax, 0.0);
-                    let mut result = filled.reduce_sum(Some(ax as isize), keepdims)?;
-                    for (val, &nc) in result.values.iter_mut().zip(&nan_counts) {
-                        let valid = axis_len - nc;
-                        let q = if valid == 0 {
-                            f64::NAN
-                        } else {
-                            *val / (valid as f64)
-                        };
-                        *val = round_narrow_float_or_nan(q, self.dtype);
-                    }
-                    result.dtype = self.dtype;
-                    Ok(result)
-                }
-            };
         }
         match axis {
             None => {
@@ -38709,91 +38858,8 @@ impl UFuncArray {
         } else {
             axis
         };
-        if self.dtype == DType::F64 && axis.is_none() {
+        if matches!(self.dtype, DType::F16 | DType::F32 | DType::F64) {
             return self.nanvar_inexact(axis, keepdims, ddof, None);
-        }
-        if matches!(self.dtype, DType::F16 | DType::F32) {
-            return match axis {
-                None => {
-                    let valid = self.values.iter().filter(|v| !v.is_nan()).count();
-                    let avg = self.nanmean(None, false)?.values[0];
-                    let sq_vals: Vec<f64> = self
-                        .values
-                        .iter()
-                        .map(|&v| {
-                            if v.is_nan() {
-                                0.0
-                            } else {
-                                narrow_float_sq_dev(v, avg, self.dtype)
-                            }
-                        })
-                        .collect();
-                    let sq_arr = Self {
-                        shape: self.shape.clone(),
-                        values: sq_vals,
-                        dtype: self.dtype,
-                        integer_sidecar: None,
-                    };
-                    let mut result = sq_arr.reduce_sum(None, keepdims)?;
-                    let denom = valid.saturating_sub(ddof);
-                    let q = if denom == 0 {
-                        f64::NAN
-                    } else {
-                        result.values[0] / (denom as f64)
-                    };
-                    result.values[0] = round_narrow_float_or_nan(q, self.dtype);
-                    result.dtype = self.dtype;
-                    Ok(result)
-                }
-                Some(ax) => {
-                    let ax = normalize_axis(ax, self.shape.len())?;
-                    let axis_len = self.shape[ax];
-                    if axis_len == 0 {
-                        return self.nan_empty_axis_result(ax, keepdims, self.dtype);
-                    }
-                    let mean_arr = self.nanmean(Some(ax as isize), true)?;
-                    let inner: usize = self.shape[ax + 1..].iter().product();
-                    let outer: usize = self.shape[..ax].iter().product();
-                    let mut sq_vals = vec![0.0f64; self.values.len()];
-                    let mut nan_counts = vec![0usize; outer * inner];
-                    for o in 0..outer {
-                        let base = o * axis_len * inner;
-                        let means = &mean_arr.values[o * inner..(o + 1) * inner];
-                        let counts = &mut nan_counts[o * inner..(o + 1) * inner];
-                        for k in 0..axis_len {
-                            let row_base = base + k * inner;
-                            for c in 0..inner {
-                                let v = self.values[row_base + c];
-                                if v.is_nan() {
-                                    counts[c] += 1;
-                                } else {
-                                    sq_vals[row_base + c] =
-                                        narrow_float_sq_dev(v, means[c], self.dtype);
-                                }
-                            }
-                        }
-                    }
-                    let sq_arr = Self {
-                        shape: self.shape.clone(),
-                        values: sq_vals,
-                        dtype: self.dtype,
-                        integer_sidecar: None,
-                    };
-                    let mut result = sq_arr.reduce_sum(Some(ax as isize), keepdims)?;
-                    for (val, &nc) in result.values.iter_mut().zip(&nan_counts) {
-                        let valid = axis_len - nc;
-                        let denom = valid.saturating_sub(ddof);
-                        let q = if denom == 0 {
-                            f64::NAN
-                        } else {
-                            *val / (denom as f64)
-                        };
-                        *val = round_narrow_float_or_nan(q, self.dtype);
-                    }
-                    result.dtype = self.dtype;
-                    Ok(result)
-                }
-            };
         }
         match axis {
             None => {
@@ -38955,34 +39021,8 @@ impl UFuncArray {
         if self.dtype.is_integer() || self.dtype == DType::Bool {
             return self.reduce_std(axis, keepdims, ddof);
         }
-        let mut var = self.nanvar(axis, keepdims, ddof)?;
-        match var.dtype {
-            DType::F16 => {
-                for v in &mut var.values {
-                    *v = if v.is_nan() {
-                        f64::NAN
-                    } else {
-                        fnp_dtype::f16::from_f32(fnp_dtype::f16::from_f64(*v).to_f32().sqrt())
-                            .to_f64()
-                    };
-                }
-            }
-            DType::F32 => {
-                for v in &mut var.values {
-                    *v = if v.is_nan() {
-                        f64::NAN
-                    } else {
-                        f64::from((*v as f32).sqrt())
-                    };
-                }
-            }
-            _ => {
-                for v in &mut var.values {
-                    *v = v.sqrt();
-                }
-            }
-        }
-        Ok(var)
+        self.nanvar(axis, keepdims, ddof)?
+            .sqrt_statistical_reduction()
     }
 
     /// `np.nanmin` — minimum ignoring NaN values.
@@ -39725,39 +39765,31 @@ impl UFuncArray {
         counts
     }
 
-    fn divide_nan_reduction_by_counts(mut self, counts: &[usize], correction: Option<f64>) -> Self {
-        if self.dtype.is_complex() {
-            for (parts, &count) in self.values.as_chunks_mut::<2>().0.iter_mut().zip(counts) {
-                let denominator = count as f64 - correction.unwrap_or(0.0);
-                if correction.is_some() && denominator <= 0.0 {
-                    // nanvar explicitly copies a real NaN into bad slices,
-                    // which sets the imaginary component to positive zero.
-                    *parts = [f64::NAN, 0.0];
-                } else {
-                    let value = Self::divide_complex_value_by_denominator(
-                        (parts[0], parts[1]),
-                        denominator,
-                        self.dtype,
-                    );
-                    *parts = [value.0, value.1];
+    fn divide_nan_reduction_by_counts(
+        self,
+        counts: &[usize],
+        correction: Option<f64>,
+    ) -> Result<Self, UFuncError> {
+        let denominator = |index| counts[index] as f64 - correction.unwrap_or(0.0);
+        let mut result = self.divide_statistical_reduction(denominator, true)?;
+        if correction.is_some() {
+            // NumPy divides before replacing bad slices. Overflow/underflow
+            // from a negative, nonzero divisor still follows the caller's mode.
+            if result.dtype.is_complex() {
+                for (index, parts) in result.values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    if denominator(index) <= 0.0 {
+                        *parts = [f64::NAN, 0.0];
+                    }
+                }
+            } else {
+                for (index, value) in result.values.iter_mut().enumerate() {
+                    if denominator(index) <= 0.0 {
+                        *value = f64::NAN;
+                    }
                 }
             }
-        } else {
-            for (value, &count) in self.values.iter_mut().zip(counts) {
-                let denominator = count as f64 - correction.unwrap_or(0.0);
-                let divided = if correction.is_some() && denominator <= 0.0 {
-                    f64::NAN
-                } else {
-                    *value / denominator
-                };
-                *value = match self.dtype {
-                    DType::F16 => fnp_dtype::f16_from_f64(divided).to_f64(),
-                    DType::F32 => f64::from(divided as f32),
-                    _ => divided,
-                };
-            }
         }
-        self
+        Ok(result)
     }
 
     fn complex_nanmean(&self, axis: Option<isize>, keepdims: bool) -> Result<Self, UFuncError> {
@@ -39786,13 +39818,13 @@ impl UFuncArray {
         // variance is real. Reject an impossible capacity before making counts.
         let sum = self.nansum_axes_with_dtype(axes, true, dtype.unwrap_or(self.dtype))?;
         let counts = self.nan_reduction_counts_axes(&plan);
-        let mean = sum.divide_nan_reduction_by_counts(&counts, None);
+        let mean = sum.divide_nan_reduction_by_counts(&counts, None)?;
         let squared =
             self.squared_nan_reduction_deviations(&mean, |index| plan.output_index(index))?;
         let dtype = dtype.unwrap_or(squared.dtype);
-        Ok(squared
+        squared
             .reduce_sum_axes_with_dtype(axes, keepdims, dtype)?
-            .divide_nan_reduction_by_counts(&counts, Some(ddof as f64)))
+            .divide_nan_reduction_by_counts(&counts, Some(ddof as f64))
     }
 
     fn nanvar_inexact(
@@ -39830,9 +39862,9 @@ impl UFuncArray {
             }
         })?;
         let dtype = dtype.unwrap_or(squared.dtype);
-        Ok(squared
+        squared
             .reduce_sum_with_dtype(axis, keepdims, dtype)?
-            .divide_nan_reduction_by_counts(&counts, Some(ddof as f64)))
+            .divide_nan_reduction_by_counts(&counts, Some(ddof as f64))
     }
 
     /// Both single-axis and tuple-axis NaN variance use the same source-typed
@@ -43770,27 +43802,6 @@ fn round_narrow_float_or_nan(v: f64, dtype: DType) -> f64 {
     }
 }
 
-#[inline]
-fn narrow_float_sq_dev(v: f64, mean: f64, dtype: DType) -> f64 {
-    match dtype {
-        DType::F16 => {
-            let d = fnp_dtype::f16::from_f32(
-                fnp_dtype::f16::from_f64(v).to_f32() - fnp_dtype::f16::from_f64(mean).to_f32(),
-            )
-            .to_f32();
-            fnp_dtype::f16::from_f32(d * d).to_f64()
-        }
-        DType::F32 => {
-            let d = (v as f32) - (mean as f32);
-            f64::from(d * d)
-        }
-        _ => {
-            let d = v - mean;
-            d * d
-        }
-    }
-}
-
 fn round_median_values_in_place(values: &mut [f64], out_dtype: DType, is_even: bool) {
     match out_dtype {
         DType::F16 => {
@@ -45598,13 +45609,6 @@ fn apply_complex_binary_op(
             lhs_re * rhs_re - lhs_im * rhs_im,
             lhs_re * rhs_im + lhs_im * rhs_re,
         ),
-        BinaryOp::Div => {
-            let denom = rhs_re * rhs_re + rhs_im * rhs_im;
-            (
-                (lhs_re * rhs_re + lhs_im * rhs_im) / denom,
-                (lhs_im * rhs_re - lhs_re * rhs_im) / denom,
-            )
-        }
         _ => (f64::NAN, f64::NAN),
     }
 }

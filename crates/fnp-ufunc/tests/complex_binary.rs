@@ -211,11 +211,33 @@ json.dump(rows, sys.stdout)
                 expected["dtype"],
                 "{case}: dtype"
             );
-            assert_eq!(
-                json!(component_bits(&actual)),
-                expected["bits"],
-                "{case}: complete typed values"
-            );
+            let actual_bits = component_bits(&actual);
+            if case["op"] == "divide" {
+                // Arithmetic can generate backend-specific NaN payloads.
+                // Every other component still has to match bit for bit.
+                let expected_bits = expected["bits"].as_array().unwrap();
+                assert_eq!(actual_bits.len(), expected_bits.len());
+                for (actual, expected) in actual_bits.iter().zip(expected_bits) {
+                    let expected = expected.as_str().unwrap();
+                    let is_nan = |bits: &str| {
+                        if bits.len() == 8 {
+                            f32::from_bits(u32::from_str_radix(bits, 16).unwrap()).is_nan()
+                        } else {
+                            f64::from_bits(u64::from_str_radix(bits, 16).unwrap()).is_nan()
+                        }
+                    };
+                    assert!(
+                        actual == expected || (is_nan(actual) && is_nan(expected)),
+                        "{case}: component bits {actual} != {expected}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    json!(actual_bits),
+                    expected["bits"],
+                    "{case}: complete typed values"
+                );
+            }
             assert_eq!(json!(events), expected["warnings"], "{case}: status");
         }
     }
@@ -421,5 +443,146 @@ fn complex_binary_empty_and_malformed_layouts_are_checked_before_execution() {
                 assert!(scalar.elementwise_binary(&malformed, op).is_err());
             }
         }
+    }
+}
+
+#[test]
+fn complex_division_preserves_large_and_small_finite_ratios() {
+    for magnitude in [1.0e200, 1.0e-200] {
+        let value = complex(&[1], &[(magnitude, magnitude)], DType::Complex128);
+        let result = value.elementwise_binary(&value, BinaryOp::Div).unwrap();
+        assert_eq!(result.values(), &[1.0, 0.0], "magnitude {magnitude}");
+    }
+}
+
+#[test]
+fn complex_division_values_and_status_match_numpy_at_numeric_boundaries() {
+    let points = [
+        (3.0, 4.0),
+        (-7.0, 2.0),
+        (0.0, 0.0),
+        (-0.0, -0.0),
+        (f64::INFINITY, 0.0),
+        (0.0, f64::INFINITY),
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, 1.0),
+        (f64::NAN, 1.0),
+        (1.0, f64::NAN),
+        (f64::from_bits(0x7ff0_0000_0000_0001), 0.0),
+        (0.0, f64::from_bits(0x7ff0_0000_0000_0001)),
+        (f64::from_bits(0xfff0_0000_0000_4321), 1.0),
+        (1.0, f64::from_bits(0xfff0_0000_0000_4321)),
+        (f64::MIN_POSITIVE, 0.0),
+        (f64::from_bits(1), 0.0),
+        (1.0e-200, 1.0e-200),
+        (1.0e200, 1.0e200),
+        (f64::from(f32::MIN_POSITIVE), 0.0),
+        (f64::from(f32::from_bits(1)), 0.0),
+        (f64::from(f32::MAX), f64::from(f32::MAX)),
+        (f64::MAX, f64::MAX),
+        (2.0, 0.0),
+        (1.0, -f64::MIN_POSITIVE),
+        // These quotients by two round up to the minimum normal value but
+        // still raise underflow because their exact result was tiny.
+        (f64::from_bits((2.0 * f64::MIN_POSITIVE).to_bits() - 1), 0.0),
+        (
+            f64::from(f32::from_bits((2.0 * f32::MIN_POSITIVE).to_bits() - 1)),
+            0.0,
+        ),
+    ];
+    let mut oracle = OracleBatch::default();
+    for dtype in [DType::Complex64, DType::Complex128] {
+        for &lhs in &points {
+            for &rhs in &points {
+                oracle.push(
+                    &complex(&[], &[lhs], dtype),
+                    &complex(&[], &[rhs], dtype),
+                    BinaryOp::Div,
+                    false,
+                );
+            }
+        }
+    }
+    oracle.assert_matches_numpy();
+}
+
+#[test]
+fn complex_division_normalizes_source_dtypes_and_broadcasts_logical_values() {
+    let mut oracle = OracleBatch::default();
+    for dtype in [DType::Complex64, DType::Complex128] {
+        let lhs = complex(
+            &[2, 1],
+            &[(1.0 + 2.0_f64.powi(-30), -3.25), (5.5, 7.75)],
+            dtype,
+        );
+        for real_dtype in [
+            DType::Bool,
+            DType::I8,
+            DType::I16,
+            DType::I32,
+            DType::I64,
+            DType::U8,
+            DType::U16,
+            DType::U32,
+            DType::U64,
+            DType::F16,
+            DType::F32,
+            DType::F64,
+        ] {
+            let rhs = UFuncArray::new(vec![3], vec![1.0, 3.0, 7.0], real_dtype).unwrap();
+            oracle.push(&lhs, &rhs, BinaryOp::Div, false);
+            oracle.push(&rhs, &lhs, BinaryOp::Div, false);
+        }
+        for rhs in [
+            UFuncArray::from_storage(
+                vec![3],
+                ArrayStorage::I64(vec![
+                    9_007_199_254_740_993,
+                    i64::MAX,
+                    -4_611_686_293_305_294_849,
+                ]),
+            )
+            .unwrap(),
+            UFuncArray::from_storage(
+                vec![3],
+                ArrayStorage::U64(vec![
+                    9_007_199_254_740_993,
+                    u64::MAX,
+                    4_611_686_293_305_294_849,
+                ]),
+            )
+            .unwrap(),
+            complex(
+                &[3],
+                &[(2.25, -0.5), (-1.0, 3.0), (0.0, 2.0)],
+                DType::Complex128,
+            ),
+        ] {
+            oracle.push(&lhs, &rhs, BinaryOp::Div, false);
+            oracle.push(&rhs, &lhs, BinaryOp::Div, false);
+        }
+    }
+    oracle.assert_matches_numpy();
+}
+
+#[test]
+fn complex_division_honors_raise_and_ignore_error_policies() {
+    let nonzero = complex(&[1], &[(1.0, 2.0)], DType::Complex128);
+    let zero = complex(&[], &[(0.0, -0.0)], DType::Complex128);
+    {
+        let _guard = errstate(Some(FloatErrorMode::Raise), None, None, None, None);
+        let error = nonzero
+            .elementwise_binary(&zero, BinaryOp::Div)
+            .unwrap_err();
+        assert!(error.to_string().contains("divide by zero"), "{error}");
+        let error = zero.elementwise_binary(&zero, BinaryOp::Div).unwrap_err();
+        assert!(error.to_string().contains("invalid value"), "{error}");
+    }
+    {
+        let _guard = errstate(Some(FloatErrorMode::Ignore), None, None, None, None);
+        take_float_error_events();
+        let result = nonzero.elementwise_binary(&zero, BinaryOp::Div).unwrap();
+        assert_eq!(result.values(), &[f64::INFINITY, f64::INFINITY]);
+        assert!(take_float_error_events().is_empty());
     }
 }
