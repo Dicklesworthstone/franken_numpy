@@ -1464,30 +1464,112 @@ impl PyNdArray {
             .map_err(map_ufunc_error)
     }
 
-    // Strong-dtype buffers use array casting rules. A single witness lets the
-    // active NumPy errstate handle warnings, callbacks, logging, and exceptions
-    // on an invalid cast; standalone use only needs Python's warnings module.
-    fn report_invalid_integer_cast(
-        py: Python<'_>,
-        source: &ArrayStorage,
-        target: DType,
-    ) -> PyResult<()> {
-        if !source.has_invalid_float_to_integer_cast(target) {
+    // Let NumPy's active errstate handle the native cast's status, including
+    // callbacks and logging. One conversion contains both narrowing witnesses
+    // so callbacks see the aggregate status word (6 for over + under), just as
+    // they do for a single array cast. No caller data is converted by NumPy.
+    fn report_cast_flags(py: Python<'_>, flags: fnp_ufunc::FloatErrorFlags) -> PyResult<()> {
+        if !flags.over && !flags.under && !flags.invalid {
             return Ok(());
         }
         let modules = py.import("sys")?.getattr("modules")?;
         if let Some(numpy) = modules.cast::<PyDict>()?.get_item("numpy")?
             && !numpy.is_none()
         {
-            let witness = numpy.call_method1("array", ([f64::NAN],))?;
-            witness.call_method1("astype", ("int32",))?;
+            if flags.over || flags.under {
+                let mut values = Vec::with_capacity(2);
+                if flags.over {
+                    values.push(1.0e300);
+                }
+                if flags.under {
+                    values.push(1.0e-300);
+                }
+                let witness = numpy.call_method1("array", (values,))?;
+                witness.call_method1("astype", ("float32",))?;
+            }
+            if flags.invalid {
+                let witness = numpy.call_method1("array", ([f64::NAN],))?;
+                witness.call_method1("astype", ("int32",))?;
+            }
         } else {
-            cached_warnings(py)?.call_method1(
-                "warn",
-                ("invalid value encountered in cast", py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), 2),
-            )?;
+            // Standalone use follows NumPy's default policy: overflow and
+            // invalid warn, while underflow is ignored. Do not import NumPy.
+            for (raised, message) in [
+                (flags.over, "overflow encountered in cast"),
+                (flags.invalid, "invalid value encountered in cast"),
+            ] {
+                if raised {
+                    cached_warnings(py)?.call_method1(
+                        "warn",
+                        (message, py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), 2),
+                    )?;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn cast_numeric_array(
+        py: Python<'_>,
+        source: &UFuncArray,
+        target: DType,
+    ) -> PyResult<UFuncArray> {
+        Self::report_complex_cast(py, source.dtype(), target)?;
+        let (converted, flags) = source.cast_numeric_with_flags(target).map_err(map_ufunc_error)?;
+        Self::report_cast_flags(py, flags)?;
+        Ok(converted)
+    }
+
+    // Scalar packing reports overflow once per Python scalar. Unlike typed
+    // scalars and arrays, builtin Python values do not report packing underflow,
+    // even when NumPy's underflow mode is "raise". Reuse the typed conversion's
+    // values so wide NumPy integer scalars are never narrowed through f64.
+    fn cast_packed_float(
+        value: &Bound<'_, PyAny>,
+        real: f64,
+        imaginary: f64,
+        target: DType,
+    ) -> PyResult<(f64, f64)> {
+        if !matches!(target, DType::F16 | DType::F32 | DType::Complex64) {
+            return Ok((real, imaginary));
+        }
+        let py = value.py();
+        let builtin_scalar = value.is_instance_of::<PyInt>()
+            || value.cast_exact::<pyo3::types::PyFloat>().is_ok()
+            || value.cast_exact::<PyComplex>().is_ok();
+        if !builtin_scalar
+            && let Some(source) = Self::try_from_pep3118_buffer(py, value)?
+            && Self::logical_array_shape(&source).is_empty()
+        {
+            let (converted, flags) = source.cast_numeric_with_flags(target).map_err(map_ufunc_error)?;
+            Self::report_cast_flags(py, flags)?;
+            return converted
+                .to_storage()
+                .map_err(map_ufunc_error)?
+                .get_complex128(0)
+                .map_err(|err| PyValueError::new_err(err.to_string()));
+        }
+        let narrow = |value: f64| match target {
+            DType::F16 => f64::from(fnp_dtype::f16_from_f64(value)),
+            DType::F32 | DType::Complex64 => f64::from(value as f32),
+            _ => value,
+        };
+        let converted = (
+            narrow(real),
+            if target.is_complex() { narrow(imaginary) } else { imaginary },
+        );
+        if (real.is_finite() && converted.0.is_infinite())
+            || (target.is_complex() && imaginary.is_finite() && converted.1.is_infinite())
+        {
+            Self::report_cast_flags(
+                py,
+                fnp_ufunc::FloatErrorFlags {
+                    over: true,
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(converted)
     }
 
     fn report_complex_cast(py: Python<'_>, source: DType, target: DType) -> PyResult<()> {
@@ -1542,11 +1624,8 @@ impl PyNdArray {
             && let Some(scalar) = Self::try_from_pep3118_buffer(value.py(), value)?
             && Self::logical_array_shape(&scalar).is_empty()
         {
-            let source = scalar.to_storage().map_err(map_ufunc_error)?;
-            Self::report_complex_cast(value.py(), source.dtype(), dtype)?;
-            Self::report_invalid_integer_cast(value.py(), &source, dtype)?;
-            let cast = source.cast_to(dtype)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            let cast = Self::cast_numeric_array(value.py(), &scalar, dtype)?
+                .to_storage().map_err(map_ufunc_error)?;
             return cast
                 .get_i128(0)
                 .map_err(|err| PyValueError::new_err(err.to_string()));
@@ -1615,6 +1694,7 @@ impl PyNdArray {
         dtype: Option<DType>,
         explicit_shape: Option<Vec<usize>>,
     ) -> PyResult<UFuncArray> {
+        let mut typed_source = true;
         let mut base = if let Ok(existing) = data.extract::<Self>() {
             existing.array
         } else if let Ok(bytes) = data.cast::<PyBytes>() {
@@ -1626,9 +1706,11 @@ impl PyNdArray {
         {
             from_buf
         } else if dtype.is_some_and(DType::is_complex) {
+            typed_source = false;
             let mut values = Vec::new();
             let shape = Self::parse_nested_python(data, 0, &mut |value| {
-                values.push(Self::pack_complex(value)?);
+                let (real, imaginary) = Self::pack_complex(value)?;
+                values.push(Self::cast_packed_float(value, real, imaginary, dtype.unwrap())?);
                 Ok(())
             })?;
             UFuncArray::from_storage(shape, ArrayStorage::Complex128(values))
@@ -1654,6 +1736,7 @@ impl PyNdArray {
             }
             UFuncArray::from_storage(shape, storage).map_err(map_ufunc_error)?
         } else {
+            typed_source = false;
             let mut floats = Vec::new();
             let mut imaginary = Vec::new();
             let mut integers = Vec::new();
@@ -1705,11 +1788,29 @@ impl PyNdArray {
                     floats.push(value.extract::<f64>()?);
                     scalar_dtype.unwrap_or(DType::F64)
                 };
+                if let Some(target) = dtype {
+                    let (real, converted_imaginary) = Self::cast_packed_float(
+                        value,
+                        *floats.last().expect("scalar packing appended one value"),
+                        imag,
+                        target,
+                    )?;
+                    *floats.last_mut().expect("scalar packing appended one value") = real;
+                    imag = converted_imaginary;
+                }
                 imaginary.push(imag);
                 inferred_dtype = Some(inferred_dtype.map_or(dt, |previous| fnp_dtype::promote(previous, dt)));
                 Ok(())
             })?;
-            let inferred_dtype = inferred_dtype.unwrap_or(DType::F64);
+            // An explicit floating dtype packs each scalar independently.
+            // Keep those packed values even for homogeneous Python integers:
+            // NumPy packs them through Python's f64 conversion, while typed
+            // NumPy integer scalars use the direct storage cast above.
+            let inferred_dtype = if dtype.is_some_and(DType::is_float) {
+                DType::F64
+            } else {
+                inferred_dtype.unwrap_or(DType::F64)
+            };
             let source = match inferred_dtype {
                 DType::I8 | DType::I16 | DType::I32 | DType::I64 => {
                     ArrayStorage::I64(integers.into_iter().map(|v| v as i64).collect())
@@ -1735,15 +1836,18 @@ impl PyNdArray {
         if let Some(target_dtype) = dtype
             && base.dtype() != target_dtype
         {
-            let storage = base.to_storage().map_err(map_ufunc_error)?;
-            Self::report_complex_cast(py, storage.dtype(), target_dtype)?;
-            Self::report_invalid_integer_cast(py, &storage, target_dtype)?;
-            base = UFuncArray::from_storage_with_dtype(
-                Self::logical_array_shape(&base).to_vec(),
-                storage,
-                target_dtype,
-            )
-            .map_err(map_ufunc_error)?;
+            base = if typed_source {
+                Self::cast_numeric_array(py, &base, target_dtype)?
+            } else {
+                // Python scalar packing already reported each overflowing
+                // value. Do not add an aggregate warning or array underflow.
+                UFuncArray::from_storage_with_dtype(
+                    Self::logical_array_shape(&base).to_vec(),
+                    base.to_storage().map_err(map_ufunc_error)?,
+                    target_dtype,
+                )
+                .map_err(map_ufunc_error)?
+            };
         }
 
         if let Some(target_shape) = explicit_shape
@@ -1891,15 +1995,7 @@ impl PyNdArray {
         if target == self.array.dtype() {
             return Ok(std::borrow::Cow::Borrowed(&self.array));
         }
-        let storage = self.array.to_storage().map_err(map_ufunc_error)?;
-        Self::report_complex_cast(dt_obj.py(), storage.dtype(), target)?;
-        Self::report_invalid_integer_cast(dt_obj.py(), &storage, target)?;
-        let casted = UFuncArray::from_storage_with_dtype(
-            self.logical_shape().to_vec(),
-            storage,
-            target,
-        )
-        .map_err(map_ufunc_error)?;
+        let casted = Self::cast_numeric_array(dt_obj.py(), &self.array, target)?;
         Ok(std::borrow::Cow::Owned(casted))
     }
 
@@ -2416,24 +2512,35 @@ impl PyNdArray {
         // directly also permits arbitrarily large integers with a float or
         // complex target, without forcing an intermediate native integer dtype.
         let py = shape.py();
-        let packing_dtype = if fill_value.is_instance_of::<PyInt>() {
+        let packing_dtype = if fill_value.is_instance_of::<PyInt>()
+            || (fill_value.cast_exact::<pyo3::types::PyFloat>().is_ok()
+                && dt.is_some_and(|dtype| dtype.is_float() || dtype.is_complex()))
+        {
             dt
+        } else if fill_value.cast_exact::<PyComplex>().is_ok() {
+            match dt {
+                Some(DType::F16 | DType::F32 | DType::Complex64) => Some(DType::Complex64),
+                Some(DType::F64 | DType::Complex128) => Some(DType::Complex128),
+                _ => None,
+            }
         } else {
             None
         };
         let mut fill = Self::coerce_any_to_ufunc_array(py, fill_value, packing_dtype, None)?;
+        if !broadcast_shapes(Self::logical_array_shape(&fill), &dims)
+            .is_ok_and(|shape| shape == dims)
+        {
+            return Err(PyValueError::new_err("fill value cannot be broadcast to the requested shape"));
+        }
         if let Some(target) = dt
             && fill.dtype() != target
         {
-            let storage = fill.to_storage().map_err(map_ufunc_error)?;
-            Self::report_complex_cast(py, storage.dtype(), target)?;
-            Self::report_invalid_integer_cast(py, &storage, target)?;
-            fill = UFuncArray::from_storage_with_dtype(
-                Self::logical_array_shape(&fill).to_vec(),
-                storage,
-                target,
-            )
-            .map_err(map_ufunc_error)?;
+            Self::report_complex_cast(py, fill.dtype(), target)?;
+            let (converted, flags) = fill.cast_numeric_with_flags(target).map_err(map_ufunc_error)?;
+            if !dims.contains(&0) {
+                Self::report_cast_flags(py, flags)?;
+            }
+            fill = converted;
         }
         let arr = fill.broadcast_to(&dims).map_err(map_ufunc_error)?;
         Self::from_ufunc_array(arr)
@@ -2676,15 +2783,7 @@ impl PyNdArray {
                 PyDType::canonical_name(self.array.dtype()), PyDType::canonical_name(target),
             )));
         }
-        let storage = self.array.to_storage().map_err(map_ufunc_error)?;
-        Self::report_complex_cast(dtype.py(), storage.dtype(), target)?;
-        Self::report_invalid_integer_cast(dtype.py(), &storage, target)?;
-        let casted = UFuncArray::from_storage_with_dtype(
-            self.logical_shape().to_vec(),
-            storage,
-            target,
-        )
-        .map_err(map_ufunc_error)?;
+        let casted = Self::cast_numeric_array(dtype.py(), &self.array, target)?;
         Self::from_ufunc_array(casted)
     }
 

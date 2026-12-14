@@ -488,6 +488,198 @@ for alias, dtype in [('F', 'complex64'), ('Zf', 'complex64'), ('D', 'complex128'
 }
 
 #[test]
+fn standalone_narrowing_casts_report_numpy_warning_modes_and_aggregate_flags() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import io
+import warnings
+
+def observe(run, mode):
+    calls = []
+    log = io.StringIO()
+    previous = np.geterrcall()
+    np.seterrcall(log if mode == 'log' else lambda name, mask: calls.append((name, mask)))
+    try:
+        with np.errstate(all=mode), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            try:
+                result = run()
+                outcome = (result.dtype.name, result.shape, result.tobytes())
+            except Exception as error:
+                outcome = (type(error), str(error))
+        return outcome, [(w.category, str(w.message)) for w in caught], calls, log.getvalue()
+    finally:
+        np.seterrcall(previous)
+
+sources = [
+    np.array([[1e300, 1e-300, -1e300], [0.0, float('inf'), float('nan')]]),
+    np.array([complex(1e300, 1e-300), complex(1e-300, 1e300), complex(1.0, -1e300)]),
+    np.array([complex(1.0, 1e300), complex(-0.0, 1e-300)]),
+    np.array([1e10, 1e-20, -0.0], dtype='float32'),
+    np.array([complex(1e10, 1e-20), complex(1, 1e10)], dtype='complex64'),
+    np.array([2**64-1, 2**63+1, 2**53+1], dtype='uint64'),
+    np.array([np.finfo('float32').tiny, 2.0**-149, 2.0**-24]),
+    np.array(1e-300),
+    np.array([], dtype='float64').reshape(2, 0),
+    np.array([], dtype='complex128').reshape(2, 0),
+]
+for source in sources:
+    native = fnp.PyNdArray.from_bytes(source.tobytes(), dtype=source.dtype.name, shape=source.shape)
+    before = native.tobytes()
+    for target in ['float16', 'float32', 'float64', 'complex64', 'complex128', 'int32', 'bool']:
+        for mode in ['ignore', 'warn', 'raise', 'call', 'log']:
+            expected = observe(lambda: source.astype(target), mode)
+            actual = observe(lambda: native.astype(target), mode)
+            assert actual == expected, (source, target, mode, actual, expected)
+            assert native.tobytes() == before
+
+# A single cast raises both conditions; each callback receives the whole mask.
+source = np.array([1e300, 1e-300])
+native = fnp.PyNdArray(source)
+assert observe(lambda: native.astype('float32'), 'call')[2] == [('overflow', 6), ('underflow', 6)]
+with np.errstate(over='ignore', under='raise'):
+    for array in [source, native]:
+        try:
+            array.astype('float32')
+        except FloatingPointError as error:
+            assert str(error) == 'underflow encountered in cast'
+        else:
+            raise AssertionError('underflow policy was not applied')
+
+# ComplexWarning is independent of seterr and precedes the narrowing warning.
+source = fnp.PyNdArray([complex(1e300, 1e-300)])
+with np.errstate(all='raise'), warnings.catch_warnings():
+    warnings.simplefilter('error', np.exceptions.ComplexWarning)
+    try:
+        source.astype('float32')
+    except np.exceptions.ComplexWarning:
+        pass
+    else:
+        raise AssertionError('ComplexWarning did not take precedence')
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
+fn standalone_narrowing_constructors_distinguish_scalar_packing_and_array_casts() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import warnings
+
+def observe(run, mode):
+    calls = []
+    previous = np.geterrcall()
+    np.seterrcall(lambda name, mask: calls.append((name, mask)))
+    try:
+        with np.errstate(all=mode), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            try:
+                result = run()
+                outcome = (result.dtype.name, result.shape, result.tobytes())
+            except Exception as error:
+                outcome = (type(error), str(error) if isinstance(error, FloatingPointError) else None)
+        return outcome, [(w.category, str(w.message)) for w in caught], calls
+    finally:
+        np.seterrcall(previous)
+
+data_cases = [
+    1e300, 1e-300, [1e300, 1e300], [1e-300, 1e-300],
+    [[1e300, 1e-300], [1e-300, -1e300]],
+    np.array([1e300, 1e-300])[::-1],
+    np.array([1e10, 1e-20], dtype='float32'),
+    np.array([2**64-1, 2**53+1], dtype='uint64'),
+    [2**63 + 2**39 + 1],
+    [2**63 + 2**39 + 1, 0.0],
+    [np.uint64(2**63 + 2**39 + 1), 0.0],
+    [np.int64(2**62 + 2**38 + 1), 1.0],
+    [np.float64(1e-300), np.float64(1e300)],
+    [np.array(1e-300), np.array(1e300)],
+    [complex(1e300, 1e-300), complex(1e-300, 1e300)],
+    np.array([complex(1e300, 1e-300), complex(1e-300, 1e300)]),
+    np.array([], dtype='complex128').reshape(2, 0),
+]
+for data in data_cases:
+    for target in ['float16', 'float32', 'complex64']:
+        for mode in ['warn', 'raise', 'call']:
+            expected = observe(lambda: np.array(data, dtype=target), mode)
+            actual = observe(lambda: fnp.PyNdArray(data, dtype=target), mode)
+            assert actual == expected, (data, target, mode, actual, expected)
+
+for data in [1e300, 1e-300, complex(1e300, 1e-300), complex(1e10, 1e-300),
+             np.float64(1e-300), np.complex128(complex(1e-300, 1e300)),
+             np.array([1e300, 1e-300]), np.array([1e-300]), [1e300, 1e-300]]:
+    for target in ['float16', 'float32', 'complex64']:
+        for shape in [(0,), (2,)]:
+            for mode in ['warn', 'raise', 'call']:
+                expected = observe(lambda: np.full(shape, data, dtype=target), mode)
+                actual = observe(lambda: fnp.PyNdArray.full(shape, data, dtype=target), mode)
+                assert actual == expected, (data, target, shape, mode, actual, expected)
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
+fn standalone_narrowing_casts_honor_python_warning_filters_without_numpy() {
+    with_fnp_and_numpy(|py, module, numpy| {
+        let locals = PyDict::new(py);
+        locals.set_item("fnp", module)?;
+        locals.set_item("np", numpy)?;
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import sys
+import warnings
+
+source = fnp.PyNdArray([1e300, 1e-300])
+module = sys.modules.pop('numpy')
+try:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        result = source.astype('float32')
+    assert [(w.category, str(w.message)) for w in caught] == [(RuntimeWarning, 'overflow encountered in cast')]
+    assert result.tolist() == [float('inf'), 0.0]
+    assert 'numpy' not in sys.modules
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        try:
+            source.astype('float16')
+        except RuntimeWarning as error:
+            assert str(error) == 'overflow encountered in cast'
+        else:
+            raise AssertionError('standalone warnings-as-errors was not honored')
+    assert source.tolist() == [1e300, 1e-300]
+finally:
+    sys.modules['numpy'] = module
+"#
+            ),
+            Some(&locals),
+            Some(&locals),
+        )?;
+        Ok(())
+    });
+}
+
+#[test]
 fn standalone_complex_construction_casts_and_live_mutation_match_numpy() {
     with_fnp_and_numpy(|py, module, numpy| {
         let locals = PyDict::new(py);

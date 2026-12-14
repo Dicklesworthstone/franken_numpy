@@ -426,12 +426,15 @@ impl Drop for FloatErrorStateGuard {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct FloatErrorFlags {
-    divide: bool,
-    over: bool,
-    under: bool,
-    invalid: bool,
+/// Floating-point conditions aggregated by a numeric operation before applying
+/// an error policy. Bindings can report these through their own warning and
+/// exception machinery without changing the native thread's error state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FloatErrorFlags {
+    pub divide: bool,
+    pub over: bool,
+    pub under: bool,
+    pub invalid: bool,
 }
 
 impl FloatErrorFlags {
@@ -25471,7 +25474,22 @@ impl UFuncArray {
         flags
     }
 
-    fn cast_numeric_with_flags(&self, dtype: DType) -> Result<(Self, FloatErrorFlags), UFuncError> {
+    /// Convert Boolean or numeric logical elements and return their aggregate
+    /// floating-point status. This validates the source layout and preserves
+    /// its declared precision and exact integer storage. It does not apply a
+    /// casting rule, consult error modes, or emit complex-cast warnings; callers
+    /// that need those policies should use [`Self::astype_with_casting`].
+    pub fn cast_numeric_with_flags(
+        &self,
+        dtype: DType,
+    ) -> Result<(Self, FloatErrorFlags), UFuncError> {
+        if !(self.dtype.is_numeric() || self.dtype == DType::Bool)
+            || !(dtype.is_numeric() || dtype == DType::Bool)
+        {
+            return Err(UFuncError::Msg(
+                "numeric casting requires Boolean or numeric dtypes".into(),
+            ));
+        }
         let (shape, source) = self.numeric_cast_source()?;
         let converted = source
             .cast_to(dtype)
