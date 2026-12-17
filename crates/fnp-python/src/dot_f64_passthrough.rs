@@ -61,6 +61,12 @@ fn try_full_thread_f64_dot_with_single_threaded(
         return Ok(None);
     }
 
+    crate::execution_profile::guard_delegation(
+        py,
+        "dot",
+        "linalg",
+        "full_thread_f64_dot_passthrough",
+    )?;
     let numpy = crate::cached_numpy(py)?;
     Ok(Some(
         numpy

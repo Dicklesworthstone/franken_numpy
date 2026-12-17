@@ -26,6 +26,9 @@
 //! "Passthrough to np." comments).
 
 mod dot_f64_passthrough;
+mod execution_profile;
+mod interchange;
+mod native_kernels;
 mod searchsorted_array_needle;
 
 use fnp_dtype::{ArrayStorage, DType, f16};
@@ -972,7 +975,7 @@ impl PyDType {
         }
     }
 
-    fn resolve_spec(spec: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
+    pub(crate) fn resolve_spec(spec: Option<&Bound<'_, PyAny>>) -> PyResult<DType> {
         let Some(spec) = spec else {
             return Ok(DType::F64);
         };
@@ -1158,6 +1161,19 @@ fn extract_correction(py: Python<'_>, ddof: f64, correction: &SuppliedArg) -> Py
 }
 
 impl PyNdArray {
+    pub(crate) fn into_inner_ufunc_array(self) -> UFuncArray {
+        self.array
+    }
+
+    pub(crate) fn coerce_any_to_ufunc_array_pub(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        dtype: Option<DType>,
+        explicit_shape: Option<Vec<usize>>,
+    ) -> PyResult<UFuncArray> {
+        Self::coerce_any_to_ufunc_array(py, data, dtype, explicit_shape)
+    }
+
     fn storage_to_ne_bytes(storage: ArrayStorage) -> PyResult<Vec<u8>> {
         Ok(match storage {
             ArrayStorage::Bool(v) => v.into_iter().map(u8::from).collect(),
@@ -4150,7 +4166,7 @@ impl PyNdArray {
 }
 
 #[derive(Clone, Copy)]
-enum UFuncKind {
+pub(crate) enum UFuncKind {
     Add,
     Subtract,
     Multiply,
@@ -4175,7 +4191,7 @@ enum UFuncKind {
 }
 
 impl UFuncKind {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Add => "add",
             Self::Subtract => "subtract",
@@ -4345,6 +4361,47 @@ impl PyUFuncProxy {
         args: &Bound<'_, PyTuple>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        if execution_profile::is_strict_profile() {
+            if call_has_array_function_override(py, args, kwargs)? {
+                return Err(execution_profile::strict_refusal_err(
+                    py,
+                    &self.name,
+                    execution_profile::infer_category(&self.name),
+                    "__array_ufunc__/__array_function__ delegation is disabled in strict execution profile",
+                ));
+            }
+            if let Some(op) = native_kernels::unary_op_for_name(&self.name) {
+                return native_kernels::native_unary_ufunc_call(
+                    py, &self.name, op, args, kwargs,
+                );
+            }
+            if let Some(op) = native_kernels::binary_op_for_proxy_name(&self.name) {
+                return native_kernels::native_binary_proxy_ufunc_call(
+                    py, &self.name, op, args, kwargs,
+                );
+            }
+            let native_ok = args.len() <= self.nin
+                && match kwargs {
+                    None => true,
+                    Some(kw) => {
+                        self.native_accepts_any_keyword
+                            || kw.keys().iter().all(|key| {
+                                key.extract::<&str>().is_ok_and(|key| {
+                                    self.native_keywords.iter().any(|known| known == key)
+                                })
+                            })
+                    }
+                };
+            if native_ok {
+                return call_native_mapping_alloc_failure(self.native.bind(py), args, kwargs);
+            }
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                &self.name,
+                execution_profile::infer_category(&self.name),
+                "ufunc call shape requires NumPy delegation, which is disabled in strict execution profile",
+            ));
+        }
         // A plain call on a small float64 array is computed here, under numpy's own call
         // (`small_native_f64_unary`).
         if let Some(op) = self.small_unary
@@ -4357,6 +4414,7 @@ impl PyUFuncProxy {
                 self.numpy_faster_below.0[0],
             )?
         {
+            execution_profile::record_native(&self.name, "ufunc", "small_native_f64_unary");
             return Ok(result);
         }
         let native_ok = args.len() <= self.nin
@@ -4392,12 +4450,57 @@ impl PyUFuncProxy {
                 args.iter().all(|arg| is_scalar_operand(py, &arg))
             };
         if !native_ok || numpy_serves || call_has_array_function_override(py, args, kwargs)? {
+            let reason = if !native_ok {
+                "ufunc_proxy_kwargs_or_arity"
+            } else if numpy_serves {
+                "ufunc_proxy_small_or_scalar"
+            } else {
+                "ufunc_proxy_array_override"
+            };
+            execution_profile::guard_delegation(
+                py,
+                &self.name,
+                execution_profile::infer_category(&self.name),
+                reason,
+            )?;
             return Ok(self.numpy_ufunc.bind(py).call(args, kwargs)?.unbind());
         }
-        call_native_mapping_alloc_failure(self.native.bind(py), args, kwargs)
+        execution_profile::run_metered_native_scope(
+            &self.name,
+            execution_profile::infer_category(&self.name),
+            "native_ufunc_proxy",
+            || call_native_mapping_alloc_failure(self.native.bind(py), args, kwargs),
+        )
     }
 
     fn __getattr__(&self, py: Python<'_>, attr: &str) -> PyResult<Py<PyAny>> {
+        if matches!(attr, "reduce" | "accumulate" | "outer" | "reduceat" | "at") {
+            let qualified = format!("{}.{attr}", self.name);
+            let category = if attr == "reduce" { "reduction" } else { "ufunc" };
+            if execution_profile::is_strict_profile() {
+                return Ok(Py::new(
+                    py,
+                    execution_profile::PyStrictRefusalCallable::new(
+                        qualified,
+                        category,
+                        "ufunc proxy method requires NumPy delegation, which is disabled in strict execution profile",
+                    ),
+                )?
+                .into_any());
+            }
+            if execution_profile::is_trace_active() {
+                let target = self.numpy_ufunc.bind(py).getattr(attr)?.unbind();
+                return Ok(Py::new(
+                    py,
+                    execution_profile::PyMeteredDelegateCallable::new(
+                        qualified,
+                        category,
+                        target,
+                    ),
+                )?
+                .into_any());
+            }
+        }
         Ok(self.numpy_ufunc.bind(py).getattr(attr)?.unbind())
     }
 
@@ -5300,14 +5403,15 @@ impl PyArrayFunctionDispatcher {
         args: &Bound<'_, PyTuple>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        let strict = execution_profile::is_strict_profile();
         // A SMALL first operand is numpy's own call (`dispatcher_numpy_faster_below`), decided
         // before the override scan: numpy's function does its own dispatch on every argument.
-        // A strict-mode speed shortcut only: in Hardened mode the native function answers, since
-        // it carries the hardened guards (`zeros_like(np.ones(3), shape=10**12)` has a 3-element
-        // first operand, and numpy's function would skip `hardened_admission_guard`).
-        if (self.numpy_faster_below > 0
-            || self.numpy_faster_below_datetime > 0
-            || self.numpy_faster_below_complex > 0)
+        // A strict-mode speed shortcut only: in Hardened mode or strict execution profile the
+        // native function answers.
+        if !strict
+            && (self.numpy_faster_below > 0
+                || self.numpy_faster_below_datetime > 0
+                || self.numpy_faster_below_complex > 0)
             && current_runtime_mode() != RuntimeMode::Hardened
             && first_operand_elements(py, args).is_some_and(|(size, descr)| {
                 (size < self.numpy_faster_below && self.numpy_faster_dtypes.admits(py, descr))
@@ -5316,20 +5420,44 @@ impl PyArrayFunctionDispatcher {
                     || (size < self.numpy_faster_below_complex && descr_is_complex(py, descr))
             })
         {
+            execution_profile::guard_delegation(
+                py,
+                &self.qualified_path,
+                execution_profile::infer_category(&self.qualified_path),
+                "dispatcher_size_gate",
+            )?;
             return Ok(self.live_numpy_function(py).call(args, kwargs)?.unbind());
         }
-        if let Some(numpy_serves) = self.numpy_serves
+        if !strict
+            && let Some(numpy_serves) = self.numpy_serves
             && current_runtime_mode() != RuntimeMode::Hardened
             && numpy_serves(py, args)
         {
+            execution_profile::guard_delegation(
+                py,
+                &self.qualified_path,
+                execution_profile::infer_category(&self.qualified_path),
+                "dispatcher_numpy_serves",
+            )?;
             return Ok(self.live_numpy_function(py).call(args, kwargs)?.unbind());
         }
         if call_has_array_function_override(py, args, kwargs)?
             || axis_is_bool(py, self.axis_slot, args, kwargs)
         {
+            execution_profile::guard_delegation(
+                py,
+                &self.qualified_path,
+                execution_profile::infer_category(&self.qualified_path),
+                "dispatcher_override_or_bool_axis",
+            )?;
             return Ok(self.live_numpy_function(py).call(args, kwargs)?.unbind());
         }
-        call_native_mapping_alloc_failure(self.native.bind(py), args, kwargs)
+        execution_profile::run_metered_native_scope(
+            &self.qualified_path,
+            execution_profile::infer_category(&self.qualified_path),
+            "native_dispatcher",
+            || call_native_mapping_alloc_failure(self.native.bind(py), args, kwargs),
+        )
     }
 
     /// numpy's dispatcher binds like a function: as a class attribute, `instance.f` is a bound
@@ -6706,18 +6834,18 @@ fn ndarray_head<'a>(py: Python<'_>, obj: &'a Bound<'_, PyAny>) -> Option<Ndarray
 
 /// An exact ndarray's data pointer, shape, byte strides, dtype descriptor and contiguity/writeable
 /// flags, read from its object layout.
-struct NdarrayRaw<'a> {
-    data: *mut u8,
-    shape: &'a [isize],
-    strides: &'a [isize],
-    descr: *mut pyo3::ffi::PyObject,
-    c_contiguous: bool,
-    writeable: bool,
+pub(crate) struct NdarrayRaw<'a> {
+    pub(crate) data: *mut u8,
+    pub(crate) shape: &'a [isize],
+    pub(crate) strides: &'a [isize],
+    pub(crate) descr: *mut pyo3::ffi::PyObject,
+    pub(crate) c_contiguous: bool,
+    pub(crate) writeable: bool,
 }
 
 /// `obj`'s data pointer, shape and strides with no attribute lookup. `None` when `obj` is not an
 /// EXACT ndarray, or when the layout self-check in `ndarray_layout_verified` failed.
-fn ndarray_raw<'a>(py: Python<'_>, obj: &'a Bound<'_, PyAny>) -> Option<NdarrayRaw<'a>> {
+pub(crate) fn ndarray_raw<'a>(py: Python<'_>, obj: &'a Bound<'_, PyAny>) -> Option<NdarrayRaw<'a>> {
     if !cached_ndarray_type(py).is_ok_and(|ndarray| obj.is_exact_instance(ndarray))
         || !ndarray_layout_verified(py)
     {
@@ -7421,12 +7549,24 @@ impl PyUFunc {
         args: &Bound<'_, PyTuple>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        if execution_profile::is_strict_profile() {
+            if call_has_array_function_override(py, args, kwargs)? {
+                return Err(execution_profile::strict_refusal_err(
+                    py,
+                    self.kind.name(),
+                    "ufunc",
+                    "__array_ufunc__ delegation is disabled in strict execution profile",
+                ));
+            }
+            return native_kernels::native_binary_ufunc_call(py, self.kind, args, kwargs);
+        }
         // Cached module handle, not `py.import("numpy")`: the import is 310 ns on every
         // invocation (`deadlock-audit-cydda`) against a ~7-8 us per-call floor, and this
         // is the route that floor belongs to. See `cached_numpy` for why holding the
         // handle is sound and why the module — not a bound callable — is what is held.
         let numpy = cached_numpy(py)?;
         let delegate = || -> PyResult<Py<PyAny>> {
+            execution_profile::guard_delegation(py, self.kind.name(), "ufunc", "ufunc_delegate")?;
             Ok(numpy
                 .getattr(interned_ufunc_name(py, self.kind))?
                 .call(args, kwargs)?
@@ -7502,6 +7642,7 @@ impl PyUFunc {
                 out.as_ref().map(|out| out.bind(py)),
             )?
         {
+            execution_profile::record_native(self.kind.name(), "ufunc", "small_native_binary");
             return Ok(result);
         }
         // `call1` with a Rust pair, NOT `delegate()` with the caller's own tuple: PyO3 hands a
@@ -7515,6 +7656,12 @@ impl PyUFunc {
                 NumpyFasterBelow::for_kind(self.kind),
             )
         {
+            execution_profile::guard_delegation(
+                py,
+                self.kind.name(),
+                "ufunc",
+                "ufunc_small_or_scalar",
+            )?;
             return Ok(numpy
                 .getattr(interned_ufunc_name(py, self.kind))?
                 .call1((x1.bind(py), x2.bind(py)))?
@@ -7562,6 +7709,11 @@ impl PyUFunc {
                     op,
                 )?
             {
+                execution_profile::record_native(
+                    self.kind.name(),
+                    "ufunc",
+                    "zerocopy_f64_binary_into",
+                );
                 return Ok(out_val);
             }
         }
@@ -7701,6 +7853,7 @@ impl PyUFunc {
                     && dtype_char_of(b) == Some('d')
                     && let Some(out_val) = try_zerocopy_f64_binary(py, a, b, op)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_f64_binary");
                     return Ok(out_val);
                 }
                 // float32 power: powf per element in parallel, where numpy's float32 loop calls
@@ -7709,6 +7862,7 @@ impl PyUFunc {
                     && x1_dtype_char == Some('f')
                     && let Some(out_val) = try_f32_binary_route(py, a, b, op)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "f32_binary_route");
                     return Ok(out_val);
                 }
                 // float32 sibling: numpy runs f32 remainder single-threaded (~410ms @16M).
@@ -7722,6 +7876,7 @@ impl PyUFunc {
                     && numpy_dtype_is_f32(b)
                     && let Some(out_val) = try_zerocopy_f32_binary(py, a, b, op)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_f32_binary");
                     return Ok(out_val);
                 }
                 // INTEGER power: numpy runs int a**b single-threaded (16M int64 ~340ms). Native
@@ -7730,6 +7885,7 @@ impl PyUFunc {
                 if matches!(op, BinaryOp::Power)
                     && let Some(out_val) = try_native_int_power(py, a, b)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "native_int_power");
                     return Ok(out_val);
                 }
                 // INTEGER remainder / mod: numpy runs int a%b single-threaded (16M int64 ~93ms).
@@ -7738,6 +7894,7 @@ impl PyUFunc {
                 if matches!(op, BinaryOp::Remainder)
                     && let Some(out_val) = try_native_int_remainder(py, a, b)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "native_int_remainder");
                     return Ok(out_val);
                 }
                 // FLOAT16 remainder: numpy widens f16->f32 (~317ms@16M, the slowest f16 binary).
@@ -7746,6 +7903,7 @@ impl PyUFunc {
                 if matches!(op, BinaryOp::Remainder)
                     && let Some(out_val) = try_zerocopy_f16_binary_widen(py, a, b, 6)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_f16_binary");
                     return Ok(out_val);
                 }
                 // TIMEDELTA64 remainder (td % td -> timedelta64): numpy single-threaded w/ NaT.
@@ -7754,6 +7912,7 @@ impl PyUFunc {
                 if matches!(op, BinaryOp::Remainder)
                     && let Some(out_val) = try_native_timedelta_remainder(py, a, b)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "native_timedelta_remainder");
                     return Ok(out_val);
                 }
             }
@@ -7794,6 +7953,7 @@ impl PyUFunc {
                 if let Some(out_val) =
                     try_zerocopy_complex_binary(py, numpy, x1.bind(py), x2.bind(py), cop)?
                 {
+                    execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_complex_binary");
                     return Ok(out_val);
                 }
             }
@@ -7807,6 +7967,7 @@ impl PyUFunc {
                 && let Some(out_val) =
                     try_zerocopy_float_floor_divide(py, x1.bind(py), x2.bind(py))?
             {
+                execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_float_floor_divide");
                 return Ok(out_val);
             }
             // INTEGER floor_divide: numpy runs int a // b single-threaded (16M int64 ~98ms).
@@ -7815,6 +7976,7 @@ impl PyUFunc {
             if matches!(self.kind, UFuncKind::FloorDivide)
                 && let Some(out_val) = try_native_int_floordiv(py, x1.bind(py), x2.bind(py))?
             {
+                execution_profile::record_native(self.kind.name(), "ufunc", "native_int_floordiv");
                 return Ok(out_val);
             }
             // TIMEDELTA64 floor_divide (td // td -> int64): numpy runs it single-threaded with
@@ -7824,6 +7986,7 @@ impl PyUFunc {
             if matches!(self.kind, UFuncKind::FloorDivide)
                 && let Some(out_val) = try_native_timedelta_floordiv(py, x1.bind(py), x2.bind(py))?
             {
+                execution_profile::record_native(self.kind.name(), "ufunc", "native_timedelta_floordiv");
                 return Ok(out_val);
             }
             // TIMEDELTA64 add/subtract (td +/- td -> td, same unit): numpy runs int64 add/sub with
@@ -7842,6 +8005,7 @@ impl PyUFunc {
                     matches!(self.kind, UFuncKind::Add),
                 )?
             {
+                execution_profile::record_native(self.kind.name(), "ufunc", "native_timedelta_addsub");
                 return Ok(out_val);
             }
             // f16 add/multiply/subtract: numpy has no native f16 ALU (widen->op->narrow,
@@ -7894,6 +8058,7 @@ impl PyUFunc {
                 && let Some(out_val) =
                     try_zerocopy_f16_binary_widen(py, x1.bind(py), x2.bind(py), op)?
             {
+                execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_f16_binary_widen");
                 return Ok(out_val);
             }
             // f16 ordered comparisons -> bool: numpy widens f16 to f32 to compare (compute-bound
@@ -7912,6 +8077,7 @@ impl PyUFunc {
                 && let Some(op) = f16cmp
                 && let Some(out_val) = try_zerocopy_f16_compare(py, x1.bind(py), x2.bind(py), op)?
             {
+                execution_profile::record_native(self.kind.name(), "ufunc", "zerocopy_f16_compare");
                 return Ok(out_val);
             }
         }
@@ -7936,6 +8102,15 @@ impl PyUFunc {
         args: &Bound<'_, PyTuple>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        if execution_profile::is_strict_profile() {
+            return native_kernels::native_ufunc_reduce_strict(py, self.kind, args, kwargs);
+        }
+        execution_profile::guard_delegation(
+            py,
+            &format!("{}.reduce", self.kind.name()),
+            "reduction",
+            "ufunc_reduce",
+        )?;
         let numpy = cached_numpy(py)?;
         let np_ufunc = numpy.getattr(interned_ufunc_name(py, self.kind))?;
         // VECTORCALL PER ARITY (`deadlock-audit-v46rn`).
@@ -8001,6 +8176,12 @@ impl PyUFunc {
             SuppliedArg::Supplied(value) => match value.bind(py).extract::<i64>() {
                 Ok(axis) => axis,
                 Err(_) => {
+                    execution_profile::guard_delegation(
+                        py,
+                        &format!("{}.accumulate", self.kind.name()),
+                        "ufunc",
+                        "ufunc_accumulate_non_int_axis",
+                    )?;
                     let kwargs = PyDict::new(py);
                     kwargs.set_item(intern!(py, "axis"), value.bind(py))?;
                     if let Some(dtype) = &dtype {
@@ -8136,6 +8317,12 @@ impl PyUFunc {
                 }
             }
         }
+        execution_profile::guard_delegation(
+            py,
+            &format!("{}.accumulate", self.kind.name()),
+            "ufunc",
+            "ufunc_accumulate",
+        )?;
         let numpy = cached_numpy(py)?;
         let np_ufunc = numpy.getattr(interned_ufunc_name(py, self.kind))?;
         // Same lever as `reduceat` below, same reason: `axis` defaults to 0 in NumPy's
@@ -8220,6 +8407,12 @@ impl PyUFunc {
         b: Py<PyAny>,
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(
+            py,
+            &format!("{}.outer", self.kind.name()),
+            "ufunc",
+            "ufunc_outer",
+        )?;
         let numpy = cached_numpy(py)?;
         let np_ufunc = numpy.getattr(interned_ufunc_name(py, self.kind))?;
         // `outer` is the FLOOR of this family - pure delegation with nothing to skip -
@@ -8255,6 +8448,12 @@ impl PyUFunc {
             SuppliedArg::Omitted => None,
             SuppliedArg::Supplied(value) => Some(value.into_bound(py)),
         };
+        execution_profile::guard_delegation(
+            py,
+            &format!("{}.reduceat", self.kind.name()),
+            "ufunc",
+            "ufunc_reduceat",
+        )?;
         let numpy = cached_numpy(py)?;
         let np_ufunc = numpy.getattr(interned_ufunc_name(py, self.kind))?;
         // SEND ONLY NON-DEFAULT KEYWORDS (`deadlock-audit-v46rn`).
@@ -8353,8 +8552,19 @@ impl PyUFunc {
             )?
             .is_some()
         {
+            execution_profile::record_native(
+                &format!("{}.at", self.kind.name()),
+                "ufunc",
+                "parallel_int_scatter_at",
+            );
             return Ok(py.None()); // ufunc.at mutates in place and returns None
         }
+        execution_profile::guard_delegation(
+            py,
+            &format!("{}.at", self.kind.name()),
+            "ufunc",
+            "ufunc_at",
+        )?;
         let np_ufunc = numpy.getattr(interned_ufunc_name(py, self.kind))?;
         // VECTORCALL PER ARITY (`deadlock-audit-v46rn`).
         //
@@ -14091,7 +14301,7 @@ struct ParsedGridAxis {
     step_for_dtype: Py<PyAny>,
 }
 
-fn map_ufunc_error(err: impl std::fmt::Display) -> PyErr {
+pub(crate) fn map_ufunc_error(err: impl std::fmt::Display) -> PyErr {
     let msg = err.to_string();
     // A fallible-allocation failure (try_reserve) for an enormous output buffer
     // surfaces as an "out of memory" UFuncError; map it to MemoryError so native
@@ -19469,7 +19679,7 @@ fn try_normalize_axis(axis: isize, ndim: usize) -> Option<usize> {
 /// numpy's own `AxisError(axis, ndim)` (a ValueError and IndexError subclass, and what
 /// `normalize_axis_index` raises), falling back to a plain ValueError with its message only if
 /// numpy's exception type cannot be reached.
-fn numpy_axis_error(py: Python<'_>, axis: isize, ndim: usize) -> PyErr {
+pub(crate) fn numpy_axis_error(py: Python<'_>, axis: isize, ndim: usize) -> PyErr {
     cached_numpy_exceptions(py)
         .and_then(|exceptions| exceptions.getattr(intern!(py, "AxisError")))
         .and_then(|axis_error| axis_error.call1((axis, ndim)))
@@ -20701,7 +20911,7 @@ fn numpy_array_from_slice<'py, T: pyo3::buffer::Element + Copy>(
 
 /// `values` copied into `array` - a fresh `numpy.empty` of `shape` with `T`'s dtype - through
 /// its layout (`fresh_array_slice_mut`), or a validated buffer export when that declines.
-fn copy_into_fresh_array<T: pyo3::buffer::Element + Copy>(
+pub(crate) fn copy_into_fresh_array<T: pyo3::buffer::Element + Copy>(
     py: Python<'_>,
     array: &mut Bound<'_, PyAny>,
     shape: &[usize],
@@ -25240,7 +25450,7 @@ fn cached_float16_dtype(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 /// once per name: `numpy.empty(shape, 'float64')` made numpy build a str and parse it on every
 /// call - a tenth of a 10-element `random_sample`. The same equivalence as `cached_float64_dtype`.
 /// Any other name is resolved on each call.
-fn cached_dtype_named<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn cached_dtype_named<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
     const NAMES: [&str; 10] = [
         "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float32",
         "float64",
@@ -41484,7 +41694,18 @@ fn take(
     let mode = mode.unwrap_or("raise");
     let b_a = a.bind(py);
     let b_indices = indices.bind(py);
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_take_general(
+            py,
+            b_a,
+            b_indices,
+            axis,
+            out.as_ref().map(|o| o.bind(py)),
+            mode,
+        );
+    }
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "take", "slicing", "take_fallback")?;
         // An EXACT ndarray: numpy's `take` is `_wrapfunc(a, 'take', ...)`, the ndarray method -
         // called directly, without numpy's Python frame (a 64-index take ran 1.17x numpy through
         // it, thinkstation1).
@@ -42938,8 +43159,10 @@ fn broadcast_to(
     // numpy reads `subok` for TRUTHINESS
     // (`deadlock-audit-strict-scalar-argument-typing-soeis`).
     let subok = truthy_flag(subok)?;
-    // Delegate to NumPy so broadcasting rules, readonly-view behavior,
-    // dtype preservation, and incompatible-shape errors all match exactly.
+    if let Some(view) = native_kernels::native_broadcast_to(py, array.bind(py), shape.bind(py), subok)? {
+        return Ok(view);
+    }
+    execution_profile::guard_delegation(py, "broadcast_to", "broadcasting", "broadcast_to_subok")?;
     let bcast_fn = cached_numpy_broadcast_to(py)?;
     if !subok {
         return Ok(bcast_fn.call1((array.bind(py), shape.bind(py)))?.unbind());
@@ -42956,9 +43179,15 @@ fn broadcast_arrays(
     args: &Bound<'_, PyTuple>,
     #[pyo3(from_py_with = truthy_bool_arg)] subok: bool,
 ) -> PyResult<Py<PyAny>> {
-    // Delegate to NumPy so mixed-rank broadcasting, returned list
-    // length/order, per-result dtypes, and incompatible-shape errors
-    // all match exactly.
+    if let Some(views) = native_kernels::native_broadcast_arrays(py, args, subok)? {
+        return Ok(views);
+    }
+    execution_profile::guard_delegation(
+        py,
+        "broadcast_arrays",
+        "broadcasting",
+        "broadcast_arrays_subok",
+    )?;
     let bcast_fn = cached_numpy_broadcast_arrays(py)?;
     if !subok {
         return Ok(bcast_fn.call1(args)?.unbind());
@@ -42971,12 +43200,7 @@ fn broadcast_arrays(
 #[pyfunction]
 #[pyo3(name = "broadcast_shapes", signature = (*args))]
 fn py_broadcast_shapes(py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
-    // Delegate to NumPy so pairwise/N-ary shape broadcasting, scalar
-    // and empty-shape handling, integer-as-1-D-shape permissions, and
-    // incompatible-shape ValueError surface all match exactly.
-    Ok(cached_numpy_broadcast_shapes(py)?
-        .call1(args)?
-        .unbind())
+    native_kernels::native_broadcast_shapes(py, args)
 }
 
 #[pyfunction]
@@ -42990,9 +43214,17 @@ fn may_share_memory(
     max_work: Option<i64>,
 ) -> PyResult<Py<PyAny>> {
     let max_work = max_work.unwrap_or(0);
-    // Passthrough to np.may_share_memory so the fast bounds-only heuristic,
-    // ravel-vs-flatten distinction, strided/reversed view behavior, disjoint
-    // arrays, and max_work kwarg surface all match numpy exactly.
+    if let Some(ans) =
+        native_kernels::native_memory_overlap(py, a.bind(py), b.bind(py), max_work, "may_share_memory")?
+    {
+        return Ok(PyBool::new(py, ans).to_owned().into_any().unbind());
+    }
+    execution_profile::guard_delegation(
+        py,
+        "may_share_memory",
+        "slicing",
+        "may_share_memory_fallback",
+    )?;
     let may_share_fn = cached_numpy_may_share_memory(py)?;
     if max_work == 0 {
         return Ok(may_share_fn.call1((a.bind(py), b.bind(py)))?.unbind());
@@ -43177,10 +43409,12 @@ fn shares_memory(
     max_work: Option<i64>,
 ) -> PyResult<Py<PyAny>> {
     let max_work = max_work.unwrap_or(-1);
-    // Passthrough to np.shares_memory so the exact overlap solver (when
-    // max_work permits it), view/copy behavior, stride-based disjointness,
-    // and max_work kwarg surface all match numpy exactly. Unlike
-    // may_share_memory, shares_memory defaults to max_work=-1 (solve).
+    if let Some(ans) =
+        native_kernels::native_memory_overlap(py, a.bind(py), b.bind(py), max_work, "shares_memory")?
+    {
+        return Ok(PyBool::new(py, ans).to_owned().into_any().unbind());
+    }
+    execution_profile::guard_delegation(py, "shares_memory", "slicing", "shares_memory_fallback")?;
     let shares_fn = cached_numpy_shares_memory(py)?;
     if max_work == -1 {
         return Ok(shares_fn.call1((a.bind(py), b.bind(py)))?.unbind());
@@ -46631,6 +46865,20 @@ fn pinv(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "pinv", &[a.bind(py)])?;
+    if execution_profile::is_strict_profile() {
+        if hermitian {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "linalg.pinv",
+                "linalg",
+                "hermitian=True is not supported under strict execution profile",
+            ));
+        }
+        let rcond_parsed = OptionalFloatKwarg::parse(py, rcond, "rcond")?;
+        let rtol = parse_pinv_rtol_kwarg(py, kwargs)?;
+        let tol = rtol.as_rtol().flatten().or_else(|| rcond_parsed.as_rcond());
+        return native_kernels::native_pinv_general(py, a.bind(py), tol);
+    }
     let arr = cached_numpy_asarray(py)?.call1((a.bind(py),))?;
     let dtype_kind = arr
         .getattr(intern!(py, "dtype"))?
@@ -46649,6 +46897,7 @@ fn pinv(
             .extract::<usize>()?
             != 8;
     if dtype_kind == 'c' || is_empty || narrow_float {
+        execution_profile::guard_delegation(py, "linalg.pinv", "linalg", "pinv_complex_empty_narrow")?;
         let pinv_fn = cached_numpy_linalg_pinv(py)?;
         let rcond_parsed = OptionalFloatKwarg::parse(py, rcond, "rcond")?;
         let rtol = parse_pinv_rtol_kwarg(py, kwargs)?;
@@ -46737,6 +46986,7 @@ fn pinv(
         }
     }
 
+    execution_profile::guard_delegation(py, "linalg.pinv", "linalg", "pinv_fallback")?;
     let pinv_fn = cached_numpy_linalg_pinv(py)?;
     if !hermitian && rcond.is_omitted() && rtol.is_omitted() {
         return Ok(pinv_fn.call1((a.bind(py),))?.unbind());
@@ -46751,17 +47001,7 @@ fn pinv(
 #[pyfunction]
 fn eigvals(py: Python<'_>, a: Py<PyAny>) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "eigvals", &[a.bind(py)])?;
-    // Real general (non-symmetric) eigenvalues need a robust unsymmetric
-    // eigensolver. The native Francis double-shift QR (`eig_nxn`) does NOT
-    // reliably converge: across random real matrices it returns wrong
-    // eigenvalues for ~9% of inputs (the trace/first power-sum is preserved but
-    // higher power-sums diverge — e.g. d=32 sum(λ³) relerr ~15), and the failure
-    // is matrix-dependent (it can miss even on a symmetric matrix), so there is
-    // no safe size gate. It is also slower than LAPACK above n~140 (n=600 was
-    // ~1.7x, n=800 ~2.4x). Route all `eigvals` to NumPy's LAPACK `geev`, which
-    // is robust and faster on the large sizes; the tiny-matrix native "win" was
-    // on an unreliable path. (`eigvalsh` keeps its separate, reliable symmetric
-    // QR path; `eig` already delegates to numpy.)
+    execution_profile::guard_delegation(py, "linalg.eigvals", "linalg", "eigvals_unported")?;
     Ok(cached_numpy_linalg(py)?
         .getattr(intern!(py, "eigvals"))?
         .call1((a.bind(py),))?
@@ -46782,8 +47022,30 @@ fn matrix_rank(
     rtol: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "matrix_rank", &[A.bind(py)])?;
+    if execution_profile::is_strict_profile() {
+        if hermitian || rtol.as_ref().is_some_and(|v| !v.bind(py).is_none()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "linalg.matrix_rank",
+                "linalg",
+                "hermitian/rtol options are not supported under strict execution profile",
+            ));
+        }
+        let tol_val = match tol.as_ref() {
+            None => None,
+            Some(v) if v.bind(py).is_none() => None,
+            Some(v) => Some(v.bind(py).extract::<f64>()?),
+        };
+        return native_kernels::native_matrix_rank_general(py, A.bind(py), tol_val);
+    }
     let matrix_rank_fn = cached_numpy_linalg_matrix_rank(py)?;
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(
+            py,
+            "linalg.matrix_rank",
+            "linalg",
+            "matrix_rank_fallback",
+        )?;
         if rtol.is_none() {
             if !hermitian && tol.is_none() {
                 Ok(matrix_rank_fn.call1((A.bind(py),))?.unbind())
@@ -47127,6 +47389,12 @@ fn bool_matrix_power_bitpacked(
 fn matrix_power(py: Python<'_>, a: Py<PyAny>, n: Py<PyAny>) -> PyResult<Py<PyAny>> {
     let matrix_power_fn = cached_numpy_linalg_matrix_power(py)?;
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(
+            py,
+            "linalg.matrix_power",
+            "linalg",
+            "matrix_power_fallback",
+        )?;
         Ok(matrix_power_fn
             .call1((a.bind(py), n.bind(py)))?
             .unbind())
@@ -47247,9 +47515,14 @@ fn matrix_power_one_exact_ndarray_can_return_input(
 #[pyo3(signature = (a,))]
 fn slogdet(py: Python<'_>, a: Py<PyAny>) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "slogdet", &[a.bind(py)])?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_slogdet_general(py, a.bind(py));
+    }
     let slogdet_fn = cached_numpy_linalg_slogdet(py)?;
-    let fallback =
-        || -> PyResult<Py<PyAny>> { Ok(slogdet_fn.call1((a.bind(py),))?.unbind()) };
+    let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.slogdet", "linalg", "slogdet_fallback")?;
+        Ok(slogdet_fn.call1((a.bind(py),))?.unbind())
+    };
 
     // STALE-CLIFF UPDATE (2026-06-20): the old gate routed n>=832 single-matrix
     // slogdet to the native LU on the same now-gone OpenBLAS getrf cliff as det().
@@ -47291,13 +47564,18 @@ fn svd(
     #[pyo3(from_py_with = truthy_bool_arg)] hermitian: bool,
 ) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "svd", &[a.bind(py)])?;
-    // Passthrough to np.linalg.svd — fnp_linalg::svd_mxn produces
-    // singular values that differ from numpy's LAPACK path by ~2 ULPs,
-    // which the strict tolist-repr parity test
-    // (svd_matches_numpy_namedtuple_array_and_error_paths) cannot
-    // tolerate. Keeping the passthrough until we either (a) land an
-    // SVD algorithm that bit-matches LAPACK or (b) relax the parity
-    // oracle to allclose-level tolerance.
+    if execution_profile::is_strict_profile() {
+        if hermitian {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "linalg.svd",
+                "linalg",
+                "hermitian=True is not supported under strict execution profile",
+            ));
+        }
+        return native_kernels::native_svd_general(py, a.bind(py), full_matrices, compute_uv);
+    }
+    execution_profile::guard_delegation(py, "linalg.svd", "linalg", "svd_passthrough")?;
     let svd_fn = cached_numpy_linalg_svd(py)?;
     if full_matrices && compute_uv && !hermitian {
         Ok(svd_fn.call1((a.bind(py),))?.unbind())
@@ -47313,14 +47591,19 @@ fn svd(
 fn qr(
     py: Python<'_>,
     a: Py<PyAny>,
-    // The caller's own object: numpy raises ValueError for `mode=None`, a typed `&str` a
-    // TypeError.
     #[pyo3(from_py_with = parse_supplied_arg)] mode: SuppliedArg,
 ) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "qr", &[a.bind(py)])?;
-    // Passthrough to np.linalg.qr so QRResult / ndarray / tuple return types,
-    // deprecated compatibility modes, and stacked (..., M, N) semantics stay
-    // byte-for-byte aligned with numpy.
+    if execution_profile::is_strict_profile() {
+        let mode_str = match &mode {
+            SuppliedArg::Omitted => "reduced".to_owned(),
+            SuppliedArg::Supplied(v) => v.bind(py).extract::<String>().map_err(|_| {
+                PyValueError::new_err("qr mode must be a string")
+            })?,
+        };
+        return native_kernels::native_qr_general(py, a.bind(py), &mode_str);
+    }
+    execution_profile::guard_delegation(py, "linalg.qr", "linalg", "qr_passthrough")?;
     let qr_fn = cached_numpy_linalg_qr(py)?;
     match &mode {
         SuppliedArg::Omitted => Ok(qr_fn.call1((a.bind(py),))?.unbind()),
@@ -47496,7 +47779,11 @@ fn cholesky(
     } else {
         false
     };
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_cholesky_general(py, a.bind(py), upper);
+    }
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.cholesky", "linalg", "cholesky_fallback")?;
         let cholesky_fn = cached_numpy_linalg_cholesky(py)?;
         if let Some(call_kwargs) = call_kwargs.as_ref() {
             Ok(cholesky_fn.call((a.bind(py),), Some(call_kwargs))?.unbind())
@@ -47707,8 +47994,12 @@ fn solve_repeated_f64_square_stack(
 #[pyo3(signature = (a, b))]
 fn solve(py: Python<'_>, a: Py<PyAny>, b: Py<PyAny>) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "solve", &[a.bind(py), b.bind(py)])?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_solve_general(py, a.bind(py), b.bind(py));
+    }
     let solve_fn = cached_numpy_linalg_solve(py)?;
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.solve", "linalg", "solve_fallback")?;
         Ok(solve_fn
             .call1((a.bind(py), b.bind(py)))?
             .unbind())
@@ -47903,13 +48194,27 @@ fn eigvalsh(
     #[pyo3(from_py_with = parse_supplied_arg)] UPLO: SuppliedArg,
 ) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "eigvalsh", &[a.bind(py)])?;
-    let eigvalsh_fn = cached_numpy_linalg_eigvalsh(py)?;
     let uplo = match uplo_arg(py, &UPLO) {
         Ok(uplo) => uplo,
-        Err(value) => return Ok(eigvalsh_fn.call1((a.bind(py), value))?.unbind()),
+        Err(value) => {
+            execution_profile::guard_delegation(
+                py,
+                "linalg.eigvalsh",
+                "linalg",
+                "eigvalsh_non_str_uplo",
+            )?;
+            return Ok(cached_numpy_linalg_eigvalsh(py)?
+                .call1((a.bind(py), value))?
+                .unbind());
+        }
     };
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_eigh_general(py, a.bind(py), &uplo, false);
+    }
+    let eigvalsh_fn = cached_numpy_linalg_eigvalsh(py)?;
     let UPLO = uplo.as_str();
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.eigvalsh", "linalg", "eigvalsh_fallback")?;
         if UPLO == "L" {
             Ok(eigvalsh_fn.call1((a.bind(py),))?.unbind())
         } else {
@@ -48013,12 +48318,12 @@ fn eigvalsh(
 #[pyfunction]
 #[pyo3(signature = (a,))]
 fn det(py: Python<'_>, a: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    // Real 2-D square inputs route to fnp_linalg::det_nxn for zero-overhead
-    // parity; everything else (complex, batched (..., M, M), non-2-D) is
-    // passed through to np.linalg.det so numpy's broadcasting / complex
-    // semantics are preserved exactly.
     let bound = a.bind(py);
     hardened_linalg_nonfinite_guard(py, "det", &[bound])?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_det_general(py, bound);
+    }
+    execution_profile::guard_delegation(py, "linalg.det", "linalg", "det_passthrough")?;
     let det_fn = cached_numpy_linalg_det(py)?;
     // STALE-CLIFF UPDATE (2026-06-20): the old size-gate routed n>=832 single-matrix
     // det to the native blocked LU because OpenBLAS getrf used to hit a sharp cliff
@@ -48058,12 +48363,15 @@ fn det(py: Python<'_>, a: Py<PyAny>) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 #[pyo3(signature = (a,))]
 fn inv(py: Python<'_>, a: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    // Real 2-D square inputs route to fnp_linalg::inv_nxn; complex /
-    // batched / non-2-D passthrough to np.linalg.inv.
     let bound = a.bind(py);
     hardened_linalg_nonfinite_guard(py, "inv", &[bound])?;
-    let fallback =
-        || -> PyResult<Py<PyAny>> { Ok(cached_numpy_linalg_inv(py)?.call1((bound,))?.unbind()) };
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_inv_general(py, bound);
+    }
+    let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.inv", "linalg", "inv_fallback")?;
+        Ok(cached_numpy_linalg_inv(py)?.call1((bound,))?.unbind())
+    };
     // STALE-CLIFF UPDATE (2026-06-20): the old gate routed n>=100 single-matrix inv
     // to native inv_nxn, claiming numpy getri "cliffs at n~100 (native wins up to
     // 25x)". That cliff is GONE on NumPy 2.4.3 / OpenBLAS — native inv LOSES at every
@@ -48290,6 +48598,14 @@ fn lstsq(
     let bound_b = b.bind(py);
     hardened_linalg_nonfinite_guard(py, "lstsq", &[bound_a, bound_b])?;
     let bound_rcond = rcond.as_ref().map(|value| value.bind(py));
+    if execution_profile::is_strict_profile() {
+        let rcond_val = match bound_rcond {
+            None => None,
+            Some(v) if v.is_none() => None,
+            Some(v) => Some(v.extract::<f64>()?),
+        };
+        return native_kernels::native_lstsq_general(py, bound_a, bound_b, rcond_val);
+    }
     // Full-rank tall-skinny real 2-D systems go through TSQR; see
     // try_native_lstsq_tsqr for the gate and why everything else must not. A nested list
     // or tuple is converted first, as numpy's own lstsq does, so the same data takes the same
@@ -48319,6 +48635,7 @@ fn lstsq(
     // (solution, residuals, rank, singular_values) and the rcond
     // default-handling path match numpy exactly across real/complex,
     // rank-deficient, and broadcasting inputs.
+    execution_profile::guard_delegation(py, "linalg.lstsq", "linalg", "lstsq_fallback")?;
     let lstsq_fn = cached_numpy_linalg_lstsq(py)?;
     if let Some(value) = bound_rcond {
         Ok(lstsq_fn.call1((bound_a, bound_b, value))?.unbind())
@@ -48335,8 +48652,12 @@ fn tensorsolve(
     b: Py<PyAny>,
     axes: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // Delegate to NumPy so axes permutation semantics and error reporting
-    // stay aligned with numpy.linalg.tensorsolve.
+    execution_profile::guard_delegation(
+        py,
+        "linalg.tensorsolve",
+        "linalg",
+        "tensorsolve_unported",
+    )?;
     let ts_fn = cached_numpy_linalg_tensorsolve(py)?;
     if let Some(axes_val) = axes {
         Ok(ts_fn
@@ -48350,10 +48671,7 @@ fn tensorsolve(
 #[pyfunction]
 #[pyo3(signature = (a, ind=2))]
 fn tensorinv(py: Python<'_>, a: Py<PyAny>, ind: i64) -> PyResult<Py<PyAny>> {
-    // numpy's: a tensor inverse is ONE inverse of the reshaped matrix, and a single 2-D inverse
-    // is numpy's LAPACK here (see `inv`). The native route returned different bytes, inverted
-    // float16/float32 in float64, and lost from n=128 (1.41x; 1.87x at 256, serial BLAS; bead
-    // deadlock-audit-41n96). numpy also raises its own ValueError for `ind <= 0`.
+    execution_profile::guard_delegation(py, "linalg.tensorinv", "linalg", "tensorinv_unported")?;
     let ti_fn = cached_numpy_linalg_tensorinv(py)?;
     if ind == 2 {
         return Ok(ti_fn.call1((a.bind(py),))?.unbind());
@@ -48567,7 +48885,7 @@ fn solve_triangular(
 //
 // Costs nothing on the hot path: an exact ndarray has already returned from a fast path
 // long before this is reached, and for anything else the first test is a pointer compare.
-fn ndarray_subclass_needs_numpy(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(crate) fn ndarray_subclass_needs_numpy(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<bool> {
     let ndarray = cached_ndarray_type(py)?;
     Ok(!x.is_exact_instance(ndarray) && x.is_instance(ndarray)?)
 }
@@ -74504,10 +74822,11 @@ fn build_flip_view<'py>(
 fn flip(py: Python<'_>, m: Py<PyAny>, axis: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     let m_bound = m.bind(py);
     let axis_bound = axis.as_ref().map(|v| v.bind(py));
-    // Held module handle, and `axis` positionally - it is numpy's second positional
-    // parameter (`deadlock-audit-lxt2l`). `py.import` is 382.5 ns/call, not a
-    // `sys.modules` lookup.
+    if let Some(view) = native_kernels::native_flip(py, m_bound, axis_bound, "flip")? {
+        return Ok(view);
+    }
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "flip", "slicing", "flip_fallback")?;
         let flip_fn = cached_numpy_flip(py)?;
         match axis_bound {
             Some(ax) => Ok(flip_fn.call1((m_bound, ax))?.unbind()),
@@ -74581,12 +74900,11 @@ fn flip_operand_as_array<'py>(
 #[pyfunction]
 #[pyo3(signature = (m,))]
 fn flipud(py: Python<'_>, m: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    // numpy.flipud(m) == m[::-1, ...] — a stride-flip view of axis 0 (requires
-    // ndim >= 1, else numpy raises ValueError). Build the view directly.
+    if let Some(view) = native_kernels::native_flip(py, m.bind(py), None, "flipud")? {
+        return Ok(view);
+    }
+    execution_profile::guard_delegation(py, "flipud", "slicing", "flipud_subclass")?;
     let numpy = cached_numpy(py)?;
-    // `numpy.asarray` returns an EXACT ndarray unchanged, so for the operand this is
-    // called with most it was a round trip through numpy for the object it hands back
-    // (`deadlock-audit-yhg7k`). Same identity skip as `append`'s.
     let arr = flip_operand_as_array(py, numpy, m.bind(py))?;
     let ndim = arr.getattr(intern!(py, "ndim"))?.extract::<usize>()?;
     if ndim < 1 {
@@ -74600,8 +74918,10 @@ fn flipud(py: Python<'_>, m: Py<PyAny>) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 #[pyo3(signature = (m,))]
 fn fliplr(py: Python<'_>, m: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    // numpy.fliplr(m) == m[:, ::-1] — a stride-flip view of axis 1 (requires
-    // ndim >= 2, else numpy raises ValueError). Build the view directly.
+    if let Some(view) = native_kernels::native_flip(py, m.bind(py), None, "fliplr")? {
+        return Ok(view);
+    }
+    execution_profile::guard_delegation(py, "fliplr", "slicing", "fliplr_subclass")?;
     let numpy = cached_numpy(py)?;
     let arr = flip_operand_as_array(py, numpy, m.bind(py))?;
     let ndim = arr.getattr(intern!(py, "ndim"))?.extract::<usize>()?;
@@ -78335,6 +78655,10 @@ fn arange(
         }
         Some((count.max(0.0) as u128, admission_itemsize(py, get(3, "dtype").as_ref(), 8)?))
     })?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_arange_strict(py, args, kwargs);
+    }
+    execution_profile::guard_delegation(py, "arange", "creation", "arange_passthrough")?;
     Ok(cached_numpy_arange(py)?.call(args, kwargs)?.unbind())
 }
 
@@ -78426,20 +78750,21 @@ fn linspace(
         let dtype = dtype.as_ref().map(|dtype| dtype.bind(py));
         admission_span_request(py, start.bind(py), stop.bind(py), num as i128, dtype)
     })?;
-    // MEASURED CELL (`deadlock-audit-v46rn`): `fnp.linspace` is 1.3616x slower than
-    // NumPy's with 3571 ns of per-call excess - 23x the whole ufunc method family. Three
-    // costs are visible here and all three are the shapes already validated elsewhere in
-    // this file:
-    //
-    //   * `py.import("numpy")` on EVERY call, priced at 656 ns on the ufunc methods and
-    //     converted there; the sweep was scoped to the `PyUFunc` impl and never reached
-    //     the wrapper family, of which this is one.
-    //   * a non-interned `getattr`, which builds a fresh `PyString` and hashes it.
-    //   * `num`, `endpoint` and `retstep` sent UNCONDITIONALLY. NumPy's own defaults are
-    //     50, True and False - verified against the installed interpreter - and this
-    //     signature declares exactly those, so at defaults all three are dict entries and
-    //     keyword parses that communicate nothing.
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_linspace_strict(
+            py,
+            start.bind(py),
+            stop.bind(py),
+            num,
+            endpoint,
+            retstep,
+            dtype.as_ref().map(|d| d.bind(py)),
+            axis,
+            device.as_ref().map(|d| d.bind(py)),
+        );
+    }
     let fallback = |py: Python<'_>| -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linspace", "creation", "linspace_fallback")?;
         let linspace_fn = cached_numpy(py)?.getattr(intern!(py, "linspace"))?;
         let kwargs = PyDict::new(py);
         if num != 50 {
@@ -79040,8 +79365,28 @@ fn full(
         Some((admission_shape_elements(shape.bind(py))?, itemsize))
     })?;
     let order = order.unwrap_or("C");
+    if execution_profile::is_strict_profile() {
+        if device.as_ref().is_some_and(|v| !v.bind(py).is_none())
+            || like.as_ref().is_some_and(|v| !v.bind(py).is_none())
+        {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "full",
+                "creation",
+                "device/like keywords are not supported under strict execution profile",
+            ));
+        }
+        return native_kernels::native_full_strict(
+            py,
+            shape.bind(py),
+            fill_value.bind(py),
+            dtype.as_ref().map(|d| d.bind(py)),
+            Some(order),
+        );
+    }
     let numpy = cached_numpy(py)?;
     let fallback = |py: Python<'_>| -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "full", "creation", "full_fallback")?;
         let full_fn = cached_numpy_full(py)?;
         let kwargs = PyDict::new(py);
         if let Some(dtype_val) = dtype.as_ref() {
@@ -81164,7 +81509,9 @@ fn native_unary_elementwise(
     context: &str,
 ) -> PyResult<Py<PyAny>> {
     let numpy = cached_numpy(py)?;
-    let fallback = |_py: Python<'_>| -> PyResult<Py<PyAny>> {
+    let fallback = |py: Python<'_>| -> PyResult<Py<PyAny>> {
+        let op_name = numpy_name.to_str()?;
+        execution_profile::guard_delegation(py, op_name, "ufunc", "unary_elementwise_fallback")?;
         Ok(numpy.getattr(numpy_name)?.call1((x,))?.unbind())
     };
     // float16: numpy's f16 unary ufuncs (computed via an f16<->f32 path) are the
@@ -81360,9 +81707,16 @@ fn native_unary_promoting(
     numpy_name: &Bound<'_, PyString>,
     context: &str,
 ) -> PyResult<Py<PyAny>> {
+    let op_name = numpy_name.to_str()?;
     match native_unary_promoting_route(py, x, op, context)? {
-        Some(out) => Ok(out),
-        None => Ok(cached_numpy(py)?.getattr(numpy_name)?.call1((x,))?.unbind()),
+        Some(out) => {
+            execution_profile::record_native(op_name, "ufunc", "native_unary_promoting");
+            Ok(out)
+        }
+        None => {
+            execution_profile::guard_delegation(py, op_name, "ufunc", "unary_promoting_fallback")?;
+            Ok(cached_numpy(py)?.getattr(numpy_name)?.call1((x,))?.unbind())
+        }
     }
 }
 
@@ -86195,11 +86549,22 @@ fn sliding_window_view(
     #[pyo3(from_py_with = truthy_bool_arg)] subok: bool,
     #[pyo3(from_py_with = truthy_bool_arg)] writeable: bool,
 ) -> PyResult<Py<PyAny>> {
-    // Passthrough to numpy.lib.stride_tricks.sliding_window_view. Returns
-    // a read-only strided view with a leading window axis per element of
-    // `window_shape`; `axis` restricts which axes are windowed (None →
-    // every axis, which is the NumPy default). `subok` preserves ndarray
-    // subclasses like MaskedArray in the output.
+    if let Some(view) = native_kernels::native_sliding_window_view(
+        py,
+        x.bind(py),
+        window_shape.bind(py),
+        axis.as_ref().map(|v| v.bind(py)),
+        subok,
+        writeable,
+    )? {
+        return Ok(view);
+    }
+    execution_profile::guard_delegation(
+        py,
+        "sliding_window_view",
+        "slicing",
+        "sliding_window_view_subok",
+    )?;
     let numpy = cached_numpy(py)?;
     let stride_tricks = numpy
         .getattr(intern!(py, "lib"))?
@@ -86226,12 +86591,17 @@ fn as_strided(
     #[pyo3(from_py_with = truthy_bool_arg)] subok: bool,
     #[pyo3(from_py_with = truthy_bool_arg)] writeable: bool,
 ) -> PyResult<Py<PyAny>> {
-    // Passthrough to numpy.lib.stride_tricks.as_strided. This is the
-    // low-level primitive that `sliding_window_view` is built on: it
-    // returns a new view whose shape and byte-level strides are set to
-    // the caller-supplied values with no bounds checking, so it is
-    // inherently unsafe. Exposed for callers that know what they're
-    // doing and want to construct custom overlapping views.
+    if let Some(view) = native_kernels::native_as_strided(
+        py,
+        x.bind(py),
+        shape.as_ref().map(|v| v.bind(py)),
+        strides.as_ref().map(|v| v.bind(py)),
+        subok,
+        writeable,
+    )? {
+        return Ok(view);
+    }
+    execution_profile::guard_delegation(py, "as_strided", "slicing", "as_strided_subok")?;
     let numpy = cached_numpy(py)?;
     let stride_tricks = numpy
         .getattr(intern!(py, "lib"))?
@@ -87131,6 +87501,7 @@ fn mask_indices(py: Python<'_>, n: i64, mask_func: Py<PyAny>, k: i64) -> PyResul
 #[pyfunction]
 #[pyo3(signature = (x1, x2, *, axis=-1_i64))]
 fn linalg_vecdot(py: Python<'_>, x1: Py<PyAny>, x2: Py<PyAny>, axis: i64) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(py, "linalg.vecdot", "linalg", "vecdot_passthrough")?;
     let vecdot_fn = cached_numpy_linalg_vecdot(py)?;
     let b_x1 = x1.bind(py);
     let b_x2 = x2.bind(py);
@@ -87244,25 +87615,22 @@ fn log(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
-    // f16: numpy widens f16->f32 single-threaded; the parallel widen path wins ~ (defers x<=0).
-    // f64: on non-AVX-512 hosts numpy's log IS the scalar system libm (byte-equal,
-    // five-host probe 2026-07-11) and the 2026-06-12 "SIMD-vectorized kernel beats
-    // native at every size" row was a pre-zero-copy measurement — the zero-copy
-    // parallel scalar-libm map wins (probe: log_1m 2.39x, log_4m 1.64x). AVX-512
-    // hosts (numpy SIMD kernel, NOT libm-byte-equal) and event-carrying inputs
-    // (x==0 divide, x<0 invalid) defer inside try_zerocopy_f64_unary to the numpy
-    // passthrough below, preserving numpy's RuntimeWarning surface exactly
-    // (deadlock-audit-gkznn).
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_unary_ufunc_call(py, "log", UnaryOp::Log, args, kwargs);
+    }
     if kwargs.is_none_or(|kw| kw.is_empty()) && args.len() == 1 {
         let x = args.get_item(0)?;
         if let Some(out) = try_zerocopy_f16_unary_widen(py, &x, UnaryOp::Log)? {
+            execution_profile::record_native("log", "ufunc", "zerocopy_f16_unary");
             return Ok(out);
         }
         // complex: libm's clog / clogf, as numpy's loop calls it, in parallel.
         if let Some(out) = try_zerocopy_complex_libm(py, &x, ComplexLibmOp::Log)? {
+            execution_profile::record_native("log", "ufunc", "zerocopy_complex_libm");
             return Ok(out);
         }
         if let Some(out) = try_zerocopy_f64_unary(py, &x, UnaryOp::Log)? {
+            execution_profile::record_native("log", "ufunc", "zerocopy_f64_unary");
             return Ok(out);
         }
     }
@@ -87285,16 +87653,19 @@ fn exp(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
-    // f16 ONLY: numpy has no f16 SIMD (widens f16->f32 single-threaded ~84ms@16M); the parallel widen
-    // path wins ~8x, bit-exact over the whole domain (defers overflow x>=11). f32/f64 keep the passthrough.
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_unary_ufunc_call(py, "exp", UnaryOp::Exp, args, kwargs);
+    }
     if kwargs.is_none_or(|kw| kw.is_empty()) && args.len() == 1 {
         let x = args.get_item(0)?;
         if let Some(out) = try_zerocopy_f16_unary_widen(py, &x, UnaryOp::Exp)? {
+            execution_profile::record_native("exp", "ufunc", "zerocopy_f16_unary");
             return Ok(out);
         }
         // complex128: numpy computes cexp per-element single-threaded (~238ms@8M). The parallel
         // exp(re)*(cos(im)+i*sin(im)) is bit-exact (system libm == numpy's npy_cexp, verified).
         if let Some(out) = try_zerocopy_complex_unary(py, &x, ComplexUnaryOp::Exp)? {
+            execution_profile::record_native("exp", "ufunc", "zerocopy_complex_unary");
             return Ok(out);
         }
         // f64: on non-AVX-512 hosts numpy's exp IS the scalar system libm
@@ -87303,6 +87674,7 @@ fn exp(
         // inputs defer inside to the numpy passthrough below, preserving the
         // RuntimeWarning surface exactly (deadlock-audit-gkznn).
         if let Some(out) = try_zerocopy_f64_unary(py, &x, UnaryOp::Exp)? {
+            execution_profile::record_native("exp", "ufunc", "zerocopy_f64_unary");
             return Ok(out);
         }
     }
@@ -91222,11 +91594,8 @@ fn pad(
 #[pyfunction]
 #[pyo3(signature = (a,))]
 fn linalg_eig(py: Python<'_>, a: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    // Passthrough to np.linalg.eig. Returns (eigenvalues, eigenvectors)
-    // for a general square matrix. Matches numpy on real matrices with
-    // real eigenvalues, real matrices with complex-conjugate pairs,
-    // complex input, and 3-D batched input (last two axes).
     hardened_linalg_nonfinite_guard(py, "eig", &[a.bind(py)])?;
+    execution_profile::guard_delegation(py, "linalg.eig", "linalg", "eig_unported")?;
     Ok(cached_numpy_linalg_eig(py)?.call1((a.bind(py),))?.unbind())
 }
 
@@ -91357,6 +91726,12 @@ fn linalg_matrix_norm(
             }
         }
     }
+    execution_profile::guard_delegation(
+        py,
+        "linalg.matrix_norm",
+        "linalg",
+        "matrix_norm_fallback",
+    )?;
     let kwargs = PyDict::new(py);
     kwargs.set_item(intern!(py, "keepdims"), keepdims)?;
     if let Some(ord_val) = ord {
@@ -91827,12 +92202,15 @@ fn testing_assert_array_equal(
 #[pyfunction]
 #[pyo3(signature = (x,))]
 fn matrix_transpose(py: Python<'_>, x: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    // numpy.matrix_transpose swaps the last two axes and returns a strided VIEW
-    // (shares memory, writeable). The native path extracted to UFuncArray and
-    // materialized a fresh C-order copy — ~18000x slower on a 2000x2000 (numpy ~1us
-    // view vs ~13ms copy) AND a semantics divergence (the result no longer aliased
-    // the input). A transpose is never faster materialized than as numpy's view, so
-    // delegate unconditionally — restores both the view semantics and the speed.
+    if execution_profile::is_strict_profile() {
+        return native_kernels::strict_swapaxes(py, x.bind(py), -2, -1);
+    }
+    execution_profile::guard_delegation(
+        py,
+        "linalg.matrix_transpose",
+        "slicing",
+        "matrix_transpose_passthrough",
+    )?;
     Ok(cached_numpy_linalg_matrix_transpose(py)?
         .call1((x.bind(py),))?
         .unbind())
@@ -91841,8 +92219,14 @@ fn matrix_transpose(py: Python<'_>, x: Py<PyAny>) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 #[pyo3(signature = (x,))]
 fn svdvals(py: Python<'_>, x: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_svdvals_general(py, x.bind(py));
+    }
     let svdvals_fn = cached_numpy_linalg_svdvals(py)?;
-    let fallback = || -> PyResult<Py<PyAny>> { Ok(svdvals_fn.call1((x.bind(py),))?.unbind()) };
+    let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.svdvals", "linalg", "svdvals_fallback")?;
+        Ok(svdvals_fn.call1((x.bind(py),))?.unbind())
+    };
 
     // Single 2-D input: the native pure-Rust SVD (x.svdvals()) loses to LAPACK gesdd
     // at EVERY size measured (1.2x at 8x8 up to 3.7x rectangular; 3.31x at 800x800) —
@@ -92001,6 +92385,69 @@ fn eye(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     hardened_admission_guard("eye", || admission_matrix_request(py, args, kwargs))?;
+    if execution_profile::is_strict_profile() {
+        let mut n_obj: Option<Bound<'_, PyAny>> = args.get_item(0).ok();
+        let mut m_obj: Option<Bound<'_, PyAny>> = args.get_item(1).ok();
+        let mut k_obj: Option<Bound<'_, PyAny>> = args.get_item(2).ok();
+        let mut dtype_obj: Option<Bound<'_, PyAny>> = args.get_item(3).ok();
+        if let Some(kw) = kwargs {
+            for (k, v) in kw.iter() {
+                let key: &str = k.extract()?;
+                match key {
+                    "N" => n_obj = Some(v),
+                    "M" | "m" => m_obj = Some(v),
+                    "k" => k_obj = Some(v),
+                    "dtype" => dtype_obj = Some(v),
+                    "order" => {
+                        if v.extract::<&str>().ok() != Some("C") {
+                            return Err(execution_profile::strict_refusal_err(
+                                py,
+                                "eye",
+                                "creation",
+                                "non-C order is not supported under strict execution profile",
+                            ));
+                        }
+                    }
+                    "device" | "like" if v.is_none() => {}
+                    other => {
+                        return Err(execution_profile::strict_refusal_err(
+                            py,
+                            "eye",
+                            "creation",
+                            &format!("keyword '{other}' is not supported under strict execution profile"),
+                        ));
+                    }
+                }
+            }
+        }
+        let n_val = n_obj
+            .as_ref()
+            .and_then(int_not_bool)
+            .ok_or_else(|| PyTypeError::new_err("eye: an integer is required for N"))?;
+        let m_val = match m_obj.as_ref() {
+            None => None,
+            Some(v) if v.is_none() => None,
+            Some(v) => Some(
+                int_not_bool(v)
+                    .ok_or_else(|| PyTypeError::new_err("eye: an integer is required for M"))?
+                    as isize,
+            ),
+        };
+        let k_val = match k_obj.as_ref() {
+            None => 0isize,
+            Some(v) => int_not_bool(v)
+                .ok_or_else(|| PyTypeError::new_err("eye: an integer is required for k"))?
+                as isize,
+        };
+        return native_kernels::native_eye_strict(
+            py,
+            n_val as isize,
+            m_val,
+            k_val,
+            dtype_obj.as_ref(),
+            "eye",
+        );
+    }
     let has_kwargs = kwargs.is_some_and(|k| !k.is_empty());
     if !has_kwargs {
         // `int_not_bool`, not `extract::<i64>()`: the latter takes `True` as 1, and numpy 2
@@ -92034,6 +92481,7 @@ fn eye(
         }
     }
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "eye", "creation", "eye_fallback")?;
         let eye_fn = cached_numpy_eye(py)?;
         Ok(eye_fn.call(args, Some(&call_kwargs))?.unbind())
     };
@@ -92196,7 +92644,28 @@ fn identity(
         let dtype = dtype.as_ref().map(|dtype| dtype.bind(py));
         Some((side.saturating_mul(side), admission_itemsize(py, dtype, 8)?))
     })?;
+    if execution_profile::is_strict_profile() {
+        if like.as_ref().is_some_and(|v| !v.bind(py).is_none()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "identity",
+                "creation",
+                "like= is not supported under strict execution profile",
+            ));
+        }
+        let n_val = int_not_bool(n)
+            .ok_or_else(|| PyTypeError::new_err("identity: an integer is required"))?;
+        return native_kernels::native_eye_strict(
+            py,
+            n_val as isize,
+            None,
+            0,
+            dtype.as_ref().map(|d| d.bind(py)),
+            "identity",
+        );
+    }
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "identity", "creation", "identity_fallback")?;
         let id_fn = cached_numpy_identity(py)?;
         let kwargs = PyDict::new(py);
         if let Some(dtype_val) = dtype.as_ref() {
@@ -105430,13 +105899,27 @@ fn eigh(
     #[pyo3(from_py_with = parse_supplied_arg)] UPLO: SuppliedArg,
 ) -> PyResult<Py<PyAny>> {
     hardened_linalg_nonfinite_guard(py, "eigh", &[a.bind(py)])?;
-    let eigh_fn = cached_numpy_linalg_eigh(py)?;
     let uplo = match uplo_arg(py, &UPLO) {
         Ok(uplo) => uplo,
-        Err(value) => return Ok(eigh_fn.call1((a.bind(py), value))?.unbind()),
+        Err(value) => {
+            execution_profile::guard_delegation(
+                py,
+                "linalg.eigh",
+                "linalg",
+                "eigh_non_str_uplo",
+            )?;
+            return Ok(cached_numpy_linalg_eigh(py)?
+                .call1((a.bind(py), value))?
+                .unbind());
+        }
     };
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_eigh_general(py, a.bind(py), &uplo, true);
+    }
+    let eigh_fn = cached_numpy_linalg_eigh(py)?;
     let UPLO = uplo.as_str();
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "linalg.eigh", "linalg", "eigh_fallback")?;
         if UPLO == "L" {
             Ok(eigh_fn.call1((a.bind(py),))?.unbind())
         } else {
@@ -107533,6 +108016,7 @@ fn cond(py: Python<'_>, x: Py<PyAny>, p: Option<Py<PyAny>>) -> PyResult<Py<PyAny
             }
         }
     }
+    execution_profile::guard_delegation(py, "linalg.cond", "linalg", "cond_fallback")?;
     if let Some(value) = p {
         Ok(cond_fn.call1((x.bind(py), value.bind(py)))?.unbind())
     } else {
@@ -107618,6 +108102,15 @@ fn norm(
     axis: Option<Py<PyAny>>,
     #[pyo3(from_py_with = truthy_bool_arg)] keepdims: bool,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_norm_general(
+            py,
+            x.bind(py),
+            ord.as_ref().map(|v| v.bind(py)),
+            axis.as_ref().map(|v| v.bind(py)),
+            keepdims,
+        );
+    }
     // INT/BOOL input (dtype-gap audit): np.linalg.norm converts non-inexact
     // input to float FIRST (x.astype(float)) for EVERY ord, so astype(f64)
     // here is byte-transparent unconditionally (pinned incl. 2^62-scale
@@ -107763,6 +108256,7 @@ fn norm(
     // Passthrough to np.linalg.norm so ord (None/fro/nuc/int/inf/-inf/real),
     // axis (None/int/tuple), keepdims, and 1-D vector vs 2-D matrix vs
     // batched (..., M, N) broadcasting semantics all match numpy exactly.
+    execution_profile::guard_delegation(py, "linalg.norm", "linalg", "norm_fallback")?;
     let norm_fn = cached_numpy_linalg_norm(py)?;
     if !keepdims {
         match (&ord, &axis) {
@@ -110111,7 +110605,7 @@ fn cached_uint8_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
         .bind(py))
 }
 
-fn cached_bool_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+pub(crate) fn cached_bool_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     static BOOL_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     Ok(BOOL_TYPE
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -110170,7 +110664,7 @@ fn cached_float32_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
         .bind(py))
 }
 
-fn cached_float16_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+pub(crate) fn cached_float16_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     static FLOAT16_TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     Ok(FLOAT16_TYPE
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -110431,6 +110925,13 @@ fn core_numpy_passthrough_interned(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    let op_name = name.to_str()?;
+    execution_profile::guard_delegation(
+        py,
+        op_name,
+        execution_profile::infer_category(op_name),
+        "core_numpy_passthrough",
+    )?;
     let numpy = cached_numpy(py)?;
     let target = numpy.getattr(name)?;
     if kwargs.is_none_or(|k| k.is_empty()) {
@@ -110518,6 +111019,13 @@ fn numpy_ufunc_with_positional_out(
     inputs: &[&Bound<'_, PyAny>],
     out: &Bound<'_, PyTuple>,
 ) -> PyResult<Py<PyAny>> {
+    let op_name = name.to_str()?;
+    execution_profile::guard_delegation(
+        py,
+        op_name,
+        execution_profile::infer_category(op_name),
+        "numpy_ufunc_positional_out",
+    )?;
     let mut arguments: Vec<Bound<'_, PyAny>> =
         inputs.iter().map(|input| (*input).clone()).collect();
     arguments.extend(out.iter());
@@ -110538,7 +111046,7 @@ fn numpy_ufunc_with_positional_out(
 /// This is the same shape as `cached_ndarray_type`, one attribute per expansion.
 macro_rules! cached_numpy_attr {
     ($fn_name:ident, $attr:literal) => {
-        fn $fn_name(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+        pub(crate) fn $fn_name(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
             static CACHE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
             Ok(CACHE
                 .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -110659,7 +111167,6 @@ cached_numpy_attr!(cached_numpy_ediff1d, "ediff1d");
 cached_numpy_attr!(cached_numpy_around, "around");
 cached_numpy_attr!(cached_numpy_broadcast_to, "broadcast_to");
 cached_numpy_attr!(cached_numpy_broadcast_arrays, "broadcast_arrays");
-cached_numpy_attr!(cached_numpy_broadcast_shapes, "broadcast_shapes");
 cached_numpy_attr!(cached_numpy_may_share_memory, "may_share_memory");
 cached_numpy_attr!(cached_numpy_shares_memory, "shares_memory");
 cached_numpy_attr!(cached_numpy_signbit, "signbit");
@@ -110795,7 +111302,7 @@ cached_numpy_ma_attr!(cached_numpy_ma_make_mask_none, "make_mask_none");
 
 macro_rules! cached_numpy_linalg_attr {
     ($fn_name:ident, $attr:literal) => {
-        fn $fn_name(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+        pub(crate) fn $fn_name(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
             static CACHE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
             Ok(CACHE
                 .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -111010,6 +111517,10 @@ fn zeros(
     hardened_admission_guard("zeros", || {
         Some((admission_shape_elements(shape)?, admission_itemsize(py, dtype, 8)?))
     })?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_zeros_strict(py, shape, dtype, order, kwargs);
+    }
+    execution_profile::guard_delegation(py, "zeros", "creation", "zeros_passthrough")?;
     // Always passthrough to NumPy - our Rust→NumPy export is slower than
     // letting NumPy allocate directly. See perf bead franken_numpy-o9up3.
     let zeros_fn = cached_numpy_zeros(py)?;
@@ -111053,11 +111564,15 @@ fn ones(
     hardened_admission_guard("ones", || {
         Some((admission_shape_elements(shape)?, admission_itemsize(py, dtype, 8)?))
     })?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_ones_strict(py, shape, dtype, order, kwargs);
+    }
     // A small output is filled natively (`try_native_small_ones`).
     if kwargs.is_none_or(|k| k.is_empty())
         && order.is_none_or(|o| o == "C")
         && let Some(out) = try_native_small_ones(py, shape, dtype)?
     {
+        execution_profile::record_native("ones", "creation", "native_small_ones");
         return Ok(out);
     }
     // Native parallel const-fill (ones == full(1)): numpy's serial fill hits the ~2 GB/s page-fault wall on
@@ -111071,9 +111586,11 @@ fn ones(
         let one = 1i64.into_pyobject(py)?.into_any();
         let numpy = cached_numpy(py)?;
         if let Some(out) = try_native_full_parallel(py, numpy, shape, &one, Some(&target_dtype))? {
+            execution_profile::record_native("ones", "creation", "native_full_parallel");
             return Ok(out);
         }
     }
+    execution_profile::guard_delegation(py, "ones", "creation", "ones_passthrough")?;
     // Always passthrough to NumPy - see zeros() comment
     let ones_fn = cached_numpy_ones(py)?;
     if kwargs.is_none_or(|k| k.is_empty()) {
@@ -111118,6 +111635,10 @@ fn empty(
             admission_itemsize(py, dtype.as_ref(), 8)?,
         ))
     })?;
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_empty_strict(py, args, kwargs);
+    }
+    execution_profile::guard_delegation(py, "empty", "creation", "empty_passthrough")?;
     // numpy implements this in C; delegation is permanent, so the cached attribute is all
     // this wrapper can save.
     Ok(cached_numpy_empty(py)?.call(args, kwargs)?.unbind())
@@ -112753,28 +113274,38 @@ fn sum(
     axis: Option<Py<PyAny>>,
     dtype: Option<Py<PyAny>>,
     out: Option<Py<PyAny>>,
-    // `KeepdimsArg`, NOT `bool` and NOT `Option<bool>`: numpy's own default is the
-    // `np._NoValue` sentinel, and "not passed" is OBSERVABLY DIFFERENT from "passed False"
-    // (`deadlock-audit-30d18`). `np.sum` forwards `keepdims` to the operand's METHOD, and
-    // `np.matrix.sum` does not accept that parameter - so numpy raises `TypeError:
-    // matrix.sum() got an unexpected keyword argument 'keepdims'` when it is passed at all,
-    // and succeeds when it is not:
-    //
-    //     np.sum(m, axis=0)                  -> matrix([[24., 28., 32., 36.]])
-    //     np.sum(m, axis=0, keepdims=False)  -> TypeError
-    //     np.sum(m, axis=0, keepdims=True)   -> TypeError
-    //
-    // Defaulting to `false` and forwarding it unconditionally collapsed those three cases
-    // into the raising one, so `fnp.sum(np.matrix(a), axis=0)` FAILED where numpy works.
-    // `Option<bool>` was the first repair and was ALSO wrong: pyo3 maps an explicit
-    // `keepdims=None` onto the same `None` as an absent argument, so `fnp.sum(a,
-    // keepdims=None)` returned a value where numpy raises. Three states, not two.
     #[pyo3(from_py_with = parse_keepdims_arg)] keepdims: KeepdimsArg,
-    // Three states as well: an explicit `initial=None` starts numpy's reduction from the first
-    // element (`InitialArg`).
     initial: InitialArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if !initial.is_absent() || kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "sum",
+                "reduction",
+                "initial/where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "sum",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Sum,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let numpy = cached_numpy(py)?;
     // The native paths below only ever need the effective value; a `keepdims` only numpy can
     // interpret has none, and every one of them below is guarded by this being `Some`.
@@ -112808,6 +113339,7 @@ fn sum(
     // not finite - every float route below sums silently, where numpy's `inf + -inf` warns
     // "invalid value encountered in reduce" and `1e308 + 1e308` "overflow" (bead .26).
     let numpy_sum = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "sum", "reduction", "sum_fallback")?;
         // An EXACT ndarray with no out/initial/where/extra keyword: numpy's own `np.sum` is
         // `_wrapreduction` -> `add.reduce(a, axis, dtype, None, keepdims=...)` with the caller's
         // arguments, so that is called directly - numpy's value, warnings and errors, without the
@@ -113958,9 +114490,38 @@ fn prod(
     initial: InitialArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if !initial.is_absent() || kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "prod",
+                "reduction",
+                "initial/where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "prod",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Prod,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let where_ = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
 
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "prod", "reduction", "prod_fallback")?;
         let prod_fn = cached_numpy(py)?.getattr(intern!(py, "prod"))?;
         if axis.is_none()
             && dtype.is_none()
@@ -114166,6 +114727,34 @@ fn mean(
     #[pyo3(from_py_with = parse_keepdims_arg)] keepdims: KeepdimsArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "mean",
+                "reduction",
+                "where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "mean",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Mean,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let numpy = cached_numpy(py)?;
     let keepdims_effective = keepdims.native();
     let flat_axis = axis.as_ref().is_none_or(|v| v.bind(py).is_none());
@@ -114253,6 +114842,7 @@ fn mean(
         return Ok(o);
     }
     // Passthrough to NumPy for everything else - see sum() comment
+    execution_profile::guard_delegation(py, "mean", "reduction", "mean_fallback")?;
     let mean_fn = numpy.getattr(intern!(py, "mean"))?;
     if axis.is_none()
         && dtype.is_none()
@@ -114418,13 +115008,45 @@ fn py_std(
     dtype: Option<Py<PyAny>>,
     out: Option<Py<PyAny>>,
     #[pyo3(from_py_with = parse_ddof_arg)] ddof: DdofArg,
-    // `KeepdimsArg` for the `np._NoValue` sentinel - see the full note on `sum`
-    // (`deadlock-audit-30d18`). `np.std(np.matrix(a))` is a float64 and
-    // `np.std(m, keepdims=False)` is a TypeError, so forwarding the default
-    // unconditionally made fnp raise where numpy works.
     #[pyo3(from_py_with = parse_keepdims_arg)] keepdims: KeepdimsArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "std",
+                "reduction",
+                "where/correction/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "std",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        let DdofArg::Native(d) = ddof else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "std",
+                "reduction",
+                "non-integer ddof is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Std,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            d,
+        );
+    }
     let numpy = cached_numpy(py)?;
     let keepdims_effective = keepdims.native();
     // 1- / 2-byte integer or bool over a contiguous axis run: exact means, numpy's reduction
@@ -114487,6 +115109,7 @@ fn py_std(
     // numpy's own call: the delegate for everything below, and the recompute for an axis route's
     // non-finite result - those routes report no FP event, unlike the flat route above (bead .26).
     let numpy_std = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "std", "reduction", "std_fallback")?;
         let std_fn = numpy.getattr(intern!(py, "std"))?;
         if axis.is_none()
             && dtype.is_none()
@@ -114606,11 +115229,45 @@ fn var(
     dtype: Option<Py<PyAny>>,
     out: Option<Py<PyAny>>,
     #[pyo3(from_py_with = parse_ddof_arg)] ddof: DdofArg,
-    // `KeepdimsArg` for the `np._NoValue` sentinel - see the full note on `sum`
-    // (`deadlock-audit-30d18`).
     #[pyo3(from_py_with = parse_keepdims_arg)] keepdims: KeepdimsArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "var",
+                "reduction",
+                "where/correction/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "var",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        let DdofArg::Native(d) = ddof else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "var",
+                "reduction",
+                "non-integer ddof is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Var,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            d,
+        );
+    }
     let numpy = cached_numpy(py)?;
     let keepdims_effective = keepdims.native();
     // 1- / 2-byte integer or bool over a contiguous axis run - see py_std.
@@ -114667,6 +115324,7 @@ fn var(
     // numpy's own call: the delegate for everything below, and the recompute for an axis route's
     // non-finite result - those routes report no FP event, unlike the flat route above (bead .26).
     let numpy_var = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "var", "reduction", "var_fallback")?;
         let var_fn = numpy.getattr(intern!(py, "var"))?;
         if axis.is_none()
             && dtype.is_none()
@@ -115463,6 +116121,8 @@ fn extremum_via_numpy(
     where_: Option<&Bound<'_, PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    let op_name = numpy_name.to_str()?;
+    execution_profile::guard_delegation(py, op_name, "reduction", "extremum_fallback")?;
     let numpy = cached_numpy(py)?;
     let plain = out.is_none()
         && initial.is_none()
@@ -115516,6 +116176,37 @@ fn min_reduction(
     initial: Option<Py<PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        let op_name = numpy_name.to_str()?;
+        if initial.as_ref().is_some_and(|v| !v.bind(py).is_none())
+            || kwargs.is_some_and(|kw| !kw.is_empty())
+        {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                op_name,
+                "reduction",
+                "initial/where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                op_name,
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Min,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            None,
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let where_ = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
 
     // THE DELEGATE LOOKUP BELONGS TO THE FALLBACK: `extremum_via_numpy` resolves numpy's
@@ -115745,6 +116436,37 @@ fn max_reduction(
     initial: Option<Py<PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        let op_name = numpy_name.to_str()?;
+        if initial.as_ref().is_some_and(|v| !v.bind(py).is_none())
+            || kwargs.is_some_and(|kw| !kw.is_empty())
+        {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                op_name,
+                "reduction",
+                "initial/where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                op_name,
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Max,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            None,
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let where_ = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
 
     // THE DELEGATE LOOKUP BELONGS TO THE FALLBACK - see `min_reduction`.
@@ -115973,9 +116695,38 @@ fn all(
     #[pyo3(from_py_with = parse_keepdims_arg)] keepdims: KeepdimsArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "all",
+                "reduction",
+                "where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "all",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::All,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            None,
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let where_ = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
     let numpy = cached_numpy(py)?;
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "all", "reduction", "all_fallback")?;
         if let Some(result) = any_all_via_numpy_reduce(
             py,
             numpy,
@@ -116152,9 +116903,38 @@ fn any(
     #[pyo3(from_py_with = parse_keepdims_arg)] keepdims: KeepdimsArg,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        if kwargs.is_some_and(|kw| !kw.is_empty()) {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "any",
+                "reduction",
+                "where/extra kwargs are not supported in strict execution profile",
+            ));
+        }
+        let Some(kd) = keepdims.native() else {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "any",
+                "reduction",
+                "non-bool keepdims is not supported in strict execution profile",
+            ));
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Any,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            None,
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
     let where_ = kwargs.and_then(|kw| kw.get_item("where").ok().flatten());
     let numpy = cached_numpy(py)?;
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "any", "reduction", "any_fallback")?;
         if let Some(result) = any_all_via_numpy_reduce(
             py,
             numpy,
@@ -117664,9 +118444,22 @@ fn cumsum(
     dtype: Option<Py<PyAny>>,
     out: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Cumsum,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            false,
+            0,
+        );
+    }
     let numpy = cached_numpy(py)?;
 
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "cumsum", "reduction", "cumsum_fallback")?;
         let cumsum_fn = numpy.getattr(intern!(py, "cumsum"))?;
         if axis.is_none() && dtype.is_none() && out.is_none() {
             return Ok(cumsum_fn.call1((a.bind(py),))?.unbind());
@@ -117853,9 +118646,22 @@ fn cumprod(
     dtype: Option<Py<PyAny>>,
     out: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Cumprod,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            dtype.as_ref().map(|v| v.bind(py)),
+            out.as_ref().map(|v| v.bind(py)),
+            false,
+            0,
+        );
+    }
     let numpy = cached_numpy(py)?;
 
     let fallback = || -> PyResult<Py<PyAny>> {
+        execution_profile::guard_delegation(py, "cumprod", "reduction", "cumprod_fallback")?;
         let cumprod_fn = numpy.getattr(intern!(py, "cumprod"))?;
         if axis.is_none() && dtype.is_none() && out.is_none() {
             return Ok(cumprod_fn.call1((a.bind(py),))?.unbind());
@@ -119103,6 +119909,8 @@ fn arg_extremum_via_numpy(
     out: Option<&Py<PyAny>>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    let op_name = name.to_str()?;
+    execution_profile::guard_delegation(py, op_name, "reduction", "arg_extremum_fallback")?;
     let plain = out.is_none() && kwargs.is_none_or(|kw| kw.is_empty());
     if plain && cached_ndarray_type(py).is_ok_and(|ndarray| a.is_exact_instance(ndarray)) {
         let axis = axis.map(|axis| axis.bind(py).clone());
@@ -119325,6 +120133,30 @@ fn argmax(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let keepdims_arg = kwargs.and_then(|kw| kw.get_item("keepdims").ok().flatten());
+    if execution_profile::is_strict_profile() {
+        if has_unrecognized_kwargs(kwargs, &["keepdims"])? {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "argmax",
+                "reduction",
+                "unsupported keyword argument in strict execution profile",
+            ));
+        }
+        let kd = match keepdims_arg.as_ref() {
+            Some(v) => v.is_truthy()?,
+            None => false,
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Argmax,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            None,
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
 
     // THE DELEGATE LOOKUP BELONGS TO THE FALLBACK: `arg_extremum_via_numpy` resolves numpy's
     // callable only at the moment of delegation.
@@ -119534,6 +120366,30 @@ fn argmin(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let keepdims_arg = kwargs.and_then(|kw| kw.get_item("keepdims").ok().flatten());
+    if execution_profile::is_strict_profile() {
+        if has_unrecognized_kwargs(kwargs, &["keepdims"])? {
+            return Err(execution_profile::strict_refusal_err(
+                py,
+                "argmin",
+                "reduction",
+                "unsupported keyword argument in strict execution profile",
+            ));
+        }
+        let kd = match keepdims_arg.as_ref() {
+            Some(v) => v.is_truthy()?,
+            None => false,
+        };
+        return native_kernels::native_reduction_general(
+            py,
+            native_kernels::StrictReductionKind::Argmin,
+            a.bind(py),
+            axis.as_ref().map(|v| v.bind(py)),
+            None,
+            out.as_ref().map(|v| v.bind(py)),
+            kd,
+            0,
+        );
+    }
 
     // THE DELEGATE LOOKUP BELONGS TO THE FALLBACK - see `argmax`.
     let fallback = || -> PyResult<Py<PyAny>> {
@@ -124997,6 +125853,44 @@ fn matmul(
 ) -> PyResult<Py<PyAny>> {
     let b_x1 = x1.bind(py);
     let b_x2 = x2.bind(py);
+    if execution_profile::is_strict_profile() {
+        let mut casting = "same_kind".to_owned();
+        if let Some(kw) = kwargs {
+            for (k, v) in kw.iter() {
+                let key: &str = k.extract()?;
+                match key {
+                    "casting" => casting = v.extract::<String>()?,
+                    "order" => {
+                        if v.extract::<&str>().ok() != Some("K") {
+                            return Err(execution_profile::strict_refusal_err(
+                                py,
+                                "matmul",
+                                "linalg",
+                                "non-default order is not supported in strict execution profile",
+                            ));
+                        }
+                    }
+                    "subok" if v.is_truthy().unwrap_or(false) => {}
+                    "dtype" | "signature" if v.is_none() => {}
+                    other => {
+                        return Err(execution_profile::strict_refusal_err(
+                            py,
+                            "matmul",
+                            "linalg",
+                            &format!("keyword '{other}' is not supported in strict execution profile"),
+                        ));
+                    }
+                }
+            }
+        }
+        return native_kernels::native_matmul_general(
+            py,
+            b_x1,
+            b_x2,
+            out.as_ref().map(|o| o.bind(py)),
+            &casting,
+        );
+    }
     // Two float64 / float32 operands of rank 1 or 2 have exactly one native route below: the
     // float64 packed GEMM, from a 384 x 384 output (`PY_NATIVE_GEMM_MIN_OUTPUT_DIM`). Every other
     // such call ended at numpy's matmul after the classification and the GEMM's own gate, which
@@ -125017,6 +125911,7 @@ fn matmul(
         if (head_a.descr == f64_descr || head_a.descr == cached_float32_dtype(py)?.as_ptr())
             && !gemm_sized
         {
+            execution_profile::guard_delegation(py, "matmul", "linalg", "matmul_small_float")?;
             return Ok(cached_numpy_matmul(py)?.call1((b_x1, b_x2))?.unbind());
         }
         // Likewise a 2-D integer / bool product below `INT_MATMUL_MIN_WORK`: the native integer
@@ -125032,6 +125927,7 @@ fn matmul(
                 .saturating_mul(head_b.shape[1].unsigned_abs())
                 < INT_MATMUL_MIN_WORK
         {
+            execution_profile::guard_delegation(py, "matmul", "linalg", "matmul_small_int")?;
             return Ok(cached_numpy_matmul(py)?.call1((b_x1, b_x2))?.unbind());
         }
     }
@@ -125135,6 +126031,7 @@ fn matmul(
         return Ok(result);
     }
 
+    execution_profile::guard_delegation(py, "matmul", "linalg", "matmul_fallback")?;
     let matmul_fn = cached_numpy_matmul(py)?;
     match out {
         Some(o) => Ok(matmul_fn.call((b_x1, b_x2, o.bind(py)), kwargs)?.unbind()),
@@ -125151,6 +126048,14 @@ fn matmul(
 fn dot(py: Python<'_>, a: Py<PyAny>, b: Py<PyAny>, out: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
     let b_a = a.bind(py);
     let b_b = b.bind(py);
+    if execution_profile::is_strict_profile() {
+        return native_kernels::native_dot_general(
+            py,
+            b_a,
+            b_b,
+            out.as_ref().map(|o| o.bind(py)),
+        );
+    }
     if python_explicit_out_is_absent_or_none(py, out.as_ref())
         && let Some(result) = small_long_vector_dot(py, b_a, b_b)?
     {
@@ -125221,6 +126126,7 @@ fn dot(py: Python<'_>, a: Py<PyAny>, b: Py<PyAny>, out: Option<Py<PyAny>>) -> Py
         return Ok(result);
     }
 
+    execution_profile::guard_delegation(py, "dot", "linalg", "dot_fallback")?;
     let dot_fn = cached_numpy_dot(py)?;
     match out {
         Some(o) => Ok(dot_fn.call1((b_a, b_b, o.bind(py)))?.unbind()),
@@ -138799,6 +139705,7 @@ fn linalg_cross(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(py, "linalg.cross", "linalg", "linalg_cross_unported")?;
     Ok(cached_numpy_linalg_cross(py)?.call(args, kwargs)?.unbind())
 }
 
@@ -138825,6 +139732,12 @@ fn linalg_diagonal(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(
+        py,
+        "linalg.diagonal",
+        "linalg",
+        "linalg_diagonal_unported",
+    )?;
     Ok(cached_numpy_linalg_diagonal(py)?
         .call(args, kwargs)?
         .unbind())
@@ -138837,6 +139750,7 @@ fn linalg_trace(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(py, "linalg.trace", "linalg", "linalg_trace_unported")?;
     Ok(cached_numpy_linalg_trace(py)?.call(args, kwargs)?.unbind())
 }
 
@@ -138847,6 +139761,7 @@ fn linalg_outer(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(py, "linalg.outer", "linalg", "linalg_outer_unported")?;
     Ok(cached_numpy_linalg_outer(py)?.call(args, kwargs)?.unbind())
 }
 
@@ -138857,6 +139772,12 @@ fn linalg_tensordot(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(
+        py,
+        "linalg.tensordot",
+        "linalg",
+        "linalg_tensordot_unported",
+    )?;
     Ok(cached_numpy_linalg_tensordot(py)?
         .call(args, kwargs)?
         .unbind())
@@ -138871,6 +139792,12 @@ fn linalg_vector_norm(
     args: &Bound<'_, PyTuple>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
+    execution_profile::guard_delegation(
+        py,
+        "linalg.vector_norm",
+        "linalg",
+        "linalg_vector_norm_unported",
+    )?;
     Ok(cached_numpy_linalg_vector_norm(py)?
         .call(args, kwargs)?
         .unbind())
@@ -139019,7 +139946,7 @@ fn issubdtype(
 }
 
 /// `numpy.generic`, the base of every numpy scalar type, cached for the process.
-fn cached_numpy_generic(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
+pub(crate) fn cached_numpy_generic(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     static NUMPY_GENERIC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
     Ok(NUMPY_GENERIC
         .get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -147020,12 +147947,257 @@ pub fn fnp_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reset_fnp_array_dispatch_count, m)?)?;
     m.add_function(wrap_pyfunction!(_record_fnp_array_dispatch, m)?)?;
 
+    // Strict independent execution profile & measurable fallback telemetry API.
+    interchange::prime_interchange_handles(py);
+    m.add(
+        "UnsupportedOperationError",
+        py.get_type::<execution_profile::UnsupportedOperationError>(),
+    )?;
+    m.add_class::<interchange::PyStridedViewExport>()?;
+    m.add_class::<execution_profile::PyExecutionProfileContext>()?;
+    m.add_class::<execution_profile::PyExecutionTraceContext>()?;
+    m.add_class::<execution_profile::PyExecutionTraceSession>()?;
+    m.add_function(wrap_pyfunction!(
+        execution_profile::get_execution_profile,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        execution_profile::set_execution_profile,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(execution_profile::execution_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        execution_profile::reset_execution_trace,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        execution_profile::get_execution_trace,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(execution_profile::trace_execution, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        execution_profile::supported_strict_operations,
+        m
+    )?)?;
+
     // After every function is registered: give each NumPy ufunc name that is still a plain
     // native function the ufunc protocol (deadlock-audit-rc0923-epic-71qy3.5).
     wrap_plain_ufunc_names(py, m)?;
     // ... and each NEP 18 dispatcher name the `__array_function__` protocol (see
     // `PyArrayFunctionDispatcher`), which fnp's native functions silently ignored.
     wrap_array_function_dispatchers(py, m)?;
+
+    // Register direct NumPy callable re-exports so switching to `"strict"` swaps them to
+    // pure-Rust kernels or `UnsupportedOperationError` refusal callables, and
+    // `trace_execution("compat")` meters compatibility delegation while keeping default
+    // `"compat"` module identity (`fnp.<name> is np.<name>`) intact.
+    {
+        let mut reexports: Vec<execution_profile::ReexportBinding> = Vec::new();
+        let mut reg = |name: &str,
+                       category: &'static str,
+                       replacement: Option<Py<PyAny>>,
+                       is_interchange: bool|
+         -> PyResult<()> {
+            if let Ok(orig) = m.getattr(name) {
+                reexports.push(execution_profile::ReexportBinding {
+                    name: name.to_owned(),
+                    category,
+                    original: orig.unbind(),
+                    strict_replacement: replacement,
+                    is_interchange,
+                });
+            }
+            Ok(())
+        };
+
+        reg(
+            "reshape",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_reshape, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "transpose",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_transpose, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "swapaxes",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_swapaxes, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "moveaxis",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_moveaxis, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "rollaxis",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_rollaxis, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "squeeze",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_squeeze, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "expand_dims",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_expand_dims, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "empty_like",
+            "creation",
+            Some(wrap_pyfunction!(native_kernels::strict_empty_like, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "invert",
+            "ufunc",
+            Some(wrap_pyfunction!(native_kernels::strict_invert, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "can_cast",
+            "dtype",
+            Some(wrap_pyfunction!(native_kernels::strict_can_cast, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "promote_types",
+            "dtype",
+            Some(wrap_pyfunction!(native_kernels::strict_promote_types, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "result_type",
+            "dtype",
+            Some(wrap_pyfunction!(native_kernels::strict_result_type, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "isscalar",
+            "dtype",
+            Some(wrap_pyfunction!(native_kernels::strict_isscalar, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "real",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_real, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "imag",
+            "slicing",
+            Some(wrap_pyfunction!(native_kernels::strict_imag, m)?.into_any().unbind()),
+            false,
+        )?;
+        reg(
+            "vdot",
+            "linalg",
+            Some(wrap_pyfunction!(native_kernels::strict_vdot, m)?.into_any().unbind()),
+            false,
+        )?;
+
+        // Array container interchange constructors (metered under `interchange`, never math).
+        reg(
+            "array",
+            "interchange",
+            Some(wrap_pyfunction!(native_kernels::interchange_array_ctor, m)?.into_any().unbind()),
+            true,
+        )?;
+        reg(
+            "asarray",
+            "interchange",
+            Some(
+                wrap_pyfunction!(native_kernels::interchange_asarray_ctor, m)?
+                    .into_any()
+                    .unbind(),
+            ),
+            true,
+        )?;
+        reg(
+            "asanyarray",
+            "interchange",
+            Some(
+                wrap_pyfunction!(native_kernels::interchange_asanyarray_ctor, m)?
+                    .into_any()
+                    .unbind(),
+            ),
+            true,
+        )?;
+        reg(
+            "ascontiguousarray",
+            "interchange",
+            Some(
+                wrap_pyfunction!(native_kernels::interchange_ascontiguousarray_ctor, m)?
+                    .into_any()
+                    .unbind(),
+            ),
+            true,
+        )?;
+        reg(
+            "asfortranarray",
+            "interchange",
+            Some(
+                wrap_pyfunction!(native_kernels::interchange_asfortranarray_ctor, m)?
+                    .into_any()
+                    .unbind(),
+            ),
+            true,
+        )?;
+
+        // Direct NumPy callable re-exports without native strict implementations:
+        // refused with `UnsupportedOperationError` in strict mode, metered as `delegated`
+        // inside `trace_execution("compat")`.
+        for (name, category) in [
+            ("packbits", "other"),
+            ("fromfunction", "creation"),
+            ("nested_iters", "slicing"),
+            ("from_dlpack", "interchange"),
+            ("real_if_close", "other"),
+            ("polyder", "polynomial"),
+            ("polyint", "polynomial"),
+            ("mintypecode", "dtype"),
+            ("array2string", "other"),
+            ("array_repr", "other"),
+            ("asmatrix", "creation"),
+            ("bmat", "creation"),
+            ("min_scalar_type", "dtype"),
+            ("common_type", "dtype"),
+            ("datetime_data", "dtype"),
+            ("iscomplex", "ufunc"),
+            ("isreal", "ufunc"),
+            ("partition", "sorting"),
+            ("argpartition", "sorting"),
+            ("einsum_path", "linalg"),
+            ("permute_dims", "slicing"),
+            ("unstack", "slicing"),
+            ("rot90", "slicing"),
+            ("unique_values", "other"),
+            ("poly", "polynomial"),
+            ("roots", "polynomial"),
+            ("polyadd", "polynomial"),
+            ("polysub", "polynomial"),
+            ("polymul", "polynomial"),
+            ("polydiv", "polynomial"),
+        ] {
+            reg(name, category, None, false)?;
+        }
+
+        execution_profile::register_surface_reexports(m, reexports)?;
+    }
+
+    // Fail-closed env init for `FNP_EXECUTION_PROFILE` (`"compat"` or `"strict"`).
+    execution_profile::init_execution_profile_from_env(py)?;
 
     // Opt-in zero-copy `FnpArray` (`numpy.ndarray` subclass) and `fnp_python.wrap(arr)`
     // routing method calls (`.sum()`, `.mean()`, `.std()`, `.var()`, `.min()`, `.max()`,

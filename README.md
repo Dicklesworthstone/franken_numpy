@@ -737,6 +737,34 @@ Two consequences:
 
 The structural lock-in test `fnp_python_covers_full_numpy_all` runs against the live `numpy.__all__` from the build host, so newly-added NumPy names show up immediately as CI failures rather than silently going unsupported.
 
+#### Strict independent execution profile & measurable fallback
+
+Orthogonal to `RuntimeMode` (`set_runtime_mode("strict" | "hardened")`, which governs admission and validation guards), `fnp_python` exposes an **execution profile** controlling whether operations may delegate computational work to NumPy and making every boundary crossing measurable:
+
+| Profile | Behaviour |
+|---|---|
+| `"compat"` (default) | Observable compatibility mode. Native Rust kernels execute where available; unported operations and compatibility fallbacks delegate to NumPy and are metered under `outcome = "delegated"`. Default attribute identity (`fnp.<name> is numpy.<name>`) is preserved outside active trace sessions. |
+| `"strict"` | Strict independent execution profile. Representative ufunc, reduction, broadcasting, slicing/view, creation, dtype-promotion, and linear algebra workloads execute purely in Rust (`fnp-ndarray`, `fnp-dtype`, `fnp-ufunc`, `fnp-linalg`) with zero computational NumPy delegation. Any unavailable or unported operation explicitly raises `fnp_python.UnsupportedOperationError` (a `NotImplementedError` subclass with `.operation`, `.category`, `.reason`, and `.profile` attributes) and records `outcome = "unsupported"`. |
+
+NumPy **array interchange** (reading/writing raw buffer bytes, inspecting shape/strides/dtype, allocating uninitialized `ndarray` output containers, boxing Rust-computed scalars, and exporting zero-copy strided views with explicit owner retention via `__array_interface__`) is strictly separated from **computational fallback** and metered independently under `outcome = "interchange"`.
+
+- **Environment variable:** `FNP_EXECUTION_PROFILE=compat|strict` (fail-closed: invalid non-empty values fail import with `ValueError`).
+- **Python API:** `get_execution_profile()`, `set_execution_profile(profile)`, `execution_profile(profile)` context manager, `reset_execution_trace()`, `get_execution_trace()`, `trace_execution(profile=None, reset=True)` context manager, `supported_strict_operations()`, and `UnsupportedOperationError`.
+
+```python
+import fnp_python as fnp
+
+with fnp.trace_execution("strict") as trace:
+    a = fnp.arange(12.0).reshape(3, 4)
+    b = fnp.broadcast_to(fnp.array([1.0, 2.0, 3.0, 4.0]), (3, 4))
+    y = fnp.sum(fnp.sin(fnp.add(a, b)), axis=1)
+    x = fnp.linalg.solve([[3.0, 1.0], [1.0, 2.0]], [9.0, 8.0])
+
+snap = trace.snapshot()
+assert snap["counts"]["native"] > 0
+assert snap["counts"]["delegated"] == 0
+```
+
 ---
 
 ## Algorithm Catalog
