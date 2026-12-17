@@ -1272,6 +1272,89 @@ print(bad if bad else True, count, routed, delegated_below)
     Ok(())
 }
 
+/// Whole-position integer quantiles (e.g. `q = 0.5` on odd `n`) still form `hi - lo` in the
+/// operand's integer dtype inside NumPy's `_lerp`, so an overflowing adjacent pair (`-128` then
+/// `127` in `int8`, or `-32768` then `32767` in `int16`) must emit NumPy's scalar-subtract
+/// overflow warning (and raise under `errstate(over='raise')`) on both the narrow-integer and
+/// histogram routes, while non-overflowing whole positions remain native.
+#[test]
+fn integer_whole_position_quantile_preserves_scalar_subtract_overflow_policy() -> Result<(), String>
+{
+    let script = fnp_script(
+        r#"
+import warnings
+def outcome(mod, fname, a, q, mode):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            with np.errstate(over=mode):
+                r = getattr(mod, fname)(a, q)
+            got = ("ok", type(r).__name__, np.asarray(r).tobytes())
+        except Exception as exc:
+            got = ("raise", type(exc).__name__, str(exc))
+    return got, sorted(str(w.message) for w in caught)
+
+bad = []
+saw_raise = 0
+overflow_delegated = 0
+for dtype in (np.int8, np.int16):
+    info = np.iinfo(dtype)
+    for n in (4097, (1 << 20) + 1):
+        half = n // 2
+        # Index `half` is `info.min`, index `half + 1` is `info.max` -> whole position `pos = half`.
+        arr = np.empty(n, dtype=dtype)
+        arr[: half + 1] = info.min
+        arr[half + 1 :] = info.max
+        for fname, q in (("quantile", 0.5), ("percentile", 50.0)):
+            for mode in ("raise", "warn", "ignore"):
+                ours = outcome(fnp, fname, arr, q, mode)
+                theirs = outcome(np, fname, arr, q, mode)
+                if ours != theirs:
+                    bad.append((dtype.__name__, n, fname, mode, ours, theirs))
+                if mode == "raise" and theirs[0][0] == "raise":
+                    saw_raise += 1
+            # Prove the overflowing whole-position pair delegates to installed NumPy so its
+            # scalar-subtract overflow warning / errstate policy (e.g. NumPy 2.5+) always fires.
+            real_fn, calls = getattr(np, fname), [0]
+            def spy(*args, _real=real_fn, _calls=calls, **kwargs):
+                _calls[0] += 1
+                return _real(*args, **kwargs)
+            setattr(np, fname, spy)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    getattr(fnp, fname)(arr, q)
+            finally:
+                setattr(np, fname, real_fn)
+            if calls[0] >= 1:
+                overflow_delegated += 1
+
+# Non-overflowing whole position stays native on the narrow-int route.
+safe = np.arange(4097, dtype=np.int16)
+expected_safe = np.percentile(safe, 50.0)
+real_pct = np.percentile
+def poisoned(*args, **kwargs):
+    raise AssertionError("safe whole-position percentile unexpectedly delegated")
+np.percentile = poisoned
+try:
+    got_safe = fnp.percentile(safe, 50.0)
+finally:
+    np.percentile = real_pct
+safe_native = (
+    type(got_safe) is type(expected_safe)
+    and np.asarray(got_safe).tobytes() == np.asarray(expected_safe).tobytes()
+)
+# If installed NumPy raises on whole-position int8/int16 subtract overflow (e.g. NumPy 2.5+),
+# all 8 raise-mode checks must have observed it on both fnp and np.
+raise_consistent = (saw_raise in (0, 8))
+print(bad if bad else True, overflow_delegated, safe_native, raise_consistent)
+"#
+        .into(),
+    );
+    assert_eq!(numpy_oracle(&script)?, "True 8 True True");
+    Ok(())
+}
+
 /// Tie-heavy flat float64 order statistics above the parallel radix-select floor, where a live
 /// range holding one value ends the select early (`par_select_two`'s min == max exit) and the
 /// operand is read in place (`try_zerocopy_f64_median_flat` / `_percentile_flat`): all-equal, 99%

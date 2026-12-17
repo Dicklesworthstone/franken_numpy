@@ -2547,7 +2547,7 @@ impl PyNdArray {
             None
         };
         let mut fill = Self::coerce_any_to_ufunc_array(py, fill_value, packing_dtype, None)?;
-        if !broadcast_shapes(Self::logical_array_shape(&fill), &dims)
+        if !broadcast_shapes(&[Self::logical_array_shape(&fill), dims.as_slice()])
             .is_ok_and(|shape| shape == dims)
         {
             return Err(PyValueError::new_err("fill value cannot be broadcast to the requested shape"));
@@ -62201,7 +62201,11 @@ fn integer_linear_quantile_of_ranks(
 ) -> Option<f64> {
     let pos = q_unit * (n - 1) as f64;
     let lo_rank = pos.floor() as u64;
-    let hi_rank = pos.ceil() as u64;
+    // Match NumPy's `_get_indexes` (`next = min(floor(pos) + 1, n - 1)`): even when `pos` is a
+    // whole number, NumPy still forms `hi - lo` in the operand's integer dtype, so an overflowing
+    // adjacent pair (e.g. int8 `-128` followed by `127`) emits "overflow encountered in scalar
+    // subtract" (or raises under `errstate(over='raise')`).
+    let hi_rank = lo_rank.saturating_add(1).min(n.saturating_sub(1) as u64);
     let lo = val(lo_rank);
     let hi = if hi_rank == lo_rank { lo } else { val(hi_rank) };
     // numpy's `_lerp`, in the operand's dtype - `lo + (hi - lo) * t` in float64 answered
@@ -62889,9 +62893,13 @@ fn try_native_int_linear_quantile(
     {
         let pos = q_unit * (n - 1) as f64;
         let lo_rank = pos.floor() as u64;
-        let hi_rank = pos.ceil() as u64;
+        let hi_rank = lo_rank.saturating_add(1).min(n.saturating_sub(1) as u64);
         let lo = i128::from(multiset_rank_value(&pairs, lo_rank));
-        let hi = i128::from(multiset_rank_value(&pairs, hi_rank));
+        let hi = if hi_rank == lo_rank {
+            lo
+        } else {
+            i128::from(multiset_rank_value(&pairs, hi_rank))
+        };
         let bits = (8 * itemsize) as u32;
         return match numpy_integer_lerp(lo, hi, pos - lo_rank as f64, bits, kind == 'i') {
             Some(value) => Ok(Some(cached_float64_type(py)?.call1((value,))?.unbind())),
@@ -83406,6 +83414,9 @@ fn try_zerocopy_float_floor_divide(
     x1: &Bound<'_, PyAny>,
     x2: &Bound<'_, PyAny>,
 ) -> PyResult<Option<Py<PyAny>>> {
+    if !numpy_ignores_underflow(py) {
+        return Ok(None);
+    }
     let ndarray_type = cached_ndarray_type(py)?;
     if !x1.is_exact_instance(ndarray_type) || !x2.is_exact_instance(ndarray_type) {
         return Ok(None);
@@ -137065,6 +137076,9 @@ fn try_zerocopy_float_divmod(
     x1: &Bound<'_, PyAny>,
     x2: &Bound<'_, PyAny>,
 ) -> PyResult<Option<Py<PyAny>>> {
+    if !numpy_ignores_underflow(py) {
+        return Ok(None);
+    }
     let ndarray_t = cached_ndarray_type(py)?;
     if !x1.is_exact_instance(ndarray_t) || !x2.is_exact_instance(ndarray_t) {
         return Ok(None);

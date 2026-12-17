@@ -409,3 +409,61 @@ print(cells, bad)
     );
     Ok(())
 }
+
+/// Float `divmod` at >= 2^16 elements must report NumPy's underflow category under non-default
+/// `errstate(under=...)` (e.g. `divmod(1e-300, 3e10)`), while staying native under the default
+/// `errstate(under='ignore')`.
+#[test]
+fn divmod_float_route_preserves_underflow_errstate_policy() -> Result<(), String> {
+    let script = fnp_script(
+        r#"
+import warnings
+def outcome(mod, a, b, mode):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            with np.errstate(under=mode):
+                q, r = mod.divmod(a, b)
+            got = ("ok", q.dtype.str, q.tobytes(), r.dtype.str, r.tobytes())
+        except Exception as exc:
+            got = ("raise", type(exc).__name__, str(exc))
+    return got, sorted(str(w.message) for w in caught)
+
+n = 1 << 16
+bad = []
+saw_raise = 0
+for dt, num, den in ((np.float64, 1e-300, 3e10), (np.float32, 1e-35, 3e10)):
+    a = np.full(n, num, dtype=dt)
+    b = np.full(n, den, dtype=dt)
+    for mode in ("raise", "warn", "ignore"):
+        ours = outcome(fnp, a, b, mode)
+        theirs = outcome(np, a, b, mode)
+        if ours != theirs:
+            bad.append((dt.__name__, mode, ours, theirs))
+        if mode == "raise" and theirs[0][0] == "raise":
+            saw_raise += 1
+
+# Default under='ignore' still executes natively without delegating to np.divmod.
+a64 = np.full(n, 7.5, dtype=np.float64)
+b64 = np.full(n, 2.5, dtype=np.float64)
+qe, re = np.divmod(a64, b64)
+real_dm, delegated = np.divmod, 0
+def spy(*args, **kwargs):
+    global delegated
+    if args and isinstance(args[0], np.ndarray):
+        delegated += 1
+    return real_dm(*args, **kwargs)
+np.divmod = spy
+try:
+    with np.errstate(under="ignore"):
+        q, r = fnp.divmod(a64, b64)
+finally:
+    np.divmod = real_dm
+native_ok = delegated == 0 and np.array_equal(q, qe) and np.array_equal(r, re)
+print(bad if bad else True, saw_raise, native_ok)
+"#
+        .into(),
+    );
+    assert_eq!(numpy_oracle(&script)?, "True 2 True");
+    Ok(())
+}
